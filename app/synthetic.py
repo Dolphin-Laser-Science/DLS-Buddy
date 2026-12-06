@@ -20,6 +20,8 @@ import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from core.sample import LIBRARY_FIELDS, LibraryValue, library_supplies, library_value
+
 if TYPE_CHECKING:
     from app.controller import Controller
 
@@ -51,8 +53,10 @@ class SynthRequest:
     concentrations in g/mL, sizes in nm. `specs` holds the size populations
     (`rh_nm`, `weight`, `spread_cv`), and `polymer` and `solvent` the sample's names.
     `with_calibration` is the generator's calibration box: a saved SLS file carries the
-    calibration metadata, and an added SLS set prefills the session calibration. `build`
-    reads only the fields its artifact kind needs.
+    calibration metadata, and an added SLS set prefills the session calibration.
+    `sls_noise_profile` names how each `sls_*` artifact's scatter varies over angle (None,
+    the builder's flat default) and `sls_replicates` how many replicate series it draws.
+    `build` reads only the fields its artifact kind needs.
     """
 
     specs: List[Dict[str, float]]
@@ -85,6 +89,45 @@ class SynthRequest:
     weight_basis: str = 'intensity'
     comp_model: str = 'rayleigh'
     comp_solute_ri: Optional[float] = None
+    sls_noise_profile: Optional[str] = None
+    sls_replicates: int = 1
+
+
+def library_supplied(solvent: Optional[str], temperature_K: Optional[float],
+                     wavelength_nm: Optional[float]) -> Optional[Dict[str, LibraryValue]]:
+    """What the solvent library supplies a set generated in `solvent` at `temperature_K`
+    and `wavelength_nm`: None for a solvent the library does not carry
+    (`core.sample.library_supplies`), whose viscosity and refractive index are the user's;
+    else each field it supplies (`core.sample.LIBRARY_FIELDS`), evaluated by the
+    composition's own evaluator (`core.sample.library_value`), a value None, with its
+    reason, where the library gives no number there."""
+    if not library_supplies(solvent):
+        return None
+    return {field: library_value(field, solvent, temperature_K, wavelength_nm)
+            for field in LIBRARY_FIELDS}
+
+
+def library_draw_values(solvent: Optional[str], temperature_K: float,
+                        wavelength_nm: float) -> Optional[Tuple[float, float]]:
+    """The viscosity (Pa·s) and solvent refractive index a set generated in a solvent the
+    library carries is drawn with: the library's own unrounded values at the set's
+    temperature and wavelength (`library_supplied`). An injected set's runs are at that
+    temperature and its sample at that wavelength, so they compose exactly these values
+    again and the set recovers its planted truth. None for a solvent the library does not
+    carry, whose values the caller takes as typed. Raises ValueError where the library
+    carries the solvent but gives no number there."""
+    supplied = library_supplied(solvent, temperature_K, wavelength_nm)
+    if supplied is None:
+        return None
+    eta = supplied['viscosity_Pa_s'].value
+    n = supplied['solvent_refractive_index'].value
+    if eta is None or n is None:
+        raise ValueError(
+            f'The solvent library carries “{solvent}” but has no viscosity or refractive '
+            'index for it at this temperature and wavelength, so there is nothing to draw '
+            'the set with. To type your own values, name a solvent the library does not '
+            'carry after the “/”.')
+    return float(eta), float(n)
 
 
 def build(controller: 'Controller', key: str, request: SynthRequest):
@@ -204,6 +247,8 @@ def build(controller: 'Controller', key: str, request: SynthRequest):
             raise ValueError('Enter at least one (non-zero) concentration.')
         ff_model = 'guinier'
         ax_ratio = 1.0
+        noise_kw = dict(noise_profile=request.sls_noise_profile,
+                        n_replicates=request.sls_replicates)
         if key == 'sls_zimm':
             a_list, c_list, kind = request.angles, request.concs, 'zimm'
         elif key == 'sls_ff_sphere':
@@ -233,7 +278,7 @@ def build(controller: 'Controller', key: str, request: SynthRequest):
                 calibrated=request.with_calibration, dn_dc_in_files=request.dn_dc_in_files,
                 noise_level=request.noise, seed=request.seed,
                 polymer_name=poly, solvent_name=solv, label=f'{poly} in {solv}',
-                kind=kind, form_factor_model='mie', m=mie_m)
+                kind=kind, form_factor_model='mie', m=mie_m, **noise_kw)
         elif key == 'sls_ff_core_shell':
             # A representative coated particle (silica-like core n ~ 1.45 in a polymer
             # shell n ~ 1.40, R_core = 40 nm, R_outer = 70 nm) so the core-shell P(q) fit
@@ -251,7 +296,7 @@ def build(controller: 'Controller', key: str, request: SynthRequest):
                 seed=request.seed, polymer_name=poly, solvent_name=solv,
                 label=f'{poly} in {solv}', kind='zimm', form_factor_model='core_shell',
                 r_core_nm=40.0, r_outer_nm=70.0,
-                m1=n_core / request.n, m2=n_shell / request.n)
+                m1=n_core / request.n, m2=n_shell / request.n, **noise_kw)
         elif key == 'sls_single_conc':
             a_list, c_list, kind = request.angles, [request.concs[0]], 'single_concentration'
         else:   # sls_single_angle: the angle nearest 90°
@@ -264,7 +309,7 @@ def build(controller: 'Controller', key: str, request: SynthRequest):
             dn_dc_in_files=request.dn_dc_in_files,
             noise_level=request.noise, seed=request.seed, polymer_name=poly,
             solvent_name=solv, label=f'{poly} in {solv}', kind=kind,
-            form_factor_model=ff_model, ellipsoid_axial_ratio=ax_ratio)
+            form_factor_model=ff_model, ellipsoid_axial_ratio=ax_ratio, **noise_kw)
     raise ValueError(f'Unknown artifact {key!r}.')
 
 
@@ -318,53 +363,106 @@ def save(controller: 'Controller', save_keys: Sequence[str], built: Dict[str, An
             # truth stays in-app (the preview names it), the file is a
             # normal multi-angle .ASC any DLS loader reads.
             c.save_synth_multi_angle_dls(obj.data, path, viscosity_cp=eta_cp)
-        else:    # sls_*
-            c.save_synth_sls_set(obj, path)
+        else:    # sls_*: one file, or a folder for replicate series or a noise profile
+            written = c.save_synth_sls_set(obj, path)
+            if os.path.isdir(written):
+                saved.append(os.path.basename(written) + '/')
+                continue
         saved.append(os.path.basename(path))
     return saved
+
+
+#: The SLS artifacts the single-sample injection can add, in preference order: it adds the
+#: first one built.
+_SLS_INJECT_ORDER = ('sls_zimm', 'sls_ff_sphere', 'sls_ff_debye', 'sls_ff_ellipsoid',
+                     'sls_ff_mie', 'sls_ff_core_shell', 'sls_single_conc', 'sls_single_angle')
+
+
+def _single_sample_values(controller: 'Controller', dls_sets: Sequence[Any],
+                          correlogram_eta: Optional[float], sls: Any) -> Dict[str, Any]:
+    """The sample-owned values the artifacts one injection adds state, the union the one
+    sample they all join must hold: the viscosity each DLS set was generated with
+    (`correlogram_eta` for a single correlogram: the viscosity the caller drew it with),
+    and the SLS set's dn/dc and solute and shell indices where it states them
+    (the generator's `_sls_sample_values`). A run joining a sample whose value differs
+    from the one its set states is refused (`Controller.add_loaded`), so two artifacts
+    stating different viscosities fail loudly rather than one overwriting the other."""
+    values: Dict[str, Any] = {}
+    viscosities = [float(d.viscosity_Pa_s) for d in dls_sets]
+    if correlogram_eta is not None:
+        viscosities.append(float(correlogram_eta))
+    if viscosities:
+        values['viscosity_Pa_s'] = viscosities[0]
+    if sls is not None:
+        values.update({k: v for k, v in controller._sls_sample_values(sls).items()
+                       if v is not None})
+    return values
 
 
 def inject(controller: 'Controller', built: Dict[str, Any], calibrated: bool, poly: str,
            solv: str, conc0: float, T: float, eta: float) -> str:
     """Inject a coherent single sample: the primary DLS artifact (multi-angle
-    preferred), the primary SLS artifact (Zimm preferred), and any trace.
-    Injecting every SLS slice would pile duplicate concentrations into one
-    sample, so only the primary of each kind is added.
+    preferred), the depolarized and mode-resolved sets, the primary SLS artifact (Zimm
+    preferred), and any trace. Injecting every SLS slice would pile duplicate
+    concentrations into one sample, so only the primary of each kind is added.
+
+    Every run joins ONE generated sample, made once before any run is added with the
+    identity (`poly`, `solv`, `T` and the build's wavelength, which every artifact of one
+    build states) and the union of the sample-owned values the added artifacts state
+    (`_single_sample_values`), its id handed to each injector. A trace belongs to no
+    sample, so a trace alone makes none.
 
     Takes plain values (no widget reads). It mutates the workspace, so the
     Utilities tab calls it on the main thread once the worker's build has
     landed, then emits workspaceChanged and refreshes the trace list."""
     c = controller
     parts = []
-    if 'multi_dls' in built:
-        c.inject_multi_angle_dls(built['multi_dls'], polymer_name=poly, solvent_name=solv)
-        parts.append('multi-angle DLS')
-    elif 'two_mode' in built:
-        c.inject_multi_angle_dls(built['two_mode'].data, polymer_name=poly,
-                                 solvent_name=solv)
-        parts.append('two-mode DLS')
-    elif 'correlogram' in built:
+    dls_key = next((k for k in ('multi_dls', 'two_mode', 'correlogram') if k in built), None)
+    sls_key = next((k for k in _SLS_INJECT_ORDER if k in built), None)
+    # The primary multi-angle set: the multi-angle artifact, else the two-mode one's data.
+    primary = (built['multi_dls'] if dls_key == 'multi_dls'
+               else built['two_mode'].data if dls_key == 'two_mode' else None)
+    dls_sets = [] if primary is None else [primary]
+    if 'depolarized' in built:
+        dls_sets += [built['depolarized'].ddls.vv, built['depolarized'].ddls.vh]
+    if 'mode_resolved' in built:
+        dls_sets += list(built['mode_resolved'].dls.values())
+    # A replicate SLS set states its identity and values through its first run.
+    sls_runs = c.synth_sls_runs(built[sls_key]) if sls_key else []
+    sid = None
+    if dls_key or sls_key or 'depolarized' in built or 'mode_resolved' in built:
+        stating = (dls_sets + ([built['correlogram']] if dls_key == 'correlogram' else [])
+                   + sls_runs[:1])
+        wavelength = next((float(a.wavelength_nm) for a in stating
+                           if getattr(a, 'wavelength_nm', None) is not None), None)
+        values = _single_sample_values(c, dls_sets, eta if dls_key == 'correlogram' else None,
+                                       sls_runs[0] if sls_runs else None)
+        sid = c._mint_generated_sample(poly, solv, T, wavelength_nm=wavelength, **values)
+    if primary is not None:
+        c.inject_multi_angle_dls(primary, polymer_name=poly, solvent_name=solv,
+                                 sample_id=sid)
+        parts.append('multi-angle DLS' if dls_key == 'multi_dls' else 'two-mode DLS')
+    elif dls_key == 'correlogram':
         c.inject_correlogram(built['correlogram'], polymer_name=poly, solvent_name=solv,
                              concentration_g_per_mL=conc0, temperature_K=T,
-                             viscosity_Pa_s=eta)
+                             viscosity_Pa_s=eta, sample_id=sid)
         parts.append('correlogram')
     if 'depolarized' in built:
-        c.inject_depolarized(built['depolarized'], polymer_name=poly, solvent_name=solv)
+        c.inject_depolarized(built['depolarized'], polymer_name=poly, solvent_name=solv,
+                             sample_id=sid)
         parts.append('depolarized VV/VH (DDLS)')
     if 'mode_resolved' in built:
         n = len(c.inject_mode_resolved_tuple(
-            built['mode_resolved'], polymer_name=poly, solvent_name=solv))
+            built['mode_resolved'], polymer_name=poly, solvent_name=solv, sample_id=sid))
         parts.append(f'mode-resolved linked set ({n} DLS runs with '
                      f'traces incl. the c = 0 blank, + calibrant trace)')
     sls_added = False
-    for key in ('sls_zimm', 'sls_ff_sphere', 'sls_ff_debye', 'sls_ff_ellipsoid',
-                'sls_ff_mie', 'sls_ff_core_shell', 'sls_single_conc', 'sls_single_angle'):
-        if key in built:
-            c.inject_sls_set(built[key], polymer_name=poly, solvent_name=solv,
-                             prefill_calibration=calibrated)
-            parts.append(key.replace('sls_', 'SLS '))
-            sls_added = True
-            break
+    if sls_key is not None:
+        c.inject_sls_set(built[sls_key], polymer_name=poly, solvent_name=solv,
+                         prefill_calibration=calibrated, sample_id=sid)
+        parts.append(sls_key.replace('sls_', 'SLS ')
+                     + (f' ({len(sls_runs)} replicate series)' if len(sls_runs) > 1 else ''))
+        sls_added = True
     if 'trace' in built:
         c.inject_trace(built['trace'], label=f'{poly} / {solv}')
         parts.append('trace')

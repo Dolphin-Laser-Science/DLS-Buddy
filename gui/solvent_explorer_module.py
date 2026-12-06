@@ -3,9 +3,10 @@ gui/solvent_explorer_module.py
 ==============================
 
 The Solvent Explorer (a **Utilities sub-tab**): a global (no-sample), display-only
-calculator over the solvent-property library (`physics/solvents.py`). It is the
-standalone front-end for the estimate-tier solvents (which are never auto-filled into
-a measurement) and a visual companion to the Data-tab autofill.
+calculator over the solvent-property library (`physics/solvents.py`), and a visual
+companion to the Data tab, where a solvent the library carries, from either list,
+supplies a measurement's index and viscosity. It shows the library's validated range
+only, never an extrapolation: outside the range the readout says so.
 
 Its purpose is twofold:
   1. give the user the refractive index n and viscosity η at a chosen solvent +
@@ -47,8 +48,9 @@ from PySide6 import QtCore, QtWidgets
 
 from matplotlib.figure import Figure
 
-from core.formatting import format_pm
+from core.formatting import format_pm_display
 from core import units as U
+from core.data_models import KELVIN_AT_ZERO_CELSIUS
 from physics import solvents as solvents_lib
 from gui.help import section_header
 from gui.plot_controls import (
@@ -56,7 +58,7 @@ from gui.plot_controls import (
     themed_navtoolbar)
 from gui.solvent_picker import index_of_solvent, populate_solvent_combo
 from gui.theme import ThemedLabel, token as theme_token
-from gui.widgets import value_unit_row as _value_unit_row
+from gui.widgets import TOLERANCE_PM_HINT, value_unit_row as _value_unit_row
 
 
 # Curve hues (plots render on a white background — plot-background theming is deferred
@@ -83,14 +85,9 @@ class SolventExplorerModule(QtWidgets.QWidget):
             'Solvent Explorer — look up n and η for a solvent + temperature + wavelength',
             'A display-only calculator over the solvent-property library:',
             bullets=[
-                'All library solvents appear here, split into <b>Measured properties</b> '
-                'and <b>Estimated properties</b> — the second section is the '
-                'lower-confidence data, which the Data tab offers but never auto-fills.',
-                'Values never enter an analysis — this view only shows them '
-                '(use the Data tab to auto-fill a measurement).',
-                'Each curve is drawn only across the range the library covers; its '
-                'shaded band is <b>shown, never propagated</b> into any reported ± '
-                '(Theory-and-Equations-Guide §1.1.2).',
+                'The <b>Estimated properties</b> solvents are the lower-confidence data.',
+                'Values never enter an analysis from here.',
+                'More: Manual §11.4.',
             ]))
 
         # ---- top: form (left) + numeric readout (right) ----
@@ -141,7 +138,7 @@ class SolventExplorerModule(QtWidgets.QWidget):
         # ---- ONE shared figure: T-plot (left cell) + RI-vs-λ (right cell) ----
         # Short and wide (≈ half the old stacked height): the two plots resize
         # together on one canvas — the DLS correlogram grid pattern — and the freed
-        # vertical space goes to the form/readout above (owner request 2026-07-06).
+        # vertical space goes to the form/readout above.
         plots = QtWidgets.QWidget()
         pv = QtWidgets.QVBoxLayout(plots)
         pv.setContentsMargins(0, 0, 0, 0)
@@ -168,9 +165,11 @@ class SolventExplorerModule(QtWidgets.QWidget):
         outer.addWidget(plots, 1)
 
         self.band_note = ThemedLabel(
-            'Shaded band = conservative bound at each condition, including an '
-            'inter-laboratory allowance (Theory-and-Equations-Guide §1.1.2) — shown, '
-            'never propagated into an analysis SE. '
+            'Shaded band = conservative bound at each condition, with an '
+            'inter-laboratory allowance on n, and on η unless its source is a '
+            'critically evaluated reference correlation '
+            '(Theory Guide §1.1.2) — shown, never propagated into an '
+            'analysis SE. '
             'Curves stop where the library’s validity ends.',
             role='hint', size=11)
         self.band_note.setWordWrap(True)
@@ -241,7 +240,7 @@ class SolventExplorerModule(QtWidgets.QWidget):
                                self.temp_unit.currentText())
         except (ValueError, KeyError):
             return None
-        return k - 273.15
+        return k - KELVIN_AT_ZERO_CELSIUS
 
     def _wavelength_nm(self) -> Optional[float]:
         try:
@@ -267,8 +266,9 @@ class SolventExplorerModule(QtWidgets.QWidget):
             return
         name = self._current_solvent()
         if name is None:
-            self.n_readout.setText('')
-            self.eta_readout.setText('')
+            for readout in (self.n_readout, self.eta_readout):
+                readout.setText('')
+                readout.setToolTip('')
             self.eta_caveat.setText('')
             self._clear_plots()
             return
@@ -277,6 +277,7 @@ class SolventExplorerModule(QtWidgets.QWidget):
         t_c = self._temperature_C()
         lam = self._wavelength_nm()
         badge = self._tier_badge(tier)
+        sig = self.controller.settings.no_uncertainty_sig_figs
 
         # --- n readout ---
         n_val = None
@@ -285,11 +286,10 @@ class SolventExplorerModule(QtWidgets.QWidget):
         else:
             try:
                 n_val, n_unc = self.controller.solvent_value_n(name, lam, t_c)
-                # format_pm: the same PDG place-chooser the Data-tab autofill rounds
-                # with, so this readout and an autofilled cell can never disagree in
-                # their last digit.
+                # The same PDG place-chooser the Data tab's library cells are shown with,
+                # so this readout and such a cell can never disagree in their last digit.
                 self.n_readout.setText(
-                    f'n = <b>{format_pm(n_val, n_unc)}</b> &nbsp; {badge}')
+                    f'n = <b>{format_pm_display(n_val, n_unc, sig)}</b> &nbsp; {badge}')
             except ValueError as exc:
                 self.n_readout.setText(f'n — {exc}')
 
@@ -305,13 +305,17 @@ class SolventExplorerModule(QtWidgets.QWidget):
             try:
                 eta_val, eta_unc = self.controller.solvent_value_eta(name, t_c)
                 self.eta_readout.setText(
-                    f'η = <b>{format_pm(eta_val * 1e3, eta_unc * 1e3, "mPa·s")}</b> '
+                    f'η = <b>{format_pm_display(eta_val * 1e3, eta_unc * 1e3, sig, "mPa·s")}'
+                    f'</b> '
                     f'&nbsp; {badge}')
                 self.eta_caveat.setText(self._eta_caveat(info.get('eta_source_grade')))
             except ValueError as exc:
                 self.eta_readout.setText(f'η — {exc}')
                 self.eta_caveat.setText('')
 
+        # What the library's ± is, on each readout while it shows one.
+        for readout in (self.n_readout, self.eta_readout):
+            readout.setToolTip(TOLERANCE_PM_HINT if '±' in readout.text() else '')
         self._draw_plots(name, t_c, lam, n_val, eta_val)
 
     @staticmethod

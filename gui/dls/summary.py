@@ -10,40 +10,37 @@ from typing import Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from app.controller import DLS_DETAIL_SPECS
-from core.notes import Note
+from app.controller_dls import DLS_DETAIL_SPECS
+from core.notes import Note, render
 from core.workspace import is_row_flag
 from core.naming import measurement_display_name, measurement_hover_card, sample_display_name
 from gui.plot_controls import make_split_panels, pin_under_column
 from gui.export_helper import export_to_csv
 from gui.field_labels import has_honest_se
-from gui.notes_block import NotesBlock, qualifier_words
+from gui.notes_block import (NotesBlock, absent_pm_words, pm_basis_suffix, qualifier_words,
+                             repeats_hint)
+from core.notes import BASIS_CODES
 from gui.widgets import MeasurementPicker, marker_swatch, sidebar_measurement_order
-from core.formatting import format_fixed_sig, format_value_at_uncertainty
+from core.formatting import (format_fixed_sig, format_value_at_uncertainty,
+                             format_value_display)
 
-from gui.dls.tables import _qualified, _RESULT_ROW_TOOLTIPS, _readonly_table
+from gui.dls.tables import _RESULT_ROW_TOOLTIPS, _readonly_table
 from gui.dls.bases import _DeferredRepaint
+from gui.dls.common import GEOMETRIC_MEAN_SENTENCE
 
 
 #: The Summary tab's distribution-peak column header tooltip. A row saved before the peak's
 #: position became its geometric mean reloads as stored, the node (its exported `From` label
 #: has no '(geometric mean)').
 _SUMMARY_PEAK_TIP = (
-    "Each peak's geometric-mean Rh, the average of ln Rh over the peak (for a lognormal "
-    "fit, its fitted median), and its share of the intensity. A session saved by an earlier version shows the grid point with the most "
-    "weight instead until the fit is run again (Theory-and-Equations-Guide §3.4.1).")
+    GEOMETRIC_MEAN_SENTENCE + "See the Theory Guide §3.4.1.")
 
 
 _SUMMARY_PICKER_BULLETS = [
-    'Ticks pick which measurements the table shows when '
-    '<b>“Ticked only”</b> is on.',
-    'With “Ticked only” off, the table lists every DLS result.',
-    '<b>“Show fit details”</b> adds every other quantity each parametric fit reports, '
-    'a column per method you ran, each naming its fit.',
     'ⓘ on a cell marks how that number was obtained; hover to read it.',
-    '⚠ with a letter marks a failed precondition, stated in the line of that letter '
-    'under the per-measurement table; <b>click</b> either for what to do.',
-    'More: User-Manual §8.8.',
+    '⚠ with a letter marks a failed precondition; <b>click</b> it or its line for what '
+    'to do.',
+    'More: Manual §8.8.',
 ]
 
 
@@ -64,16 +61,14 @@ _SOURCE_LABELS = {
 }
 
 
-# The ± column says what kind of ± it holds where it is read (ui_style_guide R5.3: the
-# "statistical only" qualifier is never hidden), and a cell adds the estimator's word
-# when the classical-OLS opt-in produced it (`_fill_sample`).
-_SE_HEADER = '±SE (statistical)'
+# The ± column: each cell names its ±'s basis and count after it, and the estimator's word
+# when the classical-OLS opt-in produced it (`_fill_sample`), since the rows' bases differ.
+_SE_HEADER = '±SE'
 
 
 # The sample-level table's header tooltips: what the From column holds, and what a marker on
 # a row's Rh or ± says.
-_SAMPLE_FROM_TIP = (
-    'Where the value came from: its runs, angles or concentrations and the method.')
+_SAMPLE_FROM_TIP = 'Its runs, angles or concentrations and the method.'
 
 
 _SAMPLE_RH_TIP = (
@@ -86,7 +81,7 @@ _SAMPLE_RH_TIP = (
 # parametric columns, '—' from `_peak_cell([])` for the distribution ones.
 #
 # It is NOT a synonym for 'n/a': a stored NaN means the fit RAN and withheld its value
-# (owner decision D2), and that still reads 'n/a'. `format_fixed_sig` maps missing and
+# and that still reads 'n/a'. `format_fixed_sig` maps missing and
 # non-finite alike to 'n/a', so routing an absent value through it is what destroyed the
 # distinction; `_num` keeps it.
 _ABSENT = '—'
@@ -138,8 +133,9 @@ def _detail_quantity(name: str, unit: str) -> str:
     """The quantity half of a detail header: the name, then its unit in parentheses.
 
     Deliberately the same spelling `_RESULT_ROWS` uses for the Correlogram panel's row
-    labels, so `_RESULT_ROW_TOOLTIPS` keys both surfaces -- the owner-ruled μ₃/μ₄ caution
-    is then one string with one home, copied onto this table rather than restated in it.
+    labels, so `_RESULT_ROW_TOOLTIPS` keys both surfaces -- the μ₃/μ₄ caution, a constant
+    property of the method and so never a per-run flag, is then one string with one home,
+    copied onto this table rather than restated in it.
     `test_every_detail_quantity_is_spelled_as_the_correlogram_panel_spells_it` pins the
     parity for every quantity, not just the two that carry a caution today.
     """
@@ -236,15 +232,20 @@ def _last_headline_of(specs: List, method: str):
     return owned[-1] if owned else None
 
 
-def _with_passive_notes(cell, method: str, target, is_headline: bool, shown):
+def _with_passive_notes(cell, method: str, target, is_headline: bool, shown,
+                        populated=None):
     """Wrap a cell builder so a passive notice reaches the cell it is about.
 
-    The ⓘ is the neutral qualifier tier (ui_style_guide section 5): a passive note says
+    The ⓘ is the neutral qualifier tier: a passive note says
     how the fit was obtained, never that a precondition failed, so it must not borrow the
     ⚠ channel. This cell's tooltip is the one place on an analysis tab a record reaches.
     Where a cell carries BOTH -- a flagged value that also rests on a bound -- it takes
     the ⓘ in front and the notes block's marker behind, and its tooltip the marker's
     popup and then the notices (`_SummaryTab._replace_table`).
+
+    A depolarized run's sizes take the `vh_family` qualifier the same way, read off the
+    run's polarization (the record's `polarization_state`), never stored on its row: on
+    each method's headline column, its size, where the run has that fit (`populated`).
     """
     def build(r):
         base = cell(r)
@@ -256,6 +257,9 @@ def _with_passive_notes(cell, method: str, target, is_headline: bool, shown):
             for key, sentences in notes.items():
                 if not key or key not in shown:
                     mine.extend(sentences)
+            if (populated is not None and r.get('polarization_state') == 'VH'
+                    and populated(r)):
+                mine.append(render(Note('vh_family'), counted=True))
         if not mine:
             return base
         # The cell may already be (text, tooltip), (text, tooltip, ICON) -- the
@@ -299,15 +303,15 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
         self.checklist = MeasurementPicker(
             self.controller, self.selection, kinds=('dls',),
             label_fn=measurement_display_name, header_fn=sample_display_name,
-            tooltip_fn=measurement_hover_card, title='Measurements',
-            help_text='Tick measurements to filter the Summary table.',
+            tooltip_fn=lambda lm: measurement_hover_card(lm, run_name=self.controller.current_run_name),
+            title='Runs',
+            help_text='Tick runs, with <b>Ticked only</b> on, to filter the Summary table.',
             help_bullets=_SUMMARY_PICKER_BULLETS)
         self.checklist.selectionChanged.connect(self._on_selection_changed)
         left.addWidget(self.checklist, 1)      # the picker takes the column's spare height
 
         self.ticked_only = QtWidgets.QCheckBox('Ticked only')
-        self.ticked_only.setToolTip('Show only the measurements ticked above '
-                                    '(otherwise every measurement that has results).')
+        self.ticked_only.setToolTip('Off, the table lists every run that has results.')
         self.ticked_only.toggled.connect(self._refresh_tables)
         left.addWidget(self.ticked_only)
 
@@ -316,10 +320,9 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
         # while the how-to-use sits in the picker's "?" badge above.
         self.show_details = QtWidgets.QCheckBox('Show fit details')
         self.show_details.setToolTip(
-            'Add every other quantity each parametric fit reports — the decay rate, the '
-            'moments, the fitted order and baseline, the amplitude fractions and the '
-            'stretch. These come from a single correlogram, so none carries an '
-            'uncertainty; see the Theory-and-Equations-Guide §3.')
+            'Adds every other quantity each parametric fit reports. These come from a '
+            'single correlogram, so none carries an uncertainty; see the '
+            'Theory Guide §3 and Manual §8.8.')
         self.show_details.toggled.connect(self._refresh_tables)
         left.addWidget(self.show_details)
 
@@ -332,17 +335,17 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
         # Export and the status pinned at the column's foot (§3 column template).
         pin_under_column(splitter, self.export_button, self.status)
 
-        right.addWidget(QtWidgets.QLabel('<b>Per-measurement results</b>'))
-        self.per_meas_table = _readonly_table(['Sample', 'Measurement'], [])
+        right.addWidget(QtWidgets.QLabel('<b>Per-run results</b>'))
+        self.per_meas_table = _readonly_table(['Sample', 'Run'], [])
         right.addWidget(self.per_meas_table, 1)
-        # The flagged rows' notes under the table (R8.6): each distinct cause once, the
+        # The flagged rows' notes under the table: each distinct cause once, the
         # runs counted, a marker on each value it is about; the sample-level rows' after
         # them, their letters continuing, a marker on each row's Rh or ± cell.
-        self.notes_block = NotesBlock(what='runs')
+        self.notes_block = NotesBlock(what='runs', run_name=self.controller.current_run_name)
         self.notes_block.watch(self.per_meas_table)
         right.addWidget(self.notes_block)
         right.addWidget(QtWidgets.QLabel('<b>Sample-level R<sub>h</sub></b> '
-                                         '(averages, Γ–q², D–c)'))
+                                         '(averages, Γ vs q², D vs c)'))
         self.sample_table = _readonly_table(
             ['Sample', 'Source', 'R<sub>h</sub> (nm)', _SE_HEADER, 'R<sub>h</sub> Type', 'From'], [])
         self.notes_block.watch(self.sample_table)
@@ -395,7 +398,7 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
 
         With `show_details`, each parametric method that ran expands from its headline to
         the full set its detail spec names. The detail columns are built from that spec
-        (`app.controller.DLS_DETAIL_SPECS`), never listed again here, so a quantity
+        (`app.controller_dls.DLS_DETAIL_SPECS`), never listed again here, so a quantity
         added there appears without a second edit -- the same one-spec rule that governs
         what the durable row saves.
 
@@ -470,11 +473,11 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
             first_col_of.setdefault(method, idx)
 
         out = []
-        for idx, (header, _populated, cell, method, target, tip) in enumerate(live):
+        for idx, (header, populated, cell, method, target, tip) in enumerate(live):
             is_headline = first_col_of.get(method) == idx
             out.append((header,
                         _with_passive_notes(cell, method, target, is_headline,
-                                            shown.get(method, frozenset())),
+                                            shown.get(method, frozenset()), populated),
                         tip))
         return out
 
@@ -496,8 +499,8 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
             [(r['measurement_label'], tuple(n for ns in r['flag_notes'].values() for n in ns))
              for r in recs], n_total=len(recs))
         cols = self._per_meas_columns(recs, sig, self.show_details.isChecked())
-        headers = ['Measurement', *[h for h, _cell, _tip in cols]]
-        # Header tooltips are index-aligned with `headers`, so the Measurement column
+        headers = ['Run', *[h for h, _cell, _tip in cols]]
+        # Header tooltips are index-aligned with `headers`, so the Run column
         # takes the leading '' rather than the first data column's caution.
         header_tips = ['', *[tip for _h, _cell, tip in cols]]
 
@@ -512,7 +515,7 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
                 rows.append(_GroupRow(current_sample))
             iid = r.get('item_id') or ''
             lm = ws.get(iid)
-            # The Measurement cell carries item 1's hover card, like every other
+            # The Run cell carries the run's hover card, like every other
             # surface that names a run, and the run's plot swatch when it is TICKED.
 
             # Gated on the ticked set EXPLICITLY, the way `MeasurementPicker`'s painter
@@ -522,7 +525,8 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
             # claim, and with "Ticked only" off this table lists unticked runs.
             ticked = iid in set(self.selection.ids())
             name = (r['measurement_label'],
-                    measurement_hover_card(lm) if lm is not None else '',
+                    measurement_hover_card(lm, run_name=self.controller.current_run_name)
+                    if lm is not None else '',
                     marker_swatch(self.selection.color_for(iid),
                                   self.selection.marker_for(iid))
                     if ticked else QtGui.QIcon())
@@ -551,28 +555,32 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
         rows = []
         for r in recs:
             se = r['rh_se']
-            # With an honest SE, round Rh to the place its σ supports and
-            # show the SE at that same place, so value and ± agree (45 ± 1, not 45.2 ± 1.03).
-            # Without one, fall back to the documented fixed-sig precision — never a ±.
-            # A classical-OLS ± (the Settings opt-in) says so IN the cell: the estimator
-            # travels with the number it qualifies (invariant 8 clause A), in the same
-            # words the Cross-Sample ρ cell and the export use.
+            # With an honest SE, round Rh to the place its σ supports and show the SE at that
+            # place (45 ± 1, not 45.2 ± 1.03); a σ that would round Rh to zero leaves Rh at
+            # the knob beside it (4 and 60). Without one, the fixed-sig precision. The ±
+            # cell's words, read off the row: its basis and count, "0.42 (3 repeats)", then
+            # a classical-OLS estimator (invariant 8 clause A, as the Cross-Sample ρ cell
+            # and the export say it); with no ±, why ("no ±: <reason>") in the dash's place.
+            # A ± from repeats says in its tooltip what it covers.
+            row = SimpleNamespace(**r)
+            se_tip = ''
             if has_honest_se(se):
-                rh_cell = format_value_at_uncertainty(r['rh_nm'], se)
-                # The column says the ± is statistical; a row's estimator is its word,
-                # read off the row's fields by the one helper.
-                words = qualifier_words(SimpleNamespace(**r), ('rh_se',), whole=False,
-                                        exclude=('se_regression',))
-                se_cell = _qualified(format_value_at_uncertainty(se, se), words)
+                rh_cell = format_value_display(r['rh_nm'], se, sig)
+                se_cell = format_value_at_uncertainty(se, se) + pm_basis_suffix(
+                    row, ('rh_se',), more=qualifier_words(row, ('rh_se',), whole=False,
+                                                          exclude=BASIS_CODES))
+                se_tip = repeats_hint(row, ('rh_se',))
             else:
                 rh_cell = format_fixed_sig(r['rh_nm'], sig)
-                se_cell = '—'
+                se_cell = absent_pm_words(row, ('rh_se',)) or '—'
             # The row's verdict, read off its notes, marks the value and the ± each note is
-            # about, as the per-measurement table marks its cells (ui_style_guide §5).
+            # about, as the per-measurement table marks its cells.
             notes = tuple(r.get('notes') or ())
             if notes:
                 rh_cell = (rh_cell, '', None, (notes, ('rh_nm',), True))
-                se_cell = (se_cell, '', None, (notes, ('rh_se',), False))
+                se_cell = (se_cell, se_tip, None, (notes, ('rh_se',), False))
+            elif se_tip:
+                se_cell = (se_cell, se_tip)
             rows.append([
                 r['sample_label'],
                 _SOURCE_LABELS.get(r['source_kind'], r['source_kind']),
@@ -595,8 +603,8 @@ class _SummaryTab(_DeferredRepaint, QtWidgets.QWidget):
         painted as one spanning band.
 
         The tuple forms exist so a marked cell can explain itself where the mark appears
-        (ui_style_guide §5: a soft, always-on interpretive caveat belongs in a passive
-        tooltip) and so a run can carry its plot swatch beside its name. Plain strings
+        (a soft, always-on interpretive caveat belongs in a passive tooltip) and so a
+        run can carry its plot swatch beside its name. Plain strings
         still work unchanged -- `_fill_sample` passes them for every cell but a noted
         row's Rh and ± -- and that back-compatibility is asserted, not assumed.
 

@@ -10,9 +10,9 @@ We invert the FIELD ACF g1 (not |g1|^2) on a grid of decay rates Gamma_n
 
     g1(tau_m)  ~  sum_n  x_n exp(-Gamma_n tau_m)             (A x)_m
 
-with a single-Gamma kernel A[m, n] = exp(-Gamma_n tau_m). This is the accepted-
-standard DLS distribution inversion (Berne & Pecora 2000 Sec. 8.11 + App. 4.C):
-g1 is recovered from the measured correlogram through the Siegert relation
+with a single-Gamma kernel A[m, n] = exp(-Gamma_n tau_m). The kernel is the forward model
+the inversion solves: a polydisperse g1 as a superposition of exponentials (Berne & Pecora
+2000 Sec. 8.11, Eq. 8.11.4), with g2 and g1 related as in their App. 4.C. g1 is recovered from the measured correlogram through the Siegert relation
 g2 - 1 = beta |g1|^2 (Chu 1991), so the fit lives in g1-space and keeps the full
 cross-term structure of a multimodal g1. (The older diagonal form
 |g1|^2 ~ sum_n x_n exp(-2 Gamma_n tau_m) is the "cross-terms-negligible"
@@ -43,8 +43,8 @@ TWO WEIGHTING FORMS, requested per fit through `weighting` and recorded on the r
 'biganzoli' form). Beside the form, a result records WHAT THAT WEIGHT READ -- which
 per-channel sample time and which run-duration form the variance was evaluated on
 (`DistributionResult.sample_time_provenance` / `run_duration_form`, the cumulant result's
-vocabulary). An UNWEIGHTED fit is deliberately NOT among the forms: that is the pedestal
-regression above.
+vocabulary). An UNWEIGHTED fit is deliberately NOT among the forms: it forms the
+pedestal described above.
 
   'g1-squared' takes Var(g2-1) as constant across channels, which leaves w = y^2 --
   the recovered g1, squared. It is the OLDER form, kept selectable: it needs no input
@@ -56,7 +56,7 @@ regression above.
 
     * sigma is the relative per-channel SD of g2-1 of Biganzoli and Ferri (2018)
       Eq. (9), exact in Gamma, through the one implementation of that equation in the
-      tree (`utilities._biganzoli_sd`, reached by `cumulants._sourced_sigma`, so both
+      tree (`channel_noise._biganzoli_sd`, reached by `cumulants._sourced_sigma`, so both
       fitters read one variance at one evaluation point). That point is the Gamma and
       beta of an order-1 uniform cumulant fit -- Koppel's prescription, the prose after
       his Eq. 26, printed p. 4818: to keep the variance "as general as possible,
@@ -80,11 +80,11 @@ regression above.
       root), so the delta-method factor g1^2 is this program's, from its g1-space fit.
       The first pass's own result is not reported, and the fit costs about twice as long.
 
-THE WEIGHT'S SCALE, and the anchor. The overall scale cancels in the NNLS argmin, in
-the lognormal arm's OBJECTIVE (`absolute_sigma=False`) and at any FIXED alpha. It does
-NOT cancel in the alpha selection: rescaling w by c reparametrizes the Tikhonov objective
-as alpha -> alpha/sqrt(c), so the selected alpha slides by sqrt(c) across the fixed
-[alpha_min, alpha_max] sweep -- and w = |g2-1-baseline|/beta makes the per-run beta
+THE WEIGHT'S SCALE, and the anchor. The overall scale cancels in the NNLS argmin and in
+the lognormal arm's OBJECTIVE (`absolute_sigma=False`). It does NOT cancel in a
+regularized fit, whose alpha is absolute: rescaling w by c reparametrizes the Tikhonov
+objective as alpha -> alpha/sqrt(c), so the selected alpha slides by sqrt(c) across the
+fixed [alpha_min, alpha_max] sweep -- and w = |g2-1-baseline|/beta makes the per-run beta
 exactly such a rescale (a beta-halving is c = 2, a slide of sqrt(2) = 1.41x, about one
 step of the default 40-point six-decade sweep, 1.43x). The automatic selectors track the
 shift, so the recovered distribution is near-invariant until the tracked optimum
@@ -101,7 +101,7 @@ SHAPE. A WEIGHT THAT CANNOT BE FORMED falls back rather than refusing: if Eq. (9
 refuses an input, the order-1 fit does not fit, or a first pass leaves the anchor
 nothing to match, the fit runs under the 'g1-squared' weight, records that form and
 carries a `weight_fallback_g1` record naming the cause; a fit whose SOLVER fails after
-the weight was formed is an ordinary fit failure, unchanged. The weight is a precision
+the weight was formed is an ordinary fit failure. The weight is a precision
 map that improves the FIT only; no statistical +/- is ever
 reported from a single correlogram (invariant 8) -- Schätzel 1990 (the correlated,
 non-uniform correlator noise this diagonal approximates) is exactly why a single-shot ±
@@ -161,6 +161,7 @@ from analysis.dls._common import (
 from analysis.dls.cumulants import (
     CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM, _dead_channel_note, size_range_check,
     _sourced_sigma, fit_cumulants)
+from analysis.dls.cumulants import _WEIGHT_CAUSES as _CUMULANT_WEIGHT_CAUSES
 from core.notes import Note, RefusedInputs
 
 
@@ -170,14 +171,14 @@ from core.notes import Note, RefusedInputs
 # 2018 Eq. (9) at Koppel's evaluation point; Maier et al. 1999 p. 4674 for the spectrum the
 # g1 factor is read from); 'g1-squared', the older form that takes Var(g2-1) as constant
 # across channels and leaves w = y^2, kept selectable so a result reported under it can be
-# reproduced. An UNWEIGHTED fit is NOT on the roster: on a recovered g1 it is the pedestal
-# regression the module docstring records, so it is refused rather than offered.
+# reproduced. An UNWEIGHTED fit is NOT on the roster: on a recovered g1 it forms the
+# pedestal the module docstring describes, so it is refused rather than offered.
 DISTRIBUTION_WEIGHTINGS = ('biganzoli', 'g1-squared')
 
 # The distribution arms' default weighting, chosen HERE and nowhere else: `weighting=None`
 # on any of the three fits means this constant, so the program-wide default is one line to
 # move and every result records which value produced it. The sourced diagonal weight is
-# the default (owner-ruled 2026-09-20): the older form's premise -- one variance on every
+# the default, chosen for its direct source: the older form's premise -- one variance on every
 # channel -- is measured false on real correlators, and the Theory-and-Equations-Guide's
 # "The residual weight" carries the evidence. The one request resolves to the classical
 # limit on an instrument that reports no mean count rate, so the default runs everywhere;
@@ -205,25 +206,30 @@ DEFAULT_RECORDED_DISTRIBUTION_WEIGHTINGS = frozenset({
 })
 
 # The words the `weight_fallback_g1` record prints for why the sourced weight was not
-# formed, by the key its refusal carries (`_WeightNotFormed.cause`): Eq. (9)'s
-# refusals, keyed as `cumulants._WEIGHT_CAUSES` keys them, then this arm's own -- the first
-# pass the weight is evaluated on, and the anchor (`_anchor_weight`).
+# formed, by the key its refusal carries (`_WeightNotFormed.cause`): the cumulant arm's
+# causes, read from their home (Eq. (9)'s refusals and the first pass), then this arm's
+# own, the scale anchor's refusals (`_anchor_weight`).
 _WEIGHT_CAUSES = {
-    'decay_per_sample_time': 'decay per sample time ≤ 0 or not finite',
-    'lag_index': 'a sample time contradicts its lag',
-    'run_duration': 'the run duration not past the last lag',
-    'count_rate': 'a count rate unusable for shot noise',
-    'channel_sd': 'a per-channel SD ≤ 0 or not finite',
-    'first_pass': 'the first pass did not fit',
+    **_CUMULANT_WEIGHT_CAUSES,
     'weight_entry': 'a weight entry < 0 or not finite',
     'spectrum_zero': 'a first-pass spectrum of zeros',
     'scale_anchor': 'a scale anchor outside the float range',
 }
 
+# The mode-amplitude floor: below about 2 % of the total scattered intensity a mode's
+# contribution should not be evaluated (Sedlak 2001, Physical Chemistry of Polyelectrolytes
+# ch. 1, pp. 7-8, one of his two requirements for evaluating a mode; the dashed-line caveat
+# of Sedlak & Amis 1992a p. 820), his "approximately" read as 0.02. It gates a NOTE on a
+# peak or a mode point, never whether it is reported. The Distribution sub-tab's and the
+# Mode Map's floor control start from it, the user sets the value per run, and every
+# inversion records the value it ran with (`DistributionResult.amplitude_floor`), so a
+# reader judges a fit by its own floor (invariant 4: a documented default, a parameter).
+DEFAULT_AMPLITUDE_FLOOR = 0.02
+
 @dataclass
 class DistributionResult:
-    """A decay-rate / size distribution from NNLS or CONTIN."""
-    method: str                       # 'nnls' or 'contin'
+    """A decay-rate / size distribution from NNLS, CONTIN or the lognormal fit."""
+    method: str                       # 'nnls', 'contin' or 'lognormal'
     alpha: Optional[float]            # regularization parameter (None for NNLS)
     # the grid (paired: rh_grid_nm[i] corresponds to gamma_grid_s_inv[i])
     rh_grid_nm: np.ndarray
@@ -278,22 +284,26 @@ class DistributionResult:
     # carries `DLSMeasurement.duration_s`, so 1/(M - k) = Delta_t_k / (T - tau_k)),
     # 'infinite' (none carried: the T -> infinity form, a named practicality divergence), or
     # '' when this fit read no duration. The weighting says which variance ran; this says
-    # only which form of its 1/(M - k). All three travel out of the program as values
-    # (`tests/test_export.py::test_the_distribution_export_writes_what_its_weight_read`
-    # pins it). Both fields are `CumulantResult`'s, in its vocabulary, and both
-    # default to '' -- a record written before they existed read neither input either.
+    # only which form of its 1/(M - k). All three travel out of the program as values in
+    # the distribution export. Both fields are `CumulantResult`'s, in its vocabulary, and
+    # both default to '' -- a record written before they existed read neither input either.
     run_duration_form: str = ''
-    # The lognormal arm's FITTED median, exp(mu); NaN for NNLS and CONTIN, which fit no
-    # parameter. It is the geometric mean of a lognormal, the arm's own parameter, so the
+    # The lognormal arm's median, exp(mu): the fitted one when the fit converges, the seed's
+    # exp(mu0) when it does not; NaN for NNLS and CONTIN, which fit no parameter. It is the geometric mean of a lognormal, the arm's own parameter, so the
     # arm's one peak reports it as `DistributionPeak.mean_rh_nm`. Not exact for a population
     # that runs past either end of the grid: the model is normalised on the grid, so the fit
-    # moves mu outward to stand in for the weight it cannot place (measured on a planted
-    # 500 nm population of log-width 0.6: about +0.47 in ln).
+    # moves mu outward to stand in for the weight it cannot place.
     median_rh_nm: float = float('nan')
-    # The geometric mean of the lobe that holds `peak_rh_nm`'s node, the lobe delimited by
-    # `scan_distribution_peaks` with no floor (`peak_lobe_geometric_mean_nm`); the
+    # The geometric mean of the lobe that holds `peak_rh_nm`'s node, over that lobe's own
+    # weights from `scan_distribution_peaks` (`peak_lobe_geometric_mean_nm`); the
     # lognormal's fitted median for that arm. NaN where `peak_rh_nm` is.
     peak_mean_rh_nm: float = float('nan')
+    # The amplitude floor this fit was run with, a fraction of the total intensity
+    # (`DEFAULT_AMPLITUDE_FLOOR`): the inversion only records it, and every reader of the
+    # fit's peaks judges a lobe against this value, so the fit, its peak table, its Summary
+    # row and its export answer to one floor. Defaulted so a result built without it reads
+    # the program's default.
+    amplitude_floor: float = DEFAULT_AMPLITUDE_FLOOR
 
 
 @dataclass
@@ -302,12 +312,17 @@ class LCurveResult:
 
     Despite the name (kept for backward compatibility), this holds the sweep for
     ANY of the three alpha-selection methods — GCV, the L-curve corner, or the
-    Provencher F-test. `dof_eff` is populated for GCV and the F-test (both need the
-    Tikhonov hat-trace); `ftest_fc` only for the F-test; `gcv` only for GCV.
+    Provencher F-test. `dof_eff`, the trace of the unconstrained Tikhonov hat matrix per
+    alpha, is populated for GCV, whose count it is, and for the F-test, which reads it only
+    to find a usable reference solution; `ftest_fc` and `ftest_ndf0` only for the F-test;
+    `gcv` only for GCV.
 
     `dof_eff` comes from ONE decomposition of the weighted design, shared by every alpha
     of the sweep (`_tikhonov_filter_basis`), so it is non-increasing in alpha by
-    construction. `gcv` holds the score the GCV-family selector actually MINIMIZED —
+    construction. The F-test's count is `ftest_ndf0`, the reference solution's degrees of
+    freedom with the ordinates that solution holds at zero eliminated
+    (`_ftest_reference_dof`), NaN where no count exists; it equals `dof_eff` at the
+    reference alpha only when that solution holds no ordinate at zero. `gcv` holds the score the GCV-family selector actually MINIMIZED —
     the classical functional at γ = 1, Lukas's robust one (RGCV) below it, which is why
     `ContinResult` records the γ beside the selector's name.
 
@@ -315,7 +330,7 @@ class LCurveResult:
     vector (Hansen & O'Leary 1993 p. 1495; Scotti et al. 2015 §II.A), what
     `_lcurve_corner` plots against the residual. `solution_norms` holds ‖L x‖², the
     seminorm the fit actually penalises: a diagnostic of how much smoothing each alpha
-    bought, and NO LONGER the L-curve's axis (`_regularization_seminorm_sq` says why).
+    bought, and NOT the L-curve's axis (`_regularization_seminorm_sq` says why).
     Its name is kept for the same reason this class's is — a session saved before the
     split reads back truthfully, and its L-curve was selected on the seminorm. `x_norms`
     is None only on such a record; every sweep and every user-fixed alpha populates it.
@@ -325,10 +340,11 @@ class LCurveResult:
     solution_norms: np.ndarray        # ||L x||^2 (regularization seminorm; a diagnostic)
     optimal_alpha: float
     optimal_index: int
-    dof_eff: Optional[np.ndarray] = None    # Tikhonov effective DOF per alpha (GCV + F-test)
+    dof_eff: Optional[np.ndarray] = None    # unconstrained hat trace per alpha (GCV + F-test)
     ftest_fc: Optional[np.ndarray] = None   # cumulative F ("probability to reject") per alpha
     gcv: Optional[np.ndarray] = None        # the GCV-family score per alpha (minimized)
     x_norms: Optional[np.ndarray] = None    # ||x||^2 per alpha (the L-curve's solution axis)
+    ftest_ndf0: Optional[float] = None      # the F-test's reference degrees of freedom
 
 
 @dataclass
@@ -359,13 +375,13 @@ class ContinResult:
     Under either flag the alpha reported IS the one at that end of the range -- for GCV
     and the F-test because the state is read off the selected index, for the L-curve
     because a window that missed the corner reports the end its state names
-    (`_lcurve_corner`; owner-ruled 2026-09-21) -- so the flag, the note and the plot's
-    edge halo all describe the alpha the distribution was computed at. Both derive from
-    ONE end state per fit, so they are exclusive whenever the sweep has two or more
-    points; a one-point sweep is both edges under the index-derived selectors (GCV, the
-    F-test) and 'no corner' under the L-curve; a user-supplied alpha sets neither (there
-    is no sweep). Both flag, neither withholds: the distribution is always returned
-    (CLAUDE.md invariant 4, flag-not-refuse).
+    (`_lcurve_corner`) -- so the flag, the note and the plot's edge halo all describe the
+    alpha the distribution was computed at. Both derive from ONE end state per fit, so
+    they are exclusive whenever the sweep has two or more points; a one-point sweep is
+    both edges under the index-derived selectors (GCV, the F-test) and 'no corner' under
+    the L-curve; a user-supplied alpha sets neither (there is no sweep). Both flag,
+    neither withholds: the distribution is always returned (invariant 4,
+    flag-not-refuse).
 
     `alpha_reliable` and its precondition notes are the family pair every parametric
     result carries (CumulantResult's shape): the end state gives its note through
@@ -422,12 +438,11 @@ def _alpha_state_note(state: str, alpha: float) -> Optional[Note]:
 # ---------------------------------------------------------------------------
 
 # Iteration budget for scipy.optimize.nnls, as a multiple of the number of unknowns.
-# scipy's own default is 3n, which one committed real correlogram exceeds at one alpha of
-# its 40-point sweep (a 298x100 augmented system: 300 raises, 1000 converges, 10000 gives
-# the identical vector) -- and an uncaught raise there cost the user the whole
-# distribution. A budget, not a tolerance (invariant 4: no physics threshold hides here):
-# nnls stops on optimality, so raising the cap never changes a solve that already
-# converged. Serves every _solve_distribution caller (fit_contin's sweep and fit_nnls).
+# scipy's own default is 3n, which a real correlogram can exceed at one alpha of a sweep,
+# and an uncaught raise there would cost the user the whole distribution. A budget, not a
+# tolerance (invariant 4: no physics threshold hides here): nnls stops on optimality, so
+# raising the cap never changes a solve that already converged. Serves every
+# _solve_distribution caller (fit_contin's sweep and fit_nnls).
 NNLS_MAXITER_FACTOR = 10
 
 
@@ -503,6 +518,7 @@ def _distribution_summary(
     weighting: str,
     sample_time_provenance: str,
     run_duration_form: str,
+    amplitude_floor: float,
     median_rh_nm: float = float('nan'),
 ) -> DistributionResult:
     """Assemble a DistributionResult from a raw solver solution x.
@@ -511,11 +527,12 @@ def _distribution_summary(
     `RECORDED_DISTRIBUTION_WEIGHTINGS` -- passed in rather than inferred from `w`, since
     the sourced weight and the form it falls back to are the same array shape.
     `sample_time_provenance` and `run_duration_form` say what that weight READ, resolved
-    from the recorded form by `_distribution_weight_disclosure`. All three are keyword-only
-    with NO default, so a return path that forgets one fails loudly here rather than
-    recording a fit as having read something it did not. `median_rh_nm` is the lognormal
-    arm's fitted exp(mu), the only arm with one; where it is finite it is also the
-    result's `peak_mean_rh_nm`.
+    from the recorded form by `_distribution_weight_disclosure`. `amplitude_floor` is the
+    floor the caller ran the fit with, recorded and never read here. All four are
+    keyword-only with NO default, so a return path that forgets one fails loudly here
+    rather than recording a fit as having read something it did not. `median_rh_nm` is
+    the lognormal arm's exp(mu), the only arm with one (the seed's on a fit that does not
+    converge); where it is finite it is also the result's `peak_mean_rh_nm`.
 
     A summary withheld below carries `summary_withheld`, a precondition of the summary
     values that fails no flag, ahead of `notes`: `success` stays as the inversion set it.
@@ -525,10 +542,9 @@ def _distribution_summary(
     # returning the unnormalized vector. Three reasons it has to be NaN and not `x`:
     # `weights` is documented as "normalized intensity weights (sum = 1)", so handing back
     # an unnormalized vector breaks that contract silently; `mean_rh` computed from it is
-    # meaningless; and -- the one that actually bit -- `peak_rh = rh_grid[argmax(weights)]`
-    # is UNCHANGED by any guard on the mean, so an all-equal degenerate vector still
-    # reports the smallest grid point as "the peak", a perfectly plausible small size.
-    # Guarding the divisor alone fixed the mean and left the peak lying (spec-03 review).
+    # meaningless; and `peak_rh = rh_grid[argmax(weights)]` is UNCHANGED by any guard on
+    # the mean, so an all-equal degenerate vector would report the smallest grid point as
+    # "the peak", a perfectly plausible small size.
     withheld = not (math.isfinite(total) and total > 0)
     if not withheld:
         weights = x / total
@@ -574,6 +590,7 @@ def _distribution_summary(
         run_duration_form=run_duration_form,
         median_rh_nm=median_rh,
         peak_mean_rh_nm=peak_mean_rh,
+        amplitude_floor=float(amplitude_floor),
     )
 
 
@@ -582,13 +599,13 @@ def _prepare_distribution_inputs(
     rh_min_nm, rh_max_nm, n_grid, skip_initial_channels=0,
 ):
     """Shared setup for NNLS/CONTIN/lognormal: window, live channels, baseline, beta,
-    grid, A, y -- and the dead-channel note (or '') as the last element.
+    grid, A, y -- and the dead-channel note (or None) as the last element.
 
     The inversion works on the LIVE channels only (`_common.live_channels`, one rule for
     every fitter): a dead channel at g2-1 = -1 sits exactly where the tail statistics read
-    the baseline and beta, and it pulled NNLS on the committed dead-tail correlogram to a
-    baseline of -0.67, a beta of 1.4 and a tenfold-wrong size, green. The returned `tau`
-    and `g2m1` are therefore the live channels; the note counts what was dropped.
+    the baseline and beta, and would drag both, and so the size, while the fit stayed
+    green. The returned `tau` and `g2m1` are therefore the live channels; the note counts
+    what was dropped.
 
     A baseline the CALLER supplied at or above the peak of those channels is refused, as
     the linear cumulant refuses it: the subtraction leaves no positive signal to invert,
@@ -598,7 +615,7 @@ def _prepare_distribution_inputs(
     exactly when it fires. An ESTIMATED baseline is never refused: it is measured on the
     data, so a tail mean at the peak is a property of the correlogram, not a misplaced
     input. Not extended to a supplied baseline just below the peak: placing the region
-    there is misuse, not a condition to judge (the owner's decision, 2026-10-16).
+    there is misuse, not a condition to judge.
     """
     tau, g2m1, alive = _apply_tau_window_live(
         measurement.delay_times_s, measurement.correlogram,
@@ -623,9 +640,8 @@ def _prepare_distribution_inputs(
         beta = _estimate_beta(tau, g2m1, baseline)
     # isfinite as well as > 0: `beta <= 0` admits nan AND +inf, and every line below
     # divides by beta -- an infinite one silently yields a signal of zeros, a NaN one a
-    # signal of NaNs, and neither reaches the user as an error. `_estimate_beta` now
-    # guarantees a positive finite value, but a USER-supplied beta arrives unchecked
-    # (2026-07-31 spec-01).
+    # signal of NaNs, and neither reaches the user as an error. `_estimate_beta`
+    # guarantees a positive finite value, but a USER-supplied beta arrives unchecked.
     if not (math.isfinite(beta) and beta > 0):
         raise ValueError(f"beta must be a positive finite number, got {beta!r}.")
 
@@ -642,18 +658,18 @@ def _prepare_distribution_inputs(
     # SIGN-PRESERVING recovery: in the long-lag noise floor u is zero-mean and dips
     # negative; a hard clip-at-0 would keep only the positive excursions and rectify
     # that noise into a POSITIVE g1 pedestal, which a non-negative fit absorbs as
-    # spurious large-Rh weight (the noisy-unimodal mean-Rh regression). Taking
-    # the signed square root keeps the noise zero-mean, so no pedestal forms; the
+    # spurious large-Rh weight, biasing the mean Rh of a noisy unimodal sample upward.
+    # Taking the signed square root keeps the noise zero-mean, so no pedestal forms; the
     # fitted model A x (a true non-negative g1) still only chases the real signal.
     y = np.sign(u) * np.sqrt(np.abs(u))
     # Delta-method inverse-variance weight of the recovered g1: a (locally uniform)
     # g2-1 noise through the sqrt gives Var(g1) prop 1/|u|, so w prop |u| = y^2. The
-    # overall scale cancels at any FIXED alpha (and for NNLS) but NOT in the alpha
-    # selection: w carries 1/beta, and rescaling w by c slides the selected alpha by
-    # sqrt(c) across the fixed sweep (module docstring); noise-floor channels
-    # (|u| -> 0) get ~0 weight. (Note sqrt(w) y = u exactly, so the weighted fit
-    # targets the same unbiased (g2-1)/beta as the legacy diagonal kernel, but
-    # through a cross-term-preserving g1 design -- noise-robust AND phantom-free.)
+    # overall scale cancels for NNLS but NOT under a Tikhonov alpha: w carries 1/beta,
+    # and w -> c w is the fit at alpha/sqrt(c), so a fixed alpha does not compensate and
+    # the selected alpha slides by sqrt(c) across the fixed sweep (module docstring);
+    # noise-floor channels (|u| -> 0) get ~0 weight. (Note sqrt(w) y = u exactly, so the
+    # weighted fit targets the same unbiased (g2-1)/beta as the diagonal |g1|^2 kernel,
+    # but through a cross-term-preserving g1 design -- noise-robust AND phantom-free.)
     w = y ** 2
     return (tau, g2m1, baseline, baseline_estimated, beta, beta_estimated,
             q, rh_grid, gamma_grid, A, y, w, dead_note)
@@ -721,10 +737,10 @@ def _weight_fallback_note(cause: Optional[str] = None) -> Note:
     The cumulant arm's house pattern (`cumulants._fit_cumulants_nonlinear`, "A weight that
     cannot be formed"): the fit runs, under the form it fell back to, and the record says
     so and why. A fallback weight is a RECORD at every level and on every arm, never a
-    failed precondition, and no verdict reads it (a recommendation the owner accepted,
-    2026-10-16, this docstring the distribution arms' home of it): the fallback IS the
-    'g1-squared' fit, and that fit asked for by name carries the same verdicts. It is
-    disclosed by the recorded form (`DistributionResult.weighting`) and by this note.
+    failed precondition, and no verdict reads it (this docstring is the distribution
+    arms' home of that rule): the fallback IS the 'g1-squared' fit, and that fit asked for
+    by name carries the same verdicts. It is disclosed by the recorded form
+    (`DistributionResult.weighting`) and by this note.
     """
     values = {'cause': _WEIGHT_CAUSES[cause]} if cause in _WEIGHT_CAUSES else {}
     return Note('weight_fallback_g1', (), values)
@@ -768,10 +784,16 @@ def _sourced_distribution_sigma(measurement: DLSMeasurement, tau: np.ndarray,
     its `cause` the key of the fallback's cause: an order-1 first pass that did not fit or
     returned a non-finite Gamma or beta ('first_pass'), or an input Eq. (9) refuses (the
     key `_sourced_sigma` read off the refusal).
+
+    The first pass fails only on the optimiser's failure or a non-finite Gamma or beta, or
+    where an order-1 fit cannot run at all (too few live channels, no floating-baseline
+    bound). The cumulant's size floor flags the size the fit reports and is no premise of
+    the weight, so a first pass below that floor still supplies the point; the call passes
+    `min_rh_nm=0.0`, the floor having nothing to say about the weight.
     """
     first = fit_cumulants(measurement, order=1, method='nonlinear', weighting='uniform',
                           tau_min_s=tau_min_s, tau_max_s=tau_max_s,
-                          skip_initial_channels=skip_initial_channels)
+                          skip_initial_channels=skip_initial_channels, min_rh_nm=0.0)
     if not (first.success and math.isfinite(first.gamma_s_inv)
             and math.isfinite(first.beta)):
         raise _WeightNotFormed(
@@ -779,7 +801,7 @@ def _sourced_distribution_sigma(measurement: DLSMeasurement, tau: np.ndarray,
             f"the order-1 uniform cumulant first pass the variance is evaluated on did "
             f"not fit this correlogram (Gamma = {first.gamma_s_inv!r} 1/s, "
             f"beta = {first.beta!r}), so the Biganzoli–Ferri variance has no evaluation "
-            f"point (Theory-and-Equations-Guide §3.4.2)."
+            f"point (Theory Guide §3.4.2)."
         )
     dt = _fitted_sample_times(measurement, tau_min_s, tau_max_s, skip_initial_channels)
     return _sourced_sigma(tau, dt, first.gamma_s_inv, first.beta,
@@ -795,8 +817,8 @@ def _anchor_weight(w_raw: np.ndarray, w_ref: np.ndarray, A: np.ndarray) -> np.nd
     Settings-seeded sweep window along the solution path, and `_biganzoli_sd` returns a
     relative shape in arbitrary units, so some anchor is mandatory on every fit (module
     docstring). Matching the trace pins the dof-against-alpha curve to the g1-squared
-    weight's at the HIGH-alpha end of the sweep (measured within 0.3 dof at alpha = 10 to
-    100). It does not hold the whole curve, and no scalar can: the weight's shape changes
+    weight's at the HIGH-alpha end of the sweep. It does not hold the whole curve, and no
+    scalar can: the weight's shape changes
     the curve's slope, so the two part toward alpha_min. Every arm reads the anchored
     weight, the lognormal arm included: its objective is scale-free but `curve_fit` stops
     on an absolute gradient norm, so an unanchored rescale moves where it stops.
@@ -806,9 +828,8 @@ def _anchor_weight(w_raw: np.ndarray, w_ref: np.ndarray, A: np.ndarray) -> np.nd
     a first pass that left the anchor nothing to match ('spectrum_zero'); and, each
     'scale_anchor', a trace that overflows, a scale that is not finite and strictly
     positive (it overflowed, or underflowed to zero), or an anchored weight that is not
-    finite. The guards are on the COMPUTED quantities as well as the inputs (rule 12): the
-    trace is a sum of products, and saturation is a property of the product, not of any
-    one entry.
+    finite. The guards are on the COMPUTED quantities as well as the inputs: the trace is a
+    sum of products, and saturation is a property of the product, not of any one entry.
     """
     raw = np.asarray(w_raw, dtype=float)
     ref = np.asarray(w_ref, dtype=float)
@@ -822,7 +843,7 @@ def _anchor_weight(w_raw: np.ndarray, w_ref: np.ndarray, A: np.ndarray) -> np.nd
         )
     with np.errstate(over='ignore', invalid='ignore'):
         # `A * A`, not `A ** 2`: the guards below are sized to this product, and a Python
-        # float `**` raises OverflowError where `*` saturates (CLAUDE.md rule 12).
+        # float `**` raises OverflowError where `*` saturates.
         row_sq = np.sum(A * A, axis=1)
         trace_raw = float(np.sum(raw * row_sq))
         trace_ref = float(np.sum(ref * row_sq))
@@ -843,8 +864,8 @@ def _anchor_weight(w_raw: np.ndarray, w_ref: np.ndarray, A: np.ndarray) -> np.nd
             f"tr(A^T W A) of the g1-squared weight is {trace_ref!r}."
         )
     scale = trace_ref / trace_raw
-    # Both tails (rule 12): a scale that OVERFLOWS is non-finite, one that UNDERFLOWS is
-    # 0.0 -- finite, and it would hand back a weight that is zero on every channel.
+    # Both tails: a scale that OVERFLOWS is non-finite, one that UNDERFLOWS is 0.0 --
+    # finite, and it would hand back a weight that is zero on every channel.
     if not (math.isfinite(scale) and scale > 0.0):
         raise _WeightNotFormed(
             'scale_anchor',
@@ -916,14 +937,16 @@ def fit_nnls(
     tau_max_s: Optional[float] = None,
     skip_initial_channels: int = 0,
     weighting: Optional[str] = None,
+    amplitude_floor: float = DEFAULT_AMPLITUDE_FLOOR,
 ) -> DistributionResult:
     """Recover a decay-rate distribution by non-negative least squares.
 
-    Solves min ||A x - y||^2 subject to x >= 0, with no smoothing. NNLS is the
-    unregularized special case (alpha = 0) of CONTIN. It can resolve clearly
-    separated modes but, lacking a smoothness constraint, tends to produce spiky
-    distributions that are sensitive to noise; CONTIN is usually preferable for
-    real data.
+    Solves min ||M^.5 (A x - y)||^2 subject to x >= 0, with no smoothing: the residual is
+    always weighted, M the diagonal per-lag weight `weighting` selects (module docstring),
+    and an unweighted fit is not offered. NNLS is the unregularized special case
+    (alpha = 0) of CONTIN. It can resolve clearly separated modes but, lacking a
+    smoothness constraint, tends to produce spiky distributions that are sensitive to
+    noise; CONTIN is usually preferable for real data.
 
     Parameters
     ----------
@@ -936,14 +959,23 @@ def fit_nnls(
         Coherence factor for normalization. Estimated from the data if omitted.
     baseline : float, optional
         Residual baseline offset to subtract. Estimated from the long-delay tail
-        if omitted.
+        if omitted. A supplied one is also subtracted before the lag-window check
+        (`_fit_decay_check`); an estimated one never is.
     tau_min_s, tau_max_s : float, optional
         Inclusive delay-time window. Default uses all points.
+    skip_initial_channels : int
+        Number of leading correlator channels to drop by index before the window is
+        applied (default 0, none); see `apply_tau_window`. Recorded on the result as
+        `n_skipped`.
     weighting : str, optional
         Which residual weight to fit under, one of `DISTRIBUTION_WEIGHTINGS`; None
         means `DISTRIBUTION_WEIGHTING_DEFAULT`. The form that ran is on the result as
         `DistributionResult.weighting`, and under 'biganzoli' the fit runs twice -- a
         first pass supplies the weight's g1 factor (module docstring).
+    amplitude_floor : float
+        The intensity fraction below which a peak carries the `low_amplitude` note, which
+        fails no flag; recorded on the result as `DistributionResult.amplitude_floor` and
+        never read by the fit (`DEFAULT_AMPLITUDE_FLOOR`).
 
     Returns
     -------
@@ -979,7 +1011,8 @@ def fit_nnls(
         n_skipped=skip_initial_channels,
         notes=_all_notes(dead_note, weight_note),
         weighting=recorded,
-        sample_time_provenance=st_prov, run_duration_form=dur_form)
+        sample_time_provenance=st_prov, run_duration_form=dur_form,
+        amplitude_floor=amplitude_floor)
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1031,7 @@ def fit_lognormal(
     tau_max_s: Optional[float] = None,
     skip_initial_channels: int = 0,
     weighting: Optional[str] = None,
+    amplitude_floor: float = DEFAULT_AMPLITUDE_FLOOR,
 ) -> DistributionResult:
     """Fit a single-mode LOGNORMAL Rh distribution to g2-1.
 
@@ -1013,13 +1047,32 @@ def fit_lognormal(
     Unlike NNLS/CONTIN it cannot resolve multiple modes, but it is robust to noise
     and always yields a smooth, single-peaked distribution -- a good default when
     the sample is known to be unimodal. Returns a DistributionResult
-    (method='lognormal').
+    (method='lognormal'); on a fit that does not converge, `success` is False, the seed's
+    parameters stand in for the fit (the curve, the median and the peak are the seed's)
+    and a `fit_not_converged` note says so.
 
-    `weighting` selects the residual weight, one of `DISTRIBUTION_WEIGHTINGS`; None means
-    `DISTRIBUTION_WEIGHTING_DEFAULT`, and the form that ran is on the result as
-    `DistributionResult.weighting`. Under 'biganzoli' a first lognormal fit under the
-    g1-squared weight supplies the weight's g1 factor and the fit then runs again; the
-    arm is scale-free (`absolute_sigma=False`), so only the weight's SHAPE reaches it.
+    The bounded search runs `curve_fit`'s trust region in raw parameter units, a flagged
+    simplification; the canonical alternative is the Jacobian-scaled trust region (Moré
+    1978 §6, Eq. (6.3), printed p. 112; Dennis & Schnabel 1996 §7.1, printed
+    pp. 155–157).
+
+    Parameters
+    ----------
+    measurement : DLSMeasurement
+    rh_min_nm, rh_max_nm, n_grid, beta, baseline, tau_min_s, tau_max_s
+        As `fit_nnls`: the Rh grid (default 1 to 1000 nm, 100 log-spaced points), the
+        coherence factor and baseline (estimated when omitted), and the delay window.
+    skip_initial_channels : int
+        Number of leading correlator channels to drop by index before the window is
+        applied (default 0, none); see `apply_tau_window`.
+    weighting : str, optional
+        The residual weight, one of `DISTRIBUTION_WEIGHTINGS`; None means
+        `DISTRIBUTION_WEIGHTING_DEFAULT`, and the form that ran is on the result as
+        `DistributionResult.weighting`. Under 'biganzoli' a first lognormal fit under the
+        g1-squared weight supplies the weight's g1 factor and the fit then runs again; the
+        arm is scale-free (`absolute_sigma=False`), so only the weight's SHAPE reaches it.
+    amplitude_floor : float
+        Recorded on the result and never read by the fit, as `fit_nnls` records it.
     """
     resolved = _resolve_distribution_weighting(weighting)
     (tau, g2m1, baseline, baseline_est, beta, beta_est,
@@ -1045,9 +1098,9 @@ def fit_lognormal(
     # This seed keeps the ENGINE DEFAULT cutoff and does not read the user's Settings
     # value. A seed is an implementation detail of the method that owns it, and letting a
     # display-side setting perturb it would make this fit depend on a control the user was
-    # not thinking about. The one site in `analysis/` that DOES read the user's value is
-    # the Gamma-vs-q2 cumulant in `angular.py`, because that is the same cumulant on the
-    # same measurement the user just configured. Sibling gates share a name, not a line.
+    # not thinking about. The Gamma-vs-q2 cumulant in `angular.py` does read the user's
+    # value, because that is the same cumulant on the same measurement the user just
+    # configured.
     try:
         cum = fit_cumulants(measurement, order=2,
                             tau_min_s=tau_min_s, tau_max_s=tau_max_s,
@@ -1111,11 +1164,12 @@ def fit_lognormal(
                          dead_note, weight_note),
         weighting=recorded,
         sample_time_provenance=st_prov, run_duration_form=dur_form,
+        amplitude_floor=amplitude_floor,
         median_rh_nm=math.exp(mu))
 
 
 # ---------------------------------------------------------------------------
-# CONTIN with L-curve alpha selection
+# CONTIN: regularized inversion, alpha by robust GCV (default), L-curve or F-test
 # ---------------------------------------------------------------------------
 
 def _regularization_seminorm_sq(L: Optional[np.ndarray], x: np.ndarray) -> float:
@@ -1326,8 +1380,8 @@ def _corner_end_state(points: np.ndarray, k: int, candidates) -> str:
     exit is a NORMAL outcome on a full window (the vertical branch simply yielded no
     candidate beyond the corner), and a window that holds only one branch of the L still
     exits through line 13 at whatever small bend that branch has, which can sit anywhere
-    inside the window (measured on the planted cases: a third of the way in, and deeper)
-    -- so neither the exit taken nor the index alone distinguishes a healthy interior
+    inside the window -- so neither the exit taken nor the index alone distinguishes a
+    healthy interior
     pick from a window that missed the corner. The predicate is two-sided and built on
     the candidate chain the algorithm already produced, running from the window's
     most-regularized end P_1 through the candidates to its least-regularized end P_p:
@@ -1397,12 +1451,12 @@ def _lcurve_corner(alphas, residual_norms, x_norms) -> tuple:
     that way, and a repeat that is NOT adjacent would otherwise put a zero-length step,
     hence a NaN slope, into stage two's candidate chain. Fewer than three distinct
     points left, or no candidate at all, is 'no-corner': the source returns an error
-    there, and since a flagged result still owes the user a distribution (CLAUDE.md
-    invariant 4, flag-not-refuse), the least-regularized end of the range is reported
-    under a note that says the L-curve found no corner.
+    there, and since a flagged result still owes the user a distribution (invariant 4,
+    flag-not-refuse), the least-regularized end of the range is reported under a note
+    that says the L-curve found no corner.
 
-    WHICH ALPHA A NON-INTERIOR STATE REPORTS (owner-ruled 2026-09-21; `ContinResult`'s
-    docstring is the contract's home): the end the state names. 'floor' reports the
+    WHICH ALPHA A NON-INTERIOR STATE REPORTS (`ContinResult`'s docstring is the
+    contract's home): the end the state names. 'floor' reports the
     window's smallest alpha and 'ceiling' its largest, so the flag, the note ("at the
     sweep floor / ceiling") and the plot's edge halo describe the alpha actually
     reported rather than a pick somewhere along the one branch the window holds; and
@@ -1515,13 +1569,14 @@ def _gcv_corner(residual_norms, dof_eff, n_data: int, *,
     The STRONG form, R1GCV, multiplies by mu_12 = (mu_1 - mu_2) / lambda instead (Lukas
     2010 Eq. (1.5)). It is not offered: mu_12 carries lambda's scale, so its gamma belongs
     to a normalization, and neither printed value (0.9999, Lukas 2010 p. 543; 0.95, Bauer
-    & Lukas 2011 Eq. (34)) is in one this kernel's design can reproduce. The owner's
-    ruling of 2026-09-22 and its measurement are in the Theory-and-Equations Guide's
-    CONTIN section.
+    & Lukas 2011 Eq. (34)) is in one this kernel's design can reproduce. The measurement
+    behind that is in the Theory-and-Equations Guide's CONTIN section.
 
-    Guarded against a non-positive (n - dof): dof is the Tikhonov hat-trace, a mild
-    upper bound on the free-parameter count that for the ill-posed Laplace kernel
-    stays well below n, but it is clipped to (0, n) defensively.
+    Guarded against a non-positive (n - dof): dof is the trace of the unconstrained hat
+    matrix, the linear influence count GCV is defined with, which for the ill-posed
+    Laplace kernel stays well below n, but it is clipped to (0, n) defensively. It is
+    not the free-parameter count of a non-negative solution, which can be several times
+    smaller (`_ftest_reference_dof`).
     """
     v = np.asarray(residual_norms, dtype=float)
     dof = np.clip(np.asarray(dof_eff, dtype=float), 1e-6, n_data - 1e-6)
@@ -1534,8 +1589,8 @@ def _gcv_corner(residual_norms, dof_eff, n_data: int, *,
         gcv = gcv * (gamma + (1.0 - gamma) * np.asarray(mu2, dtype=float))
     # An unanswerable alpha must not WIN the selection. `np.argmin` returns the index of a
     # NaN, and `np.clip` passes NaN straight through, so an alpha whose hat-trace could
-    # not be computed was exactly the alpha this returned -- a silent wrong selection,
-    # strictly worse than the withhold it came from. Masked to a never-wins +inf.
+    # not be computed would be exactly the alpha this returned -- a silent wrong
+    # selection, strictly worse than the withhold it came from. Masked to a never-wins +inf.
     if not np.any(np.isfinite(gcv)):
         # No alpha in the sweep has a usable score, so the criterion did not answer.
         # Fall back to the minimum finite RESIDUAL -- the same reference the F-test uses --
@@ -1570,10 +1625,10 @@ def _tikhonov_filter_basis(A_w: np.ndarray,
     Returns None -- the withhold every consumer already handles -- when either input
     carries a non-finite entry, because `np.linalg.svd` RAISES `LinAlgError` on one. The
     check is the two lines below and precedes both factorizations, so guard and operation
-    name the same matrices (CLAUDE.md rule 12).
+    name the same matrices.
 
-    DERIVATION (ours; the identity is checked in
-    `tests/test_dls.py::test_the_filter_basis_reproduces_the_hat_trace_on_a_well_conditioned_problem`).
+    DERIVATION (this program's own; on a well-conditioned problem the trace it gives
+    equals the hat matrix's computed directly).
     Let K = [A_w; L] and let K = Q R be any decomposition with Q's r columns orthonormal
     and r = rank(K) -- here Q is the thin SVD's left factor and R = S_r V_r^T. Splitting
     Q into its first m rows Q1 and its last rows Q2 gives A_w = Q1 R and L = Q2 R
@@ -1604,9 +1659,11 @@ def _tikhonov_filter_basis(A_w: np.ndarray,
     through the regularizor's SVD (Eq. (A.7), printed p. 225) with its null space
     PERTURBED "to at least a small fraction of the largest singular value" to make the
     transformation invertible -- where the pair's own range keeps those directions exact.
-    NDF = sum_j s_j^2 / (s_j^2 + alpha^2) (Eqs. (3.15)-(3.16), printed p. 219) is sum f_i,
-    and Eq. (A.25), printed p. 226, gives filter factor 0 to the directions an
-    under-determined design cannot see -- which is what c_i = 0 gives here.
+    NDF = sum_j s_j^2 / (s_j^2 + alpha^2) (Eqs. (3.15)-(3.16), printed p. 219) is sum f_i
+    over the problem the pair describes, and Eq. (A.25), printed p. 226, gives filter
+    factor 0 to the directions an under-determined design cannot see -- which is what
+    c_i = 0 gives here. For a solution with binding non-negativity constraints that
+    problem is the reduced one (`_ftest_reference_dof`), not the whole design.
 
     Parameters
     ----------
@@ -1622,9 +1679,9 @@ def _tikhonov_filter_basis(A_w: np.ndarray,
     # a direction below it contributes a filter factor that is noise either way, and
     # including it would put a denormal s_i in the gamma_i = c_i/s_i ratio. The leading
     # singular value is tested for FINITENESS as well as sign: a finite design can still
-    # saturate it (measured, numpy 2.4.6: a 2x2 of 1e308 decomposes to s = [inf, 0] with
-    # U finite), and an infinite scale leaves no trustworthy tolerance, so no direction
-    # is admitted and the filter sum reports the floor dof every consumer handles.
+    # saturate it (a 2x2 of 1e308 can decompose to s = [inf, 0] with U finite), and an
+    # infinite scale leaves no trustworthy tolerance, so no direction is admitted and the
+    # filter sum reports the floor dof every consumer handles.
     if sv.size == 0 or not (math.isfinite(sv[0]) and sv[0] > 0.0):
         r = 0
     else:
@@ -1647,8 +1704,8 @@ def _tikhonov_filter_factors(basis: _TikhonovFilterBasis,
     """Per-direction Tikhonov filter factors f_i at this alpha, from one basis.
 
     f_i = c_i^2 / (c_i^2 + (alpha s_i)^2), the general-form factors of
-    `_tikhonov_filter_basis`'s derivation. Two-sided by construction (CLAUDE.md rule 12),
-    and the spelling is the guard:
+    `_tikhonov_filter_basis`'s derivation. Two-sided by construction, finite at both float
+    tails, and the spelling is the guard:
 
       * the penalty is `np.square(alpha * sin)`, never `alpha ** 2 * sin ** 2`: a PYTHON
         float `**` RAISES OverflowError where a numpy `square` saturates, and squaring
@@ -1681,17 +1738,25 @@ def _tikhonov_effective_dof(basis: Optional[_TikhonovFilterBasis],
     sum of the filter factors, so it decreases smoothly from rank(A_w) toward 0 as alpha
     grows (more smoothing = fewer effective parameters) and is NON-INCREASING in alpha by
     construction: each f_i is. For the ill-conditioned Laplace-inversion kernel it stays
-    well below the data count, so the F-test degrees of freedom are always well defined.
-    The non-negativity constraint can only lower it further, so this is a mild upper bound.
+    well below the data count.
+
+    It is the count of the problem WITHOUT the non-negativity constraint, which
+    Provencher 1982a, printed p. 220, names "a lower limit" on the data's information
+    content and distinguishes from the N_DF of a constrained solution, in which "each
+    binding inequality constraint is eliminated as an equality constraint and does not
+    contribute". It is not a bound on that N_DF in any useful sense: at the reference of
+    CONTIN's test data set 1 it is 8.1 to 12.5 where CONTIN prints 3.000. The F-test's
+    count is the constrained one, `_ftest_reference_dof`, which calls this function on
+    the reduced problem.
 
     Takes the basis, not the matrices: every alpha of a sweep reads ONE decomposition
     (Provencher 1982a's own arrangement, printed p. 226: the SVDs "are done only once for
-    the whole series"). The retired route formed the normal matrix A^T A + alpha^2 L^T L
-    per alpha and solved it, which Hansen 1998 sec. 5.1, printed p. 101, warns against on
-    both counts -- "forming A^T A explicitly can lead to loss of information in
-    finite-precision arithmetic, and a new Cholesky factorization is required for each
-    regularization parameter" -- and whose error is bounded by cond(M) * eps, the SQUARE
-    of the design's own condition number.
+    the whole series"). Forming the normal matrix A^T A + alpha^2 L^T L per alpha and
+    solving it is what Hansen 1998 sec. 5.1, printed p. 101, warns against on both counts
+    -- "forming A^T A explicitly can lead to loss of information in finite-precision
+    arithmetic, and a new Cholesky factorization is required for each regularization
+    parameter" -- and its error is bounded by cond(M) * eps, the SQUARE of the design's
+    own condition number.
 
     Returns NaN when the basis could not be built (a non-finite design or regularizer).
     The 1e-6 floor keeps a positive, defined dof for a design of rank 0, where the sum is
@@ -1716,15 +1781,13 @@ def _tikhonov_influence_mu2(basis: Optional[_TikhonovFilterBasis],
 
     DIMENSIONLESS, which is the property the selector rests on, and its reach stated
     exactly: mu_2 depends on alpha only through the filter factors, so no scaling of lambda
-    enters it (exact), and the robust selection's planted verdict did not change across
-    40-, 100- and 150-point Rh grids (measured, the Theory-and-Equations Guide's CONTIN
-    section). It is a trace divided by n, the number of fitted channels, so at a fixed
-    amount of smoothing it scales as 1/n: the variance term's weight does depend on the
-    delay window, skipped channels and the instrument's channel layout, modestly (the
-    robust factor at the pick moved from 0.143 to 0.155 as a planted draw's window was cut
-    from 183 to 144 channels, measured 2026-09-22).
+    enters it (exact), and the robust selection's planted verdict does not change with the
+    Rh grid's size (measured, the Theory-and-Equations Guide's CONTIN section). It is a
+    trace divided by n, the number of fitted channels, so at a fixed amount of smoothing
+    it scales as 1/n: the variance term's weight does depend, modestly, on the delay
+    window, skipped channels and the instrument's channel layout.
 
-    Bounded two-sidedly by construction (CLAUDE.md rule 12): each f_i lies in [0, 1]
+    Bounded two-sidedly by construction: each f_i lies in [0, 1]
     (`_tikhonov_filter_factors`, finite at alpha = 1e-300 and 1e+300 alike), so mu_2 lies
     in [0, r / n] with r the basis's direction count. Returns NaN when the basis could not
     be built -- the withhold every consumer already handles. `n_data` is the number of
@@ -1742,17 +1805,18 @@ def _ftest_reference_index(residual_norms, dof_eff) -> int:
     Reference alpha_0 = the solution with the MINIMUM residual (the least-squares end;
     normally the smallest alpha, but argmin also covers Provencher's note that a numerical
     instability can push it to a slightly larger alpha), chosen among alphas whose
-    effective dof is USABLE. NDF0 is taken from the reference and appears in both the
-    scaling factor and the F-distribution, so a reference whose hat-trace could not be
-    computed makes every fc NaN -- and since `np.argmin` returns the index of a NaN, the
-    criterion would then select that same failed alpha. Masking the objective alone cannot
-    fix it: the poison enters through the reference. The last-resort branch is masked for
-    the same reason: a bare `argmin(v)` would select an alpha whose RESIDUAL is NaN.
+    unconstrained hat trace `dof_eff` is usable. One decomposition serves the whole sweep,
+    so that trace is finite at every alpha or at none: the mask decides nothing within a
+    sweep, and a sweep whose design could not be decomposed at all falls to the
+    last-resort branch. That branch is masked because a bare `argmin(v)` would select an
+    alpha whose RESIDUAL is NaN. The reference's own count, NDF0, comes from a separate,
+    reduced decomposition (`_ftest_reference_dof`); where it does not exist every fc is
+    NaN and `_ftest_corner` returns this reference as its pick, on purpose.
 
     One helper, so the selector and the manual's precondition on this same solution
     (`_ftest_precondition_notes`) can only ever read ONE reference -- a note that named a
     different solution than the statistic was measured against would describe a fit that
-    never happened (CLAUDE.md rule 12, guard and operation from one computation).
+    never happened; guard and operation come from one computation.
     """
     v = np.asarray(residual_norms, dtype=float)
     dof = np.asarray(dof_eff, dtype=float)
@@ -1767,7 +1831,7 @@ def _ftest_precondition_notes(alphas, residual_norms, solution_norms, dof_eff, f
     None each where the precondition held. They are statements about the sweep the test
     ran on, not about where the pick landed, so they are stated BESIDE the end state's
     note rather than instead of it (independently failed preconditions are each named,
-    CLAUDE.md invariant 4 clause 1).
+    invariant 4 clause 1).
 
     Both come from the CONTIN Users Manual's own checklist for a CONTIN run (§3.6.5,
     printed p. 17), on quantities the sweep already holds -- neither costs a solve.
@@ -1812,7 +1876,7 @@ def _ftest_precondition_notes(alphas, residual_norms, solution_norms, dof_eff, f
     penalty = float(np.asarray(solution_norms, dtype=float)[ref])
     # `a_ref * a_ref`, never `a_ref ** 2`: a_ref is a PYTHON float here, and `**` RAISES
     # OverflowError past ~1e154 where `*` saturates to inf -- a raise happens before the
-    # comparison below can decide anything (CLAUDE.md rule 12). Both tails are real: a
+    # comparison below can decide anything. Both tails are real: a
     # saturated ratio fires the note (the penalty is anything but negligible) and an
     # underflowed one clears it, and a residual that is zero or non-finite leaves the
     # ratio NaN, which fires.
@@ -1834,15 +1898,60 @@ def _ftest_precondition_notes(alphas, residual_norms, solution_norms, dof_eff, f
             Note('ftest_band', (), {'lo': lo, 'hi': hi}) if band_failed else None)
 
 
-def _ftest_corner(residual_norms, dof_eff, n_data: int,
+def _ftest_reference_dof(A_w: np.ndarray, L: np.ndarray, x_ref: np.ndarray,
+                         alpha: float) -> float:
+    """NDF0, the F-test's reference degrees of freedom: the effective number of free
+    parameters of the REFERENCE solution, counted as Provencher counts a constrained one.
+
+    Provencher 1982a, printed p. 220: "It is important to note the meaning of N_DF when
+    there are active inequality constraints. As outlined in section A.2, each binding
+    inequality constraint is eliminated as an equality constraint and does not contribute
+    to N_DF." Here the inequality constraints are x_m >= 0 and the binding ones are the
+    ordinates the reference solution holds at zero. Eliminating x_m = 0 by Eqs.
+    (A.2)-(A.6), printed p. 225, leaves the problem in the free ordinates alone: the
+    null-space basis K_2 is the identity's columns of the free set, so C K_2 and R K_2 are
+    those columns of the weighted design and of the regularizer. NDF0 is Eq. (3.15),
+    printed p. 219, summed over that reduced problem's generalized singular values at the
+    reference alpha: the same filter-factor sum `_tikhonov_effective_dof` takes over the
+    whole problem, taken on the reduced pair. Part I prints the definition (p. 220) and the
+    elimination (p. 227: CONTIN "simply takes the binding inequality constraints in a
+    solution and eliminates them as equality constraints"), not a sentence joining the two,
+    so the sum over the reduced problem is this program's reading of them; it reproduces
+    the DEG FREEDOM that CONTIN prints for its own test data set 1 at finite alpha
+    (Theory-and-Equations Guide §3.4.9).
+
+    It is not `dof_eff`, the trace of the unconstrained problem, which Provencher names as
+    a different quantity (`_tikhonov_effective_dof`); the two numbers coincide at the
+    reference alpha only when no ordinate binds, since the reduced pair is then the whole
+    pair.
+
+    A binding ordinate is one the non-negative least-squares solve returns as exactly
+    zero: scipy's NNLS holds its active set at 0.0 and returns every other ordinate
+    positive. Neither of Provencher's 1982 papers, nor the parts of the CONTIN Users Manual
+    read for this count, prints CONTIN's own tolerance for the call.
+
+    Returns NaN, a count that does not exist, when the reference solution has no free
+    ordinate (tested here, before any decomposition: an empty basis would sum to 0 and
+    `_tikhonov_effective_dof` would report its 1e-6 floor, which is not a count) or when
+    the reduced pair cannot be decomposed (a non-finite design or regularizer, the basis's
+    own withhold). A regularizer row left with no free ordinate is a zero row, which the
+    basis accepts.
+    """
+    free = np.asarray(x_ref, dtype=float) > 0.0
+    if not np.any(free):
+        return float('nan')
+    return _tikhonov_effective_dof(_tikhonov_filter_basis(A_w[:, free], L[:, free]), alpha)
+
+
+def _ftest_corner(residual_norms, ref: int, ndf0: float, n_data: int,
                   prob_reject: float = 0.5):
     """Provencher's F-test ("probability to reject") alpha selection.
 
     Implements the original criterion of Provencher (1982a, "A constrained
-    regularization method...", Comput. Phys. Commun. 27:213), Eqs. (3.23)-(3.24).
-    Among the sweep of increasingly-smoothed solutions, judge how significant each
-    solution's residual increase over the least-squares reference is, and pick the one
-    at the chosen probability level. For each alpha the F-statistic is
+    regularization method...", Comput. Phys. Commun. 27:213), Eqs. (3.23)-(3.24),
+    printed pp. 220-221. Among the sweep of increasingly-smoothed solutions, judge how
+    significant each solution's residual increase over the least-squares reference is,
+    and pick the one at the chosen probability level. For each alpha the F-statistic is
 
         F(alpha) = [ (V(alpha) - V0) / V0 ] * (Ny - NDF0) / NDF0             (Eq. 3.24)
 
@@ -1853,27 +1962,33 @@ def _ftest_corner(residual_norms, dof_eff, n_data: int,
     weighted sum of squared residuals ... is minimum", p. 221) and the one the CONTIN
     Users Manual prints: F1 = (VAR - VARZ)/VARZ * (Ny - NDFZ)/NDFZ, sec. 4.1.6.5 Eq. (2),
     VAR being the weighted residual its VARIANCE column reports (see
-    `_ftest_precondition_notes`). V0 is the MINIMUM residual over the sweep, at the
-    reference alpha_0 (the least-regularized / least-squares end). Ny is the number of
-    data points and NDF0 = NDF(alpha_0) the effective degrees of freedom AT that
-    reference -- Provencher's NDF = sum_j s_j^2/(s_j^2 + alpha^2) (Eqs. 3.15-3.16),
-    which is exactly the trace of the Tikhonov hat matrix (`_tikhonov_effective_dof`,
-    computed here from the one decomposition of the weighted design -- Provencher's own
-    arrangement, and his s_j are that decomposition's generalized singular values),
-    NOT the raw grid size. NDF0 is a single fixed value (taken at alpha_0), used in
-    BOTH the scaling factor and the F-distribution -- not the per-alpha DOF. F is
-    F-distributed with (NDF0, Ny - NDF0) degrees of freedom, so its cumulative value
+    `_ftest_precondition_notes`). CONTIN's printed output confirms it: the PROB1 values
+    its manual prints for its test runs follow the residual, and not the objective, to
+    the printed digits (Theory-and-Equations Guide §3.4.9). V0 is the MINIMUM residual
+    over the sweep, at the reference alpha_0 (the least-regularized / least-squares end),
+    whose sweep index is `ref`. Ny is the number of data points and NDF0 the degrees of
+    freedom OF THAT REFERENCE SOLUTION, handed in: Provencher's N_DF with the binding
+    non-negativity constraints eliminated (`_ftest_reference_dof`), NOT the raw grid size
+    and not the unconstrained hat trace. It is one fixed value, used in BOTH the scaling
+    factor and the F-distribution, and the count of the solution under test does not
+    enter (it is PROB2's, which CONTIN's manual says to ignore). The caller computes the
+    reference index and the count together, so the residual V0 and the count NDF0 belong
+    to one solution. F is F-distributed with (NDF0, Ny - NDF0) degrees of freedom, so its
+    cumulative value
 
         fc(alpha) = P[F(alpha); NDF0, Ny - NDF0]                             (Eq. 3.23)
 
-    is Provencher's PROB1, the "probability to reject": ~0 where the regularizer barely
-    changes the fit (rough, under-smoothed) and ~1 where it changes it a lot (Provencher:
-    "only when PROB1 > ~0.9 are there significant grounds to suspect alpha may be too
-    large"). The chosen solution is the one whose fc is closest to `prob_reject`
-    (Provencher's default 0.5). A HIGHER prob_reject tolerates more fit degradation ->
+    is Provencher's PROB1, which CONTIN's output prints as PROB1 TO REJECT (Provencher 1982,
+    printed p. 237, whence this program's name for it, probability to reject; Part I prints
+    no such name): ~0 where the regularizer barely changes the fit (rough, under-smoothed)
+    and ~1 where it changes it a lot ("only when
+    PROB1(alpha) is greater than, say, about 0.9 are there significant grounds to suspect
+    that alpha may be too large", 1982a printed p. 221). The chosen solution is the one
+    whose fc is closest to `prob_reject`; 0.5 is CONTIN's default PLEVEL (Provencher 1982,
+    Table 4, printed p. 234). A HIGHER prob_reject tolerates more fit degradation ->
     selects a LARGER alpha (smoother, more parsimonious); a LOWER one a smaller alpha
-    (rougher). For an ill-posed Laplace kernel NDF0 is small (Provencher: "surprisingly
-    small even with accurate data"), so the F-test dof are always well defined.
+    (rougher). For a Laplace transform N_DF "can be surprisingly small, even with
+    relatively accurate data" (1982a printed p. 220), so Ny - NDF0 is large.
 
     Returns (index, fc_array). fc_array (PROB1 per alpha) is returned for the result/plot.
     The two preconditions the criterion's own manual attaches to a run of it -- on this
@@ -1886,14 +2001,13 @@ def _ftest_corner(residual_norms, dof_eff, n_data: int,
     default is a selector built for correlated errors (robust GCV, `fit_contin`).
     """
     v = np.asarray(residual_norms, dtype=float)
-    dof = np.asarray(dof_eff, dtype=float)
     ny = float(n_data)
-    # The reference alpha_0 (and why it is masked) is `_ftest_reference_index`, shared
-    # with the manual's precondition on that same solution so the two cannot name
-    # different ones.
-    ref = _ftest_reference_index(v, dof)
+    ref = int(ref)
     v0 = float(v[ref])
-    ndf0 = float(np.clip(dof[ref], 1e-6, ny - 1e-6))   # NDF(alpha_0), fixed
+    # Clipped to (0, Ny) defensively, as `_gcv_corner` clips its count. A NaN count (none
+    # exists, `_ftest_reference_dof`) passes `np.clip` as NaN, so every fc is NaN and the
+    # fallback below returns the reference.
+    ndf0 = float(np.clip(ndf0, 1e-6, ny - 1e-6))
     # An unusable reference residual yields NaN, NOT zeros. Substituting zeros turns the
     # poison into a perfectly finite F-statistic of 0 for every alpha, so `fc` becomes a
     # fabricated flat curve, `objective` is 0.5 everywhere, the "criterion did not answer"
@@ -1904,10 +2018,10 @@ def _ftest_corner(residual_norms, dof_eff, n_data: int,
                             else np.full_like(v, np.nan), 0.0, None)
     f_stat = frac_increase * (ny - ndf0) / ndf0
     fc = special.fdtr(ndf0, ny - ndf0, f_stat)         # F CDF, dof (NDF0, Ny-NDF0)
-    # As in `_gcv_corner`: a NaN would WIN this argmin, so an alpha whose effective dof
-    # could not be computed would be the one selected. Masked to a never-wins +inf. If
-    # NDF0 itself is unanswerable every fc is NaN, and the fallback is the reference alpha
-    # (the least-squares end this criterion is defined against), not index 0 by accident.
+    # As in `_gcv_corner`: a NaN would WIN this argmin, so an alpha whose residual could
+    # not be computed would be the one selected. Masked to a never-wins +inf. If NDF0
+    # itself does not exist every fc is NaN, and the fallback is the reference alpha (the
+    # least-squares end this criterion is defined against), not index 0 by accident.
     objective = np.abs(fc - prob_reject)
     if not np.any(np.isfinite(objective)):
         return ref, fc
@@ -1922,13 +2036,17 @@ def _contin_sweep_and_select(A: np.ndarray, y: np.ndarray, w: np.ndarray,
     """Solve the whole alpha sweep under `w` and apply `alpha_method`'s selector.
 
     Returns `(solutions, residual_norms, solution_norms, x_norms, dof_eff, ftest_fc,
-    gcv, opt_idx, state, precondition_notes)`, where `state` is the selected alpha's END
+    gcv, opt_idx, state, precondition_notes, ftest_ndf0)`, where `state` is the selected
+    alpha's END
     STATE -- the one value `fit_contin` turns into both edge flags and the reliability
     note, so no selector can set a flag and a note that disagree. `gcv` is the score the
     GCV-family selector MINIMIZED: the classical functional at `gcv_gamma` = 1, Lukas's
     robust one (RGCV) below it. `precondition_notes` are the selector's OWN preconditions,
     checked on the finished sweep: the F-test has the two its manual prescribes, and the
-    other two selectors have none, so the tuple is empty for them.
+    other two selectors have none, so the tuple is empty for them. `ftest_ndf0` is the
+    F-test's reference degrees of freedom (`_ftest_reference_dof`), None under the other
+    two selectors: it is computed here because the reference SOLUTION, whose zero
+    ordinates it eliminates, exists only inside the sweep.
 
     Factored out because the sourced weight runs the sweep TWICE -- a first pass under the
     g1-squared weight supplies the weight's g1 factor at the same selector, then the fit
@@ -1947,14 +2065,15 @@ def _contin_sweep_and_select(A: np.ndarray, y: np.ndarray, w: np.ndarray,
         solution_norms[i] = _regularization_seminorm_sq(L, x)   # ||L x||^2 (diagnostic)
         x_norms[i] = float(np.sum(x ** 2))                 # ||x||^2 (the L-curve's axis)
 
-    dof_eff = ftest_fc = gcv_curve = None
+    dof_eff = ftest_fc = gcv_curve = ftest_ndf0 = None
     precondition_notes: tuple = ()
     if alpha_method in ('gcv', 'ftest'):
-        # Both GCV and the F-test need the Tikhonov hat-trace, which must reflect the
-        # WEIGHTED design (the same M^.5 A the solve minimizes over) so it agrees with
-        # the weighted V(alpha) (Provencher 1982a Eq. 3.9; Golub 1979 Eq. 1.4). ONE
-        # decomposition serves the whole sweep, so the trace is monotone in alpha by
-        # construction and no normal matrix is ever formed.
+        # GCV's count is the unconstrained hat trace; the F-test reads the same array to
+        # find a usable reference. Both must reflect the WEIGHTED design (the same M^.5 A
+        # the solve minimizes over) so they agree with the weighted V(alpha) (Provencher
+        # 1982a Eq. 3.9; Golub 1979 Eq. 1.4). ONE decomposition serves the whole sweep, so
+        # the trace is monotone in alpha by construction and no normal matrix is ever
+        # formed.
         Aw, _yw = _apply_weight(A, y, w)
         basis = _tikhonov_filter_basis(Aw, L)
         dof_eff = np.array([_tikhonov_effective_dof(basis, a) for a in alphas])
@@ -1965,8 +2084,14 @@ def _contin_sweep_and_select(A: np.ndarray, y: np.ndarray, w: np.ndarray,
                                          gamma=gcv_gamma, mu2=mu2)
         state = _end_state_of_index(opt_idx, n_alpha)
     elif alpha_method == 'ftest':
+        # The reference index and its count come from one place, and the selector is
+        # handed both, so V0 and NDF0 belong to one solution. The count is the reference
+        # solution's own, with its zero ordinates eliminated: one further decomposition
+        # per sweep, of the reduced pair.
+        ref = _ftest_reference_index(residual_norms, dof_eff)
+        ftest_ndf0 = _ftest_reference_dof(Aw, L, solutions[ref], float(alphas[ref]))
         opt_idx, ftest_fc = _ftest_corner(
-            residual_norms, dof_eff, n_data=int(y.size),
+            residual_norms, ref, ftest_ndf0, n_data=int(y.size),
             prob_reject=ftest_prob_reject)
         state = _end_state_of_index(opt_idx, n_alpha)
         # Checked AFTER the selection, because one of the two preconditions is about the
@@ -1978,7 +2103,7 @@ def _contin_sweep_and_select(A: np.ndarray, y: np.ndarray, w: np.ndarray,
     else:
         opt_idx, state = _lcurve_corner(alphas, residual_norms, x_norms)
     return (solutions, residual_norms, solution_norms, x_norms, dof_eff, ftest_fc,
-            gcv_curve, opt_idx, state, precondition_notes)
+            gcv_curve, opt_idx, state, precondition_notes, ftest_ndf0)
 
 
 def fit_contin(
@@ -2002,13 +2127,16 @@ def fit_contin(
     ftest_prob_band: tuple = (0.05, 0.95),
     gcv_gamma: float = 0.1,
     weighting: Optional[str] = None,
+    amplitude_floor: float = DEFAULT_AMPLITUDE_FLOOR,
 ) -> ContinResult:
     """Recover a smoothed decay-rate distribution by regularized inversion.
 
-    Solves min ||A x - y||^2 + alpha^2 ||L x||^2 subject to x >= 0, with L the
+    Solves min ||M^.5 (A x - y)||^2 + alpha^2 ||L x||^2 subject to x >= 0, with L the
     second-difference operator (Provencher 1982a Eq. 3.10; implemented as the CONTIN
-    program of Provencher 1982). The regularization parameter
-    alpha trades fit quality against distribution smoothness.
+    program of Provencher 1982) and M the diagonal per-lag weight `weighting` selects
+    (module docstring): the residual is always weighted, and an unweighted fit is not
+    offered. The weight reaches the selected alpha as well as the solve. The
+    regularization parameter alpha trades fit quality against distribution smoothness.
 
     If alpha is None (default), a sweep over [alpha_min, alpha_max] is run and alpha
     is chosen automatically by `alpha_method`; the full sweep is returned so the
@@ -2028,9 +2156,11 @@ def fit_contin(
         residual-vs-||x|| curve (Hansen 1998 Eq. 7.24), located on the discrete sweep
         by the adaptive pruning algorithm of Hansen, Jensen & Rodriguez 2007.
       * 'ftest': Provencher's original F-test / "probability to reject" criterion
-        (Provencher 1982a; Scotti et al. 2015), picking the solution whose residual
-        increase over the least-regularized fit sits at the `ftest_prob_reject`
-        significance level (default 0.5). Higher -> smoother, lower -> rougher.
+        (Provencher 1982a Eqs. (3.23)-(3.24); `_ftest_corner`), picking the solution
+        whose residual increase over the least-regularized fit sits at the
+        `ftest_prob_reject` significance level (default 0.5). Higher -> smoother, lower
+        -> rougher. Its degrees of freedom are the reference solution's, with the
+        ordinates that solution holds at zero eliminated (`_ftest_reference_dof`).
 
     Parameters
     ----------
@@ -2042,27 +2172,31 @@ def fit_contin(
         Log-spaced alpha sweep (default 1e-4 to 1e2, 40 points), refused if inverted.
         The 40-point sweep gives the L-curve's pruning locator its full ladder of
         resolutions and lets GCV resolve its interior minimum. The floor is a
-        documented default (CLAUDE.md invariant 4), derived
-        rather than picked: CONTIN's own sweep is scale-relative, from machine
-        precision times the largest singular value up to that value (CONTIN Users
-        Manual §4.1.3), and its "alpha small enough" test is that the smallest-alpha
-        solution's residual agrees with the unregularized one in the first few figures
-        (§3.6.5 point 1). 1e-4 is the highest floor at which that still holds on the
-        committed reference correlograms (measured 2026-08-24 over n_grid 15-1000: the
-        residual at 1e-4 exceeds the unregularized one by <= 1e-5 relative on every
-        cell, while at 1e-3 regularization is already acting), so a floor pick is the
+        documented default (invariant 4), derived rather than picked: CONTIN's own
+        sweep is scale-relative, from machine precision times the largest singular value
+        up to that value (CONTIN Users Manual §4.1.3), and its "alpha small enough" test
+        is that the smallest-alpha solution's residual agrees with the unregularized one
+        in the first few figures (§3.6.5 point 1). 1e-4 is the highest floor at which
+        that still holds on the committed reference correlograms, over Rh grids of 15 to
+        1000 points (at 1e-3 regularization is already acting), so a floor pick is the
         unregularized reference by construction and is flagged as such. A finer Rh grid
         (n_grid) is what drives the F-test and GCV onto the floor; the flag says when
-        it happened. Pinned by tests/test_dls.py::test_alpha_floor_is_the_unregularized_reference
-        and the floor-flag tests beside it.
+        it happened.
     beta, baseline : float, optional
-        Coherence factor and baseline; estimated from the data if omitted.
+        Coherence factor and baseline; estimated from the data if omitted. A supplied
+        baseline is also subtracted before the lag-window check (`_fit_decay_check`); an
+        estimated one never is.
     tau_min_s, tau_max_s : float, optional
         Inclusive delay-time window. Default uses all points.
+    skip_initial_channels : int
+        Number of leading correlator channels to drop by index before the window is
+        applied (default 0, none); see `apply_tau_window`.
     alpha_method : str
         'gcv' (default), 'lcurve', or 'ftest'. Ignored if `alpha` is given.
     ftest_prob_reject : float
-        F-test significance level (Provencher default 0.5). Only used for 'ftest'.
+        The F-test's probability to reject that the chosen solution's PROB1 is nearest;
+        0.5 is CONTIN's default PLEVEL (Provencher 1982, Table 4, printed p. 234). Only
+        used for 'ftest'.
     ftest_reference_agreement : float
         The relative size at which the reference solution's penalty counts as negligible
         beside its residual -- the F-test's first precondition, which its own manual asks
@@ -2072,7 +2206,7 @@ def fit_contin(
         and V(alpha) of Provencher 1982a Eqs. (3.9) and (3.10) (Provencher 1982 Part II,
         printed p. 237), which differ by alpha^2 ||L x||^2 alone, so the check is that
         ratio against this level. The default 1e-3 reads "the first few figures" as three;
-        a documented parameter rather than a constant (CLAUDE.md invariant 4). Only used
+        a documented parameter rather than a constant (invariant 4). Only used
         for 'ftest'; a failure flags the result and names the precondition, it does not
         withhold the distribution.
     ftest_prob_band : tuple
@@ -2094,7 +2228,7 @@ def fit_contin(
         value needs no normalization of its own, though the term's weight scales with the
         number of fitted channels
         (`_tikhonov_influence_mu2`). RGCV at 0.1 is the default selector, with the
-        L-curve and the F-test offered beside it (owner-ruled 2026-09-22 on its sources;
+        L-curve and the F-test offered beside it (chosen on its sources;
         the planted check is in the Theory-and-Equations Guide's CONTIN section).
     weighting : str, optional
         Which residual weight to fit under, one of `DISTRIBUTION_WEIGHTINGS`; None means
@@ -2104,13 +2238,17 @@ def fit_contin(
         same fixed alpha, supplies the weight's g1 factor, and the anchored weight then
         reaches the solve, the weighted V(alpha), the effective-dof row scaling and the
         recorded residual norm alike (module docstring).
+    amplitude_floor : float
+        Recorded on `.distribution` and never read by the fit, as `fit_nnls` records it.
 
     Returns
     -------
     ContinResult
         .distribution is the chosen DistributionResult; .lcurve holds the sweep, whose
-        .gcv is the score the GCV family minimized and whose .dof_eff comes from one
-        decomposition per weighted design; .alpha_selection_method records which
+        .gcv is the score the GCV family minimized, whose .dof_eff (the unconstrained
+        hat trace) comes from one decomposition per weighted design, and whose
+        .ftest_ndf0 is the F-test's reference degrees of freedom under that selector;
+        .alpha_selection_method records which
         selector chose alpha and .gcv_gamma the robustness parameter it ran at;
         .alpha_at_ceiling flags a high-alpha-end pick (the selector wanted a larger
         alpha than the range allows);
@@ -2125,7 +2263,7 @@ def fit_contin(
     if alpha_method not in ('gcv', 'lcurve', 'ftest'):
         raise ValueError(
             f"alpha_method must be 'gcv', 'lcurve', or 'ftest', got {alpha_method!r}.")
-    # Both ends (rule 12), as the alpha guard below: the sources define the robustness
+    # Both ends, as the alpha guard below: the sources define the robustness
     # parameter on the OPEN interval (0, 1) (Lukas 2010 below Eq. (1.4); Bauer & Lukas
     # 2011 Eq. (34)), and 1 is admitted as the classical-GCV endpoint they both name.
     # gamma = 0 would drop the misfit entirely and is refused with the rest.
@@ -2150,7 +2288,7 @@ def fit_contin(
             f"ftest_prob_band must be two finite probabilities (low, high) with "
             f"0 <= low < high <= 1, got {ftest_prob_band!r}: it is the band the chosen "
             f"solution's probability to reject must lie in.")
-    # Both tails (rule 12): a bare `alpha > 0` admits +inf (an infinite regularizer)
+    # Both tails: a bare `alpha > 0` admits +inf (an infinite regularizer)
     # and lets NaN through, so the guard names finiteness as the siblings do.
     if alpha is not None and not (math.isfinite(alpha) and alpha > 0):
         raise ValueError(
@@ -2189,7 +2327,8 @@ def fit_contin(
             n_skipped=skip_initial_channels,
             notes=_all_notes(dead_note, weight_note),
             weighting=recorded,
-            sample_time_provenance=st_prov, run_duration_form=dur_form)
+            sample_time_provenance=st_prov, run_duration_form=dur_form,
+            amplitude_floor=amplitude_floor)
         lcurve = LCurveResult(
             alphas=np.array([alpha]),
             residual_norms=np.array([dist.residual_norm]),
@@ -2221,7 +2360,7 @@ def fit_contin(
             f"alpha_max={alpha_max!r}: the alpha sweep runs from the floor upward.")
     alphas = np.geomspace(alpha_min, alpha_max, n_alpha)
     (solutions, residual_norms, solution_norms, x_norms, dof_eff, ftest_fc, gcv_curve,
-     opt_idx, state, precondition_notes) = _contin_sweep_and_select(
+     opt_idx, state, precondition_notes, ftest_ndf0) = _contin_sweep_and_select(
         A, y, w, L, alphas, alpha_method, ftest_prob_reject, gcv_gamma,
         ftest_reference_agreement, prob_band)
     if sd is not None:
@@ -2237,7 +2376,7 @@ def fit_contin(
         else:
             (solutions, residual_norms, solution_norms, x_norms, dof_eff, ftest_fc,
              gcv_curve, opt_idx, state,
-             precondition_notes) = _contin_sweep_and_select(
+             precondition_notes, ftest_ndf0) = _contin_sweep_and_select(
                 A, y, w, L, alphas, alpha_method, ftest_prob_reject, gcv_gamma,
                 ftest_reference_agreement, prob_band)
     opt_alpha = float(alphas[opt_idx])
@@ -2254,7 +2393,7 @@ def fit_contin(
     alpha_at_ceiling = state in ('ceiling', 'both')
     # The end state's note first, then each of the selector's own failed preconditions:
     # independently failed preconditions are each stated, and neither implies the other
-    # (CLAUDE.md invariant 4, clause 1). The two edge FLAGS above stay the end state's
+    # (invariant 4, clause 1). The two edge FLAGS above stay the end state's
     # alone -- a precondition is about the sweep, not about which end the pick sits on.
     alpha_reliable, preconditions = _result_flags(
         _alpha_state_note(state, opt_alpha), precondition_notes)
@@ -2267,12 +2406,13 @@ def fit_contin(
         n_skipped=skip_initial_channels,
         notes=_all_notes(dead_note, weight_note),
         weighting=recorded,
-        sample_time_provenance=st_prov, run_duration_form=dur_form)
+        sample_time_provenance=st_prov, run_duration_form=dur_form,
+        amplitude_floor=amplitude_floor)
     lcurve = LCurveResult(
         alphas=alphas, residual_norms=residual_norms,
         solution_norms=solution_norms, optimal_alpha=opt_alpha,
         optimal_index=opt_idx, dof_eff=dof_eff, ftest_fc=ftest_fc, gcv=gcv_curve,
-        x_norms=x_norms)
+        x_norms=x_norms, ftest_ndf0=ftest_ndf0)
     return ContinResult(distribution=dist, lcurve=lcurve,
                         alpha_was_user_supplied=False,
                         alpha_selection_method=alpha_method,
@@ -2328,15 +2468,17 @@ class DistributionPeak:
     """One resolved population in a CONTIN/NNLS size distribution.
 
     `weight_fraction` is the fraction of the total (intensity-weighted) area under
-    that peak's lobe -- so the reported peaks sum to at most 1, short of it by any lobe
-    below `min_weight_fraction`, which is dropped with its weight. It is an
-    intensity fraction, not a number or mass fraction (large particles scatter far
-    more). `is_dominant` marks the largest-area peak.
+    that peak's lobe, a shared boundary node's split share included
+    (`scan_distribution_peaks`), so the peaks of one distribution sum to 1: every lobe
+    is reported. It is an intensity fraction, not a number or mass fraction (large
+    particles scatter far more). `is_dominant` marks the largest-area peak.
 
-    `rh_lo_nm` / `rh_hi_nm` are the Rh values at the first and last grid points of
-    the peak's lobe (the integration bounds the fraction was summed over --
-    inclusive on both ends). NaN when the producing path predates the bounds
-    (additive fields, defaulted).
+    `rh_lo_nm` / `rh_hi_nm` are the Rh values at the first and last whole grid points
+    of the peak's lobe, inclusive on both ends; a boundary node two lobes share is
+    printed with the right-hand lobe, so two neighbours' ranges never touch. The
+    left-hand lobe's share of that node is in its fraction but not in its printed
+    range. NaN when the producing path predates the bounds (additive fields,
+    defaulted).
 
     `mean_rh_nm` / `mean_gamma_s_inv` are the peak's POSITION: the lobe's geometric mean,
     the first cumulant of its weight on the ln Gamma (ln Rh) grid (`lobe_geometric_mean`),
@@ -2344,16 +2486,19 @@ class DistributionPeak:
     reports its fitted median instead, the parameter that arm fits (biased, like the lobe
     mean, for a population that runs past an end of the grid; see `median_rh_nm`).
     `rh_nm` / `gamma_s_inv` stay the node with the most weight, the plot's own top and the
-    mode-pick key. `n_weighted_nodes` counts the lobe's nodes that carry weight: a mean over
-    one node IS that node, a quantized reading, and the replicate ± then carries the grid's
-    resolution (`one_node_resolution_log_step`). NaN, NaN and 0 when the producing path
-    predates them (additive fields, defaulted, as the bounds were).
+    mode-pick key. `n_weighted_nodes` counts the lobe's nodes that carry weight, a split
+    share of a shared boundary node included: a mean over one node IS that node, a quantized
+    reading, and the replicate ± then carries the grid's resolution
+    (`one_node_resolution_log_step`). NaN, NaN and 0 when the producing path predates them
+    (additive fields, defaulted, as the bounds were).
 
     `rh_reliable` and `notes` are the size verdict every DLS Rh carries, the pair
     `_result_flags` returns, so the flag and its notes come from one call: the lobe's
     maximum on the grid's first or last node (`grid_end`), the technique's size range on
     the peak's position, and decay completeness on its decay rate (`find_distribution_peaks`
-    has the rules). True and () when the producing path predates them (additive, defaulted).
+    has the rules). After them `notes` may hold `low_amplitude`, a peak whose fraction is
+    below the fit's amplitude floor, which fails no flag. True and () when the producing
+    path predates them (additive, defaulted).
     """
     rh_nm: float                      # Rh at the peak maximum
     gamma_s_inv: float                # decay rate at the peak maximum
@@ -2376,39 +2521,63 @@ class LobeMean(NamedTuple):
     n_weighted_nodes: int
 
 
-def lobe_geometric_mean(rh_sorted, w_sorted, lo: int, hi: int,
-                        gamma_sorted=None) -> LobeMean:
-    """The geometric mean of a lobe, the half-open slice ``[lo, hi)`` of Rh-ascending arrays.
+class Lobe(NamedTuple):
+    """One lobe of a distribution, as `scan_distribution_peaks` delimits it, on the
+    Rh-ascending arrays the scan returns.
 
-    The ONE computation of a peak's position, for the scan's automatic lobes and for the
-    manual intervals of `integrate_between` alike (both return these indices), and for the
-    reweighted views:
+    `peak_index` is the lobe's maximum and `weight_fraction` its own weight over the
+    total. `lo` and `hi` are the PRINTED bounds, the whole-node half-open range
+    ``[lo, hi)``: a boundary node two lobes share is printed with the right-hand lobe.
+    Nothing sums over them. `nodes` are the indices that carry the lobe's weight, ``lo``
+    to ``hi - 1`` and ``hi`` too when the lobe takes a positive share of the boundary on
+    its right, and `weights` its own weight on each of them, the split share at a shared
+    boundary (Jakes 1995 p. 1787). Every consumer reads `nodes` and `weights`.
+    """
+    peak_index: int
+    weight_fraction: float
+    lo: int
+    hi: int
+    nodes: np.ndarray
+    weights: np.ndarray
+
+
+def lobe_geometric_mean(rh_sorted, nodes, lobe_weights, gamma_sorted=None) -> LobeMean:
+    """The geometric mean of a lobe: its weights `lobe_weights` on the indices `nodes` of
+    Rh-ascending arrays.
+
+    The ONE computation of a peak's position, for the scan's automatic lobes (a `Lobe`'s
+    `nodes` and `weights`, a shared boundary's split share among them), for the manual
+    intervals of `integrate_between` (an interval's whole slice) and for the reweighted
+    views:
 
         ln R_bar = sum_i w_i ln R_i / sum_i w_i,   over the lobe's nodes with w_i > 0,
 
     and the same in ln Gamma. A CONTIN peak is reported by its cumulants on the z = ln Gamma
-    grid, the first of which is this mean (Provencher 1992 pp. 94, 96 and 100, Eq. 4),
-    and the logarithmic moments are the stable ones (Jakes 1995 p. 1787). CONTIN's program
+    grid (Provencher 1992 pp. 94, 96 and 100, Eq. 4), and the first cumulant of a
+    distribution in z is, by the definition of a cumulant, the mean of z, which is this
+    mean; REPES reports a peak's logarithmic (geometric) mean among its moments, the
+    logarithmic moments the stable ones (Jakes 1995 p. 1787), taken over the lobe with its
+    split boundary share. CONTIN's program
     paper prints moments optionally computed for each peak, with the arithmetic ratios
     M_j / M_(j-1) (Provencher 1982 p. 237, Eq. 7), not this mean. The grid is log-spaced,
     so the mean is continuous where the node with the most weight is not.
 
-    Two-sided by construction (rule 12): the weights are divided by their own largest
+    Two-sided by construction: the weights are divided by their own largest
     value before they are summed, so the normalizer is at least 1 and no lobe's weights,
     however near 1e-300 or 1e+300, underflow or overflow the ratio. A lobe that carries its
     weight on ONE node returns that node's values exactly, not their exp-log round trip, so
-    a one-node mean is bit-identical to the node it sits on. A lobe with no positive weight
-    returns NaN, NaN and 0. `gamma_sorted` None returns a NaN Gamma (the reweighted views
-    carry no decay-rate grid).
+    a one-node mean is bit-identical to the node it sits on; a split share is a node that
+    carries weight, so a node plus a share is two. A lobe with no positive weight returns
+    NaN, NaN and 0. `gamma_sorted` None returns a NaN Gamma (a reweighted view built
+    without its source's decay-rate grid).
 
-    Inputs not prescribed by the source: the lobe's boundary node, which `scan_distribution_
-    peaks` gives whole to the right-hand lobe where Jakes 1995 p. 1787 splits a non-zero
-    minimum between the two; the weights are this program's normalized solution, so a node
-    the solver set to zero carries none.
+    Inputs not prescribed by the source: the weights are this program's normalized
+    solution, so a node the solver set to zero carries none.
     """
-    rh = np.asarray(rh_sorted, dtype=float)[lo:hi]
-    w = np.asarray(w_sorted, dtype=float)[lo:hi]
-    g = (np.asarray(gamma_sorted, dtype=float)[lo:hi] if gamma_sorted is not None
+    idx = np.asarray(nodes, dtype=int)
+    rh = np.asarray(rh_sorted, dtype=float)[idx]
+    w = np.asarray(lobe_weights, dtype=float)
+    g = (np.asarray(gamma_sorted, dtype=float)[idx] if gamma_sorted is not None
          else None)
     carries = np.isfinite(w) & (w > 0)
     n = int(carries.sum())
@@ -2430,23 +2599,24 @@ def lobe_geometric_mean(rh_sorted, w_sorted, lo: int, hi: int,
 def peak_lobe_geometric_mean_nm(rh_grid_nm, weights) -> float:
     """The geometric mean of the lobe holding the largest-weight grid point, in nm.
 
-    The lobe is the one `scan_distribution_peaks` delimits with NO floor, so a lobe the
-    peak table's floor would drop is still the lobe its maximum sits in; the node is the
-    one `DistributionResult.peak_rh_nm` reports (the first of equal maxima in the grid's
-    own order). NaN when the weights are degenerate, exactly where the peak node is.
+    The lobe is the one of `scan_distribution_peaks`' lobes whose printed range
+    ``[lo, hi)`` holds that node, and its mean is taken over the lobe's own weights, a
+    split boundary share included; the node is the one `DistributionResult.peak_rh_nm`
+    reports (the first of equal maxima in the grid's own order), a maximum and never a
+    shared minimum. NaN when the weights are degenerate, exactly where the peak node is.
     """
     w_in = np.asarray(weights, dtype=float)
     if w_in.size == 0 or not np.any(np.isfinite(w_in)):
         return float('nan')
-    scanned, rh, w = scan_distribution_peaks(rh_grid_nm, w_in, 0.0)
-    if not scanned:
+    lobes, rh, _w = scan_distribution_peaks(rh_grid_nm, w_in)
+    if not lobes:
         return float('nan')
     order = np.argsort(np.asarray(rh_grid_nm, dtype=float))
     top = int(np.flatnonzero(order == int(np.nanargmax(w_in)))[0])   # its sorted index
-    for _i, _frac, lo, hi in scanned:
-        if lo <= top < hi:
-            return lobe_geometric_mean(rh, w, lo, hi).rh_nm
-    return float('nan')       # unreachable: a floor-free scan's lobes tile the grid
+    for lobe in lobes:
+        if lobe.lo <= top < lobe.hi:
+            return lobe_geometric_mean(rh, lobe.nodes, lobe.weights).rh_nm
+    return float('nan')       # unreachable: the lobes' printed ranges tile the grid
 
 
 def log_grid_step(rh_grid_nm) -> float:
@@ -2471,8 +2641,13 @@ def one_node_resolution_log_step(distribution, peak) -> Optional[float]:
     falling close to a grid point comes back as a singlet and one between points as a
     doublet (Jakes 1995 pp. 1791-1792). On the grid's first or last node the premise
     fails, since the true position may lie beyond the grid, so no step is returned there; a
-    multi-node lobe's mean is continuous and gets none either. The caller turns h into the
-    step in nm at its own value, delta_R = R (e^h - 1).
+    multi-node lobe's mean is continuous and gets none either. A Jakes split share counts
+    as a weighted node (`n_weighted_nodes`), so a lobe of one interior node plus a share of
+    a shared boundary is two nodes, not a quantized reading. The split can make a one-node
+    lobe two only where its right-hand boundary minimum is non-zero, and makes a lobe
+    one-node only where a share rounds to the whole boundary weight, one rise below about
+    1e-16 of the other. The caller turns h into the reading's cell in nm at its own value,
+    centered on it in ln Rh, R e^(-h/2) to R e^(h/2), of width delta_R = 2 R sinh(h/2).
 
     Inputs not prescribed by the source: the one-node condition itself, this program's
     reading of the GUM's premise for a grid inversion's peak.
@@ -2489,32 +2664,34 @@ def one_node_resolution_log_step(distribution, peak) -> Optional[float]:
     return h
 
 
-def scan_distribution_peaks(rh_grid_nm, weights, min_weight_fraction: float = 0.05):
+def scan_distribution_peaks(rh_grid_nm, weights):
     """Resolve the peaks of a weight-vs-Rh distribution, weighting-agnostic.
 
-    Returns a list of ``(peak_index, weight_fraction, lo_idx, hi_idx)`` on the Rh-SORTED
-    grid, so the caller can build peak objects in whatever weighting the ``weights`` carry
-    (the same scan serves the intensity distribution AND its reweighted volume/surface/
-    number views — one definition, per the fix-the-family rule). ``peak_index`` indexes
-    the Rh-ascending arrays returned in ``rh_sorted``; ``lo_idx``/``hi_idx`` are the
-    peak's lobe bounds as a half-open slice ``[lo_idx, hi_idx)`` of those arrays — the
-    exact range the fraction was summed over (mode-resolved scattering integrates a
-    lobe between these bounds, so they are returned rather than discarded).
+    Returns ``(lobes, rh_sorted, w_sorted)``: one `Lobe` per peak, in Rh order (empty if
+    the distribution is degenerate), and the ascending-Rh arrays its indices refer to, so
+    the caller can build peak objects in whatever weighting the ``weights`` carry (the
+    same scan serves the intensity distribution AND its reweighted volume/surface/number
+    views, one definition for the family). Every lobe is reported, however little weight
+    it holds, and the lobes' fractions sum to 1.
 
-    Returns ``(peaks, rh_sorted, w_sorted)``: peaks is ``[(idx, frac, lo, hi), ...]``
-    (empty if the distribution is degenerate), rh_sorted / w_sorted the ascending-Rh
-    arrays the indices refer to.
+    A lobe runs from a local minimum through a maximum to the next local minimum. A
+    minimum two lobes share is distributed between them when it is non-zero, in the ratio
+    opposite to the rises toward them: with d_L = w[b-1] - w[b] and d_R = w[b+1] - w[b],
+    the left lobe takes d_R / (d_L + d_R) of w[b] and the right lobe d_L / (d_L + d_R)
+    (Jakes 1995 p. 1787, under "Moment Calculation", so the share enters a lobe's moments
+    as well as its amplitude). A plateau minimum (d_R = 0) therefore goes whole to the
+    right-hand lobe, and a zero minimum has nothing to split. Each lobe's `nodes` and
+    `weights` carry its share, and its fraction is their sum over the total; its printed
+    bounds ``[lo, hi)`` stay whole nodes (`Lobe`).
 
-    Inputs not prescribed by the source: the noise floor ``min_weight_fraction`` (default
-    0.05; Jakes 1995 lists every peak and prints no floor, pp. 1787-1788), the boundary
-    bin given whole to the right-hand lobe (Jakes 1995 p. 1787 splits a non-zero minimum
-    between the two neighbouring peaks in inverse ratio to the rises toward them), the
-    plateau rule (a run of equal heights is one maximum, at its centre), the tie rule (the
-    first of equal minima bounds the lobe), endpoint maxima (a grid end that rises above
-    its neighbour is a peak), and the fallback to the global maximum when no strict maximum
-    exists; prescribed: a lobe running from a local minimum through a maximum to the next
-    local minimum (Jakes 1995 p. 1787). The peak's POSITION is not the maximum's index this
-    returns but the lobe's geometric mean (`lobe_geometric_mean`).
+    Inputs not prescribed by the source: the plateau rule (a run of equal heights is one
+    maximum, at its centre), the tie rule (the first of equal minima bounds the lobe, so
+    d_L > 0 and the split's ratio is always defined), endpoint maxima (a grid end that
+    rises above its neighbour is a peak), the fallback to the global maximum when no
+    strict maximum exists, and the printed bounds, which name a shared node with the
+    right-hand lobe; prescribed: the lobe, its boundary split (Jakes 1995 p. 1787), and
+    every peak numbered with no floor (p. 1788). The peak's POSITION is not the maximum's
+    index this returns but the lobe's geometric mean (`lobe_geometric_mean`).
     """
     rh = np.asarray(rh_grid_nm, dtype=float)
     w = np.asarray(weights, dtype=float)
@@ -2555,20 +2732,39 @@ def scan_distribution_peaks(rh_grid_nm, weights, min_weight_fraction: float = 0.
         bounds.append(a + int(np.argmin(w[a:b + 1])))
     bounds.append(n)
 
-    peaks = []
+    # The share of each shared boundary's weight the lobe on its LEFT takes, d_R/(d_L+d_R)
+    # of it; the lobe on its right takes the rest. The first of equal minima bounds a lobe,
+    # so w[b-1] > w[b], d_L > 0 and the ratio is defined. Both rises are divided by the
+    # larger before they are added, so the sum lies in [1, 2] and neither tail of the
+    # weights' range, the largest or the smallest a float holds, saturates or underflows it.
+    left_share = {}
+    for b in bounds[1:-1]:
+        share = 0.0
+        if w[b] > 0:
+            d_l, d_r = float(w[b - 1] - w[b]), float(w[b + 1] - w[b])
+            big = max(d_l, d_r)
+            share = float(w[b]) * ((d_r / big) / (d_l / big + d_r / big))
+        left_share[b] = share
+
+    lobes: List[Lobe] = []
+    last = len(maxima) - 1
     for k, peak_i in enumerate(maxima):
         lo, hi = bounds[k], bounds[k + 1]
-        frac = float(w[lo:hi].sum() / total)
-        if frac < min_weight_fraction:
-            continue
-        peaks.append((peak_i, frac, lo, hi))
-    return peaks, rh, w
+        nodes = np.arange(lo, hi)
+        own = w[lo:hi].copy()
+        if k > 0:
+            own[0] = own[0] - left_share[lo]          # the right-hand share of node lo
+        if k < last and left_share[hi] > 0:
+            nodes = np.append(nodes, hi)
+            own = np.append(own, left_share[hi])
+        lobes.append(Lobe(int(peak_i), float(own.sum() / total), lo, hi, nodes, own))
+    return lobes, rh, w
 
 
 def validate_integration_bounds(bounds_nm):
     """Validate manual integration intervals; returns them as float pairs.
 
-    THE one predicate home (rule 12: one boundary, not two to keep aligned):
+    THE one predicate home, so there is one boundary rather than two to keep aligned:
     both `integrate_between` (at use) and the controller's `set_mode_bounds`
     (at user-input time) call this, so what the store accepts and what the
     integration refuses cannot drift apart. Raises ValueError on a non-finite
@@ -2607,9 +2803,11 @@ def integrate_between(rh_grid_nm, weights, bounds_nm):
     the user cut.
 
     Returns a list of ``(rh_at_max_nm, weight_fraction, lo_idx, hi_idx)`` in the order of
-    ``bounds_nm``, on the Rh-ascending grid — the same tuple shape as the scan, with the
-    peak position taken as the weight maximum inside the interval. ``lo_idx``/``hi_idx``
-    are the half-open slice of the sorted arrays. Fractions are relative to the FULL
+    ``bounds_nm``, on the Rh-ascending grid, with the peak position taken as the weight
+    maximum inside the interval. ``lo_idx``/``hi_idx`` are the half-open slice of the
+    sorted arrays, and the fraction is summed over that whole slice: a manual interval
+    takes every node it covers whole, where the scan's `Lobe` splits a shared boundary
+    node and prints bounds it does not sum over. Fractions are relative to the FULL
     distribution total (not the covered subset), so a partial cover discloses itself as
     fractions summing below 1. Returns ``(intervals, rh_sorted, w_sorted)``; empty
     ``intervals`` if the distribution is degenerate (empty grid or non-positive total).
@@ -2653,21 +2851,52 @@ def _fit_decay_check(distribution: DistributionResult,
     The cumulant's and the stretched exponential's form, for the same reason: an inversion
     under an estimated baseline places its lobes where the remainder decays inside the
     window, so a lobe's own rate test passes on a correlogram that never decayed
-    (`cumulants._cumulant_flags` gives the measurement). It is a fact about the
+    (`cumulants._cumulant_flags` gives the reason for the cumulant). It is a fact about the
     correlogram, so it fails every lobe of the fit alike. Unflagged when there is no
     ratio to take (fewer than two points, arrays of unequal length), the shared
-    "unanswerable" reading. One computation for the automatic peaks and the mode
-    extraction's points."""
+    "unanswerable" reading. One computation for the automatic peaks, the mode
+    extraction's points and a reweighted view's record of its source. Where the caller supplied the baseline (`baseline_estimated`
+    False), the ratio is taken of that g2-1 less it, ISO's [G2(tau) - A] with A determined
+    beforehand; an estimated one is never subtracted (`_common._lowest_observed_acf_ratio`
+    holds why)."""
     fitted = np.asarray(getattr(distribution, 'fitted_g2m1', ()), dtype=float)
     resid = np.asarray(getattr(distribution, 'residuals', ()), dtype=float)
-    ratio = (_lowest_observed_acf_ratio(fitted + resid) if fitted.shape == resid.shape
-             else float('nan'))
-    return _observed_decay_check(ratio, max_ratio, about)
+    placed = not getattr(distribution, 'baseline_estimated', True)
+    # 0.0 when none was supplied, so the data are the fit's own, bit for bit.
+    offset = float(distribution.baseline) if placed else 0.0
+    ratio = (_lowest_observed_acf_ratio(fitted + resid - offset)
+             if fitted.shape == resid.shape else float('nan'))
+    return _observed_decay_check(ratio, max_ratio, about, placed=placed)
+
+
+def _lobe_size_verdict(mean_rh_nm: float, mean_gamma_s_inv: float, tau_span_s: float,
+                       data_note: Optional[Note], peak_index: int, rh_sorted: np.ndarray,
+                       min_decay_completeness: float, about: Tuple[str, ...],
+                       edge_note: Optional[Note] = None) -> Tuple[bool, Tuple[Note, ...]]:
+    """(rh_reliable, notes): the size verdict of one lobe of a distribution, the ONE rule
+    for the intensity peaks (`find_distribution_peaks`) and the reweighted ones
+    (`analysis.optical_model.find_weighted_peaks`), so the two cannot drift apart.
+
+    One decay precondition, so one note: the lobe's own rate test across the fitted lag
+    span (`_decay_completeness_check`) when it fails, else the correlogram's own decay
+    (`data_note`, `_fit_decay_check`'s). Then the grid end on the lobe's maximum node
+    (`rh_sorted[peak_index]`, `_grid_end_check`) and any further edge test the caller asks
+    (`edge_note`), and the technique's size range on the lobe's position, asked only of an
+    observed decay (the one precedence of `cumulants._cumulant_flags`): an undecayed lobe's
+    size is no size."""
+    rate_note = _decay_completeness_check(_decay_completeness(mean_gamma_s_inv, tau_span_s),
+                                          min_decay_completeness, about)[1]
+    decay_note = rate_note or data_note
+    return _result_flags(
+        decay_note,
+        _grid_end_check(peak_index, rh_sorted.size, float(rh_sorted[peak_index]), about)[1],
+        edge_note,
+        None if decay_note else
+        size_range_check(mean_rh_nm, CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM, about)[1])
 
 
 def find_distribution_peaks(
     distribution: DistributionResult,
-    min_weight_fraction: float = 0.05,
     *,
     min_decay_completeness: float = MIN_DECAY_COMPLETENESS,
     max_retained_acf_ratio: float = MAX_RETAINED_ACF_RATIO,
@@ -2675,10 +2904,18 @@ def find_distribution_peaks(
     """Resolve the distinct populations (peaks) in a size distribution.
 
     Local maxima of the (intensity-weighted) distribution are found on the Rh grid;
-    each peak's lobe runs to the local minima on either side, and the lobe's summed
-    weight is its intensity fraction. Peaks contributing less than
-    `min_weight_fraction` of the total are dropped as noise. The returned peaks are
-    sorted by Rh ascending; exactly one is flagged `is_dominant` (the largest area).
+    each peak's lobe runs to the local minima on either side, a non-zero minimum split
+    between its two lobes (`scan_distribution_peaks`), and the lobe's own weight is its
+    intensity fraction. Every lobe is reported, so the fractions sum to 1. The returned
+    peaks are sorted by Rh ascending; exactly one is flagged `is_dominant` (the largest
+    area).
+
+    A peak whose intensity fraction is below the amplitude floor the fit ran with
+    (`DistributionResult.amplitude_floor`, `fraction < floor`) carries `low_amplitude`,
+    about its `weight_fraction`, after its size verdict's notes: below about 2 % of the total
+    intensity a mode's contribution should not be evaluated (Sedlak 2001 pp. 7-8). It is
+    a requirement for evaluating a contribution, not a test of the size, so it fails no
+    flag: the peak is reported and marked, and `rh_reliable` stands (invariant 4).
 
     A monomodal distribution returns a single peak. This is the basis for offering a
     CONTIN/NNLS peak Rh as a rho source and for letting the user pick a peak when a
@@ -2706,29 +2943,29 @@ def find_distribution_peaks(
     every inversion refuses without one (its grid needs it). The grid end reads the node,
     the size range the position; neither stands in for the other.
 
-    Inputs not prescribed by the source: the noise floor ``min_weight_fraction`` (default
-    0.05; Jakes 1995 lists every peak and prints no floor, pp. 1787-1788), the dominant
-    peak taken as the largest lobe area, and the scan's own rules, which
-    `scan_distribution_peaks` lists (the boundary bin given whole to one lobe among them,
-    where Jakes 1995 p. 1787 splits it); prescribed: a lobe running from a local minimum
-    through a maximum to the next local minimum (Jakes 1995 p. 1787), and its position
-    reported as its logarithmic mean (Provencher 1992 pp. 94, 96 and 100; Jakes 1995
-    p. 1787).
+    Inputs not prescribed by the source: the dominant peak taken as the largest lobe area,
+    the amplitude floor's value (the fit's own, its default Sedlak's "approximately" 2 %
+    read as 0.02, `DEFAULT_AMPLITUDE_FLOOR`), and the scan's own rules, which
+    `scan_distribution_peaks` lists; prescribed: a lobe running from a local minimum
+    through a maximum to the next local minimum, its non-zero boundary minimum split
+    between the two lobes it bounds, every peak reported (Jakes 1995 pp. 1787-1788), and
+    its position reported as its logarithmic (geometric) mean, the logarithmic moments
+    preferred (Jakes 1995 p. 1787), the first of CONTIN's per-peak cumulants on the
+    z = ln Gamma grid by the definition of a cumulant (Provencher 1992 pp. 94, 96 and 100).
     """
     if getattr(distribution, 'success', True) is False:
         return []
     gamma = np.asarray(distribution.gamma_grid_s_inv, dtype=float)
     rh_in = np.asarray(distribution.rh_grid_nm, dtype=float)
-    # A gamma grid whose length disagrees with the Rh grid is a malformed/degenerate result;
-    # the pre-refactor code co-sorted the two and raised IndexError there (caught upstream as
-    # "no peaks"). Preserve that: return [] rather than emitting NaN-gamma peaks that could
-    # surface a NaN-decay-rate population in the table or as a rho source.
+    # A gamma grid whose length disagrees with the Rh grid is a malformed/degenerate result
+    # with no peaks: return [] rather than emitting NaN-gamma peaks that could surface a
+    # NaN-decay-rate population in the table or as a rho source.
     if gamma.size != rh_in.size:
         return []
-    scanned, rh, w = scan_distribution_peaks(
-        rh_in, distribution.weights, min_weight_fraction)
+    scanned, rh, _w = scan_distribution_peaks(rh_in, distribution.weights)
     if not scanned:
         return []
+    floor = float(getattr(distribution, 'amplitude_floor', DEFAULT_AMPLITUDE_FLOOR))
     # Re-sort gamma to match the Rh-ascending arrays the scan returned.
     gamma = gamma[np.argsort(rh_in)]
     # The lognormal arm fitted its median, the geometric mean of a lognormal and the arm's
@@ -2740,28 +2977,26 @@ def find_distribution_peaks(
     tau_span = _fitted_tau_span(getattr(distribution, 'fit_tau_s', ()))
     about = ('mean_rh_nm',)
     # The correlogram's own decay, asked once of the fit: an undecayed correlogram fails
-    # every lobe (a recommendation the owner accepted, 2026-10-17; `_fit_decay_check`).
+    # every lobe (`_fit_decay_check`).
     _data_ok, data_note = _fit_decay_check(distribution, max_retained_acf_ratio, about)
     peaks: List[DistributionPeak] = []
-    for peak_i, frac, lo, hi in scanned:
-        mean = lobe_geometric_mean(rh, w, lo, hi, gamma)
+    for lobe in scanned:
+        peak_i, frac, lo, hi = lobe.peak_index, lobe.weight_fraction, lobe.lo, lobe.hi
+        mean = lobe_geometric_mean(rh, lobe.nodes, lobe.weights, gamma)
         mean_rh, mean_gamma = mean.rh_nm, mean.gamma_s_inv
         if use_median:
             # Gamma * Rh is one constant over the grid (Gamma = q^2 kT / (6 pi eta Rh)), so
             # the median's decay rate is that constant over the median.
             mean_rh = median
             mean_gamma = float(gamma[peak_i]) * float(rh[peak_i]) / median
-        # One decay precondition, so one note: the lobe's own rate test when it fails,
-        # else the fit's data test. The size is asked only of an observed decay (the one
-        # precedence of `cumulants._cumulant_flags`): an undecayed lobe's size is no size.
-        rate_note = _decay_completeness_check(_decay_completeness(mean_gamma, tau_span),
-                                              min_decay_completeness, about)[1]
-        decay_note = rate_note or data_note
-        rh_reliable, notes = _result_flags(
-            decay_note,
-            _grid_end_check(peak_i, rh.size, float(rh[peak_i]), about)[1],
-            None if decay_note else
-            size_range_check(mean_rh, CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM, about)[1])
+        rh_reliable, notes = _lobe_size_verdict(
+            mean_rh, mean_gamma, tau_span, data_note, peak_i, rh, min_decay_completeness,
+            about)
+        # Sedlak's amplitude requirement, after the size verdict and outside it: the note
+        # fails no flag, so `rh_reliable` is the verdict's alone.
+        if frac < floor:
+            notes = notes + (Note('low_amplitude', ('weight_fraction',),
+                                  {'fraction': float(frac), 'floor': floor}),)
         peaks.append(DistributionPeak(
             rh_nm=float(rh[peak_i]), gamma_s_inv=float(gamma[peak_i]),
             weight_fraction=frac, is_dominant=False,

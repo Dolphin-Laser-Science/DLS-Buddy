@@ -2,7 +2,7 @@ Date/Time,1/1/2026 12:00:00 PM
 Sample ID,Stress SLS
 Operator ID,Synthetic
 Sample Liquid,water
-Refractive Index of Sample Liquid,1.33
+Refractive Index of Sample Liquid,1.334808725376959
 Refractive Index Inc. (dn/dc) (mL/g),0.135
 Wavelength (nm),532
 'A' Dark Count Rate,0
@@ -25,27 +25,27 @@ Intensity - Concentration 1 - Angle 3,6212
 Intensity - Concentration 1 - Angle 4,6023
 Intensity - Concentration 1 - Angle 5,6620
 Intensity - Concentration 1 - Angle 6,8485
-Intensity - Concentration 2 - Angle 1,338077
-Intensity - Concentration 2 - Angle 2,214302
-Intensity - Concentration 2 - Angle 3,162197
-Intensity - Concentration 2 - Angle 4,140778
-Intensity - Concentration 2 - Angle 5,140579
-Intensity - Concentration 2 - Angle 6,167305
-Intensity - Concentration 3 - Angle 1,931270
-Intensity - Concentration 3 - Angle 2,592673
-Intensity - Concentration 3 - Angle 3,450183
-Intensity - Concentration 3 - Angle 4,391725
-Intensity - Concentration 3 - Angle 5,391732
-Intensity - Concentration 3 - Angle 6,466501
-Intensity - Concentration 4 - Angle 1,1454020
-Intensity - Concentration 4 - Angle 2,930028
-Intensity - Concentration 4 - Angle 3,710088
-Intensity - Concentration 4 - Angle 4,620634
-Intensity - Concentration 4 - Angle 5,622771
-Intensity - Concentration 4 - Angle 6,743397
-Intensity - Concentration 5 - Angle 1,1918173
-Intensity - Concentration 5 - Angle 2,1232693
-Intensity - Concentration 5 - Angle 3,945827
-Intensity - Concentration 5 - Angle 4,830289
-Intensity - Concentration 5 - Angle 5,836018
-Intensity - Concentration 5 - Angle 6,1000399
+Intensity - Concentration 2 - Angle 1,339448
+Intensity - Concentration 2 - Angle 2,215033
+Intensity - Concentration 2 - Angle 3,162643
+Intensity - Concentration 2 - Angle 4,141085
+Intensity - Concentration 2 - Angle 5,140823
+Intensity - Concentration 2 - Angle 6,167543
+Intensity - Concentration 3 - Angle 1,935157
+Intensity - Concentration 3 - Angle 2,594782
+Intensity - Concentration 3 - Angle 3,451497
+Intensity - Concentration 3 - Angle 4,392647
+Intensity - Concentration 3 - Angle 5,392481
+Intensity - Concentration 3 - Angle 6,467245
+Intensity - Concentration 4 - Angle 1,1460161
+Intensity - Concentration 4 - Angle 2,933410
+Intensity - Concentration 4 - Angle 3,712232
+Intensity - Concentration 4 - Angle 4,622168
+Intensity - Concentration 4 - Angle 5,624038
+Intensity - Concentration 4 - Angle 6,744678
+Intensity - Concentration 5 - Angle 1,1926342
+Intensity - Concentration 5 - Angle 2,1237253
+Intensity - Concentration 5 - Angle 3,948764
+Intensity - Concentration 5 - Angle 4,832424
+Intensity - Concentration 5 - Angle 5,837811
+Intensity - Concentration 5 - Angle 6,1002234

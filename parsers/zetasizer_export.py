@@ -175,7 +175,7 @@ def _as_cps(value: float, unit: str) -> float:
     """Mean count rate in cps, through the shared factor table.
 
     The guard is on the RESULT, not the input: the conversion is a multiply, so
-    saturation is a property of the product and no input is to blame for it (rule 12).
+    saturation is a property of the product and no input is to blame for it.
     A cell of 1e306 kcps passes any check on `value` and returns `inf`.
 
     Wrapped at all because `convert_count_rate` is written for arrays and this is the
@@ -237,12 +237,12 @@ _COLUMNS = (
     _Column('mean count rate', 'vendor_mean_count_rate_cps', 'kcps', _as_cps),
     # --- recognised, deliberately not read ---
     # Material RI would fill `solute_refractive_index`, which core.data_models holds in
-    # the dn/dc class: never proposed, defaulted or guessed (invariant 3). Owner ruled
-    # 2026-09-20 that the parser recognise it and not fill it while that policy is
-    # revisited; the roadmap carries the revisit. The sibling half-answer the revisit
-    # should weigh: `parsers/brookhaven_dat.py` keeps its file's particle RI as a RECORD
-    # (`solute_refractive_index_from_file`), never propagated -- dropping it here and
-    # keeping it there both satisfy the ruling, and they differ.
+    # the dn/dc class: no library exists for it, so the program proposes, defaults and
+    # guesses none, and any value is the user's (invariant 3). So the parser
+    # recognises the column and does not fill the parameter. `parsers/brookhaven_dat.py`
+    # keeps its file's particle RI as a RECORD (`solute_refractive_index_from_file`),
+    # never propagated: dropping it here and keeping it there both leave the parameter
+    # to the user, and they differ.
     _Column('material ri', None),
     # The imaginary part of the same index. Malvern needs both only for its volume
     # distribution; nothing here consumes one yet.
@@ -319,7 +319,12 @@ class ZetasizerExportParser(BaseDLSParser):
         # field — a Sample/Material Name like "PS, 900k" — stays one cell instead of
         # shifting every downstream column for that row (silent misalignment →
         # wrong correlogram/RI/temperature). Rows are then width-checked below.
-        table = list(csv.reader(lines, delimiter=_DELIMITER))
+        try:
+            table = list(csv.reader(lines, delimiter=_DELIMITER))
+        except csv.Error as exc:     # e.g. a field past csv's size limit
+            raise ParseError(
+                f"{file_path!r} does not look like a Zetasizer export: a row cannot be "
+                f"read as CSV ({exc}).") from exc
         header = table[0]
         norm = [_norm_header(cell) for cell in header]
         n_cols = len(header)

@@ -18,7 +18,8 @@ the pure arithmetic of that method:
                                dR_i(theta) = A_i(theta) * dR(theta).
   2. `amplitude_guinier`    -- Sedlak Eq. 7 on one mode's series, in the
                                honest linear form 1/A vs q^2 (the intercept
-                               IS the extrapolated A(0) the ratio needs).
+                               is 1/A(0), the extrapolated normalization
+                               the ratio needs).
 
 Why the partition happens on the EXCESS RAYLEIGH side, never on raw
 intensities: the mode amplitudes decompose the polymer solution's correlated
@@ -31,10 +32,10 @@ upstream pipeline -- dark and solvent subtraction, sin(theta), transmittance,
 k_c and the (n/n_cal)^2 correction, the data mask -- is reused unchanged.
 
 Each per-mode series is an ordinary `RayleighRatioResult` clone (the class
-every SLS fitter consumes -- rule 10: one class, not a sibling to re-teach
-seven fitters about), so per-mode Guinier/Debye/Zimm run on the partition
-output directly, and the partition record travels in `derived_provenance`
-into the export Comments exactly as trace-derivation provenance does.
+every SLS fitter consumes, so no fitter needs a second input type), so
+per-mode Guinier/Debye/Zimm run on the partition output directly, and the
+partition record travels in `derived_provenance` into the export Comments
+exactly as trace-derivation provenance does.
 
 Doctrine notes (core/data_models.py): the partition never refuses -- a
 per-mode static result is degraded-apparent, never a category error (rule 1's
@@ -51,10 +52,9 @@ mode that did not decay there sits, extrapolated, in every fraction's
 denominator: every mode's point at that angle fails, the undecayed mode's as
 undecayed and its decayed neighbours' as sharing the decomposition. A mode whose
 lobe sits on the Rh grid's end fails its angle by the same rule
-(`analysis.sls.ModePointCounts` is its home). Each per-mode
-clone carries its counts (`ModePointCounts`) for the fits that read them; which fits
-fold them is pinned by
-`tests/test_mode_partition.py::test_the_planted_truncation_fails_every_mode_at_its_angles`.
+(`analysis.sls.ModePointCounts` is its home). Each per-mode clone carries its
+counts (`ModePointCounts`) for the fits that read them, which name the counts and
+fold them into their verdicts through `analysis.sls.mode_point_notes`.
 
 Uncertainty (invariant 8): per-mode intensities carry NO +- -- each is one
 ill-posed inversion's amplitude times one intensity (the NNLS/CONTIN stance).
@@ -63,12 +63,12 @@ The amplitude-Guinier Rg carries the regression SE across independent angles
 when two fitted points share a source run, exactly as `fit_mode_family` treats
 the same amplitude class. Its Rg SE is delta-method through the same
 slope/intercept jacobian as the Debye Rg -- but the transform is NONLINEAR
-(the root of a coefficient ratio), so it carries its OWN Monte-Carlo gate in
-the amplitudes' regime rather than inheriting the Debye validation:
-measured CONSERVATIVE-safe (meets-or-exceeds the sampling spread, never
-under-reporting) across 3-20 % amplitude scatter -- the
-`test_amplitude_guinier_se_conservative_montecarlo` gate in
-tests/test_mode_partition.py, the calibration-free-A2 precedent.
+(the root of a coefficient ratio), so it is Monte-Carlo-validated on its own,
+in the amplitudes' regime, rather than inheriting the Debye validation: the
+root mean square of the reported SE reads HC3's expected ratio for the line of
+1/A against q^2, 1.22 on nine angles at per-point amplitude scatter of 3 % and
+5 % and 3.4 on three angles at 0.5 %, and wider again where the scatter moves
+the intercept itself (about 1.29 on nine angles at 10 %).
 """
 
 from __future__ import annotations
@@ -79,11 +79,12 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from core.data_models import round_angle_for_identity
-from core.notes import Note
+from core.data_models import finite_positive, round_angle_for_identity
+from core.notes import Note, no_pm_notes
 from analysis import uncertainty as unc
 from analysis.sls import (QRG_MAX_VALID_DEFAULT, ModePointCounts, RayleighRatioResult,
-                          mode_point_notes)
+                          _non_positive_intercept_note, _resolved_angle_count,
+                          compose_reliability, mode_point_notes)
 
 __all__ = ['PartitionModeInput', 'PartitionedMode', 'ModePartitionResult',
            'AmplitudeGuinierResult', 'partition_rayleigh', 'amplitude_guinier',
@@ -96,10 +97,10 @@ __all__ = ['PartitionModeInput', 'PartitionedMode', 'ModePartitionResult',
 DEFAULT_CLOSURE_TOL = 0.05
 
 # Mode-separation disclosure threshold: the decomposition is meaningful when
-# the modes are well separated (Sedlak's own stated condition -- QUALITATIVE
-# in every held source, so this numeric default is a disclosed HOUSE
-# convenience, invariant 4). Expressed as the minimum ratio of adjacent
-# modes' decay rates at a shared angle; gates a NOTE, never a refusal.
+# the modes are well separated (Sedlak's own stated condition, which he gives
+# only qualitatively, so this numeric default is this program's choice,
+# invariant 4). Expressed as the minimum ratio of adjacent modes' decay rates
+# at a shared angle; gates a NOTE, never a refusal.
 DEFAULT_SEPARATION_RATIO_MIN = 5.0
 
 
@@ -148,7 +149,9 @@ class ModePartitionResult:
     different runs -- a closure is only meaningful within ONE decomposition).
     `well_separated` is a LABEL against the documented house threshold; it
     gates a note, never a refusal (doctrine rule 2). `notes` holds every note of
-    the partition as `core.notes.Note`.
+    the partition as `core.notes.Note`. `skip_initial_channels` is a record the
+    caller hands in and the partition never reads: the leading lag channels the
+    recorded set's map was extracted without, None where the record names none.
     """
     angles_deg: np.ndarray                 # the SLS series' angles, ascending
     excess_total_cm_inv: np.ndarray        # the unpartitioned dR (what sums back)
@@ -161,6 +164,7 @@ class ModePartitionResult:
     min_separation_ratio: float            # min adjacent-Gamma ratio over shared angles
     well_separated: bool                   # LABEL -- gates a note, never a refusal
     notes: Tuple[Note, ...] = ()
+    skip_initial_channels: Optional[int] = None   # a record, echoed (never computed with)
 
 
 @dataclass
@@ -210,12 +214,13 @@ class AmplitudeGuinierResult:
     mode_resolved: bool                    # always True (structural)
     rg_se: Optional[float] = None
     se_estimator: str = 'hc3'
+    n_points: int = 0                      # points the 1/A line took, the count rg_se rests on
     well_conditioned: bool = True
     cond: float = float('nan')
-    # The 1/coefficient family flag (rule 10): Rg^2 = 3*slope/intercept divides
-    # by a fitted coefficient, so a degenerate design (or no extractable size)
-    # drops this flag with the reason in a precondition note -- the value still
-    # reports (flag, don't NaN).
+    # The flag every size read off a fitted coefficient ratio carries: Rg^2 =
+    # 3*slope/intercept divides by a fitted coefficient, so a degenerate design drops
+    # this flag with the reason in a precondition note and the size still reports; with
+    # no extractable size (no real root) the Rg is NaN, the flag False and `no_rg` says why.
     rg_reliable: bool = True
     # Was the parent series' solvent blank MEASURED at every angle? This fit takes bare
     # arrays and no RayleighRatioResult, so the caller fills it from the Rayleigh
@@ -225,6 +230,13 @@ class AmplitudeGuinierResult:
     blank_measured: bool = True
     derived_provenance: str = ''           # partition record (export family)
     notes: Tuple[Note, ...] = ()
+    # A(0)'s verdict, composed as the Debye Mw's is: False where the intercept 1/A(0) is not
+    # finite and positive, A(0) is not finite, the design is ill-conditioned, a measured qRg
+    # is past its limit, a mode-point precondition fails, or the blank was not measured.
+    # At a finite intercept <= 0 A(0) is still 1/intercept's number, reported with this flag
+    # False and an `intercept_nonpositive` note; NaN only where the reciprocal has no finite
+    # value (a zero, non-finite or extreme intercept).
+    amplitude_q0_reliable: bool = True
 
 
 def _join_provenance(partition: str, existing: str) -> str:
@@ -242,6 +254,7 @@ def partition_rayleigh(
     provenance: str = '',
     closure_tol: float = DEFAULT_CLOSURE_TOL,
     separation_ratio_min: float = DEFAULT_SEPARATION_RATIO_MIN,
+    skip_initial_channels: Optional[int] = None,
 ) -> ModePartitionResult:
     """Partition one concentration's excess Rayleigh ratio by mode amplitudes.
 
@@ -274,6 +287,9 @@ def partition_rayleigh(
     peaks "should not overlap completely"), and the held resolution theory of
     the inversion gives a limit that depends on the signal-to-noise ratio, not
     a partition threshold.
+
+    `skip_initial_channels` is recorded on the result and never computed with: the
+    leading lag channels the amplitudes' map was extracted without, for the file.
 
     Raises ValueError only on empty inputs or mismatched tuple lengths
     (caller bugs); every data condition is a note.
@@ -435,6 +451,10 @@ def partition_rayleigh(
                 derived_provenance=mode_prov,
                 mode_resolved=True,
                 mode_counts=mode_counts[i],
+                # One mode's share of the excess intensity does not have the total's
+                # precision, so the clone carries no replicate record.
+                excess_relative_se=None,
+                replicate_counts=None,
             )))
 
     return ModePartitionResult(
@@ -449,6 +469,7 @@ def partition_rayleigh(
         min_separation_ratio=min_sep,
         well_separated=well_sep,
         notes=tuple(notes),
+        skip_initial_channels=skip_initial_channels,
     )
 
 
@@ -456,6 +477,7 @@ def amplitude_guinier(
     q2_nm2,
     amplitudes,
     *,
+    angles_deg,
     source_item_ids: Optional[Sequence[str]] = None,
     estimator: str = 'hc3',
     min_relative_change: float = 0.05,
@@ -467,24 +489,70 @@ def amplitude_guinier(
 ) -> AmplitudeGuinierResult:
     """Sedlak Eq. 7 on one mode's amplitude series: apparent mode size.
 
-    `amplitudes` is the mode's partitioned excess series dR_i(theta) (any
-    common scale -- the scale cancels in slope/intercept). Non-positive or
-    non-finite amplitudes are excluded with a note (1/A needs A > 0; a
-    negative partitioned point means the parent dR itself went negative
-    there).
+    Fits 1/A against q^2 and returns Rg^2 = 3 * slope / intercept, apparent and
+    mode-resolved (`AmplitudeGuinierResult` describes every field).
 
-    `mode_counts` is the per-mode clone's counts (`RayleighRatioResult.mode_counts`),
-    filled by the caller as `blank_measured` is, since this fit takes bare arrays: an
-    undecayed, grid-end, sub-floor or spoiled point names itself and fails `rg_reliable`.
+    Parameters
+    ----------
+    q2_nm2 : array of float
+        q^2 of the mode's points, nm^-2.
+    amplitudes : array of float
+        The mode's partitioned excess series dR_i(theta), aligned with `q2_nm2`, on any
+        common scale (the scale cancels in slope/intercept). Non-positive or non-finite
+        amplitudes are excluded with a note (1/A needs A > 0; a negative partitioned
+        point means the parent dR itself went negative there).
+    angles_deg : array of float
+        The scattering angle (degrees) of each point, aligned with `q2_nm2`: the fit's
+        two-angle minimum counts the kept points' angles as levels of the one angle
+        identity (`analysis.sls.angle_levels`), so two texts of one angle are one angle.
+    source_item_ids : sequence of str, optional
+        The run each point came from, aligned with `q2_nm2`. When two fitted points name
+        the same run, the Rg SE is withheld, and a `no_pm` note about it says the points
+        share a run: their spread is then partly within one correlogram's correlated lag
+        channels. None names no run.
+    estimator : str
+        Covariance estimator behind `rg_se`, 'hc3' (default) or the opt-in 'ols'
+        (invariant 8 clause A); recorded on the result.
+    min_relative_change : float
+        The resolution floor's delta (default 0.05, this program's choice): below
+        `rg_resolution_floor_nm` the model's total predicted relative change of 1/A
+        across the fitted q-window is under this fraction, so only relative changes in
+        Rg are meaningful (`below_resolution_floor`, a qualifier; the value reports).
+    qrg_max_valid : float
+        Upper q*Rg for the small-qRg form Eq. 7 rests on (default
+        `QRG_MAX_VALID_DEFAULT`). Past it `rg_reliable` and `amplitude_q0_reliable` drop
+        with a `qrg_above_limit` note.
+    cond_limit : float
+        Numerical-health ceiling on the design's condition number (default
+        `uncertainty.COND_LIMIT`). Above it `rg_reliable` and `amplitude_q0_reliable` drop
+        with an `ill_conditioned` note.
+    derived_provenance : str
+        The partition record, carried onto the result for the export Comments.
+    blank_measured : bool
+        Whether the parent series' solvent blank was measured at every angle, filled by
+        the caller from the Rayleigh results the amplitudes came from. False fails
+        `rg_reliable` and `amplitude_q0_reliable` with a `blank_unmeasured` note: an
+        unmeasured blank is additive and does not cancel in slope/intercept.
+    mode_counts : ModePointCounts, optional
+        The per-mode clone's counts (`RayleighRatioResult.mode_counts`), filled by the
+        caller as `blank_measured` is, since this fit takes bare arrays: an undecayed,
+        grid-end, sub-floor or spoiled point names itself and fails `rg_reliable` and
+        `amplitude_q0_reliable`.
 
-    Raises ValueError with fewer than two kept points at distinct q^2 (the
-    `debye_analysis` contract -- a fit that cannot be formed is a caller
-    condition, not a degradable result).
+    Raises
+    ------
+    ValueError
+        With the kept points at fewer than two angles whose q^2 differ (the
+        `debye_analysis` contract -- a fit that cannot be formed is a caller
+        condition, not a degradable result), or when the inputs disagree in length.
     """
     q2 = np.asarray(q2_nm2, dtype=float)
     amp = np.asarray(amplitudes, dtype=float)
+    angles = np.asarray(angles_deg, dtype=float)
     if q2.shape != amp.shape:
         raise ValueError('q2_nm2 and amplitudes disagree in length.')
+    if angles.shape != q2.shape:
+        raise ValueError('angles_deg disagrees in length with the data.')
     ids = (list(source_item_ids) if source_item_ids is not None
            else [''] * q2.size)
     if len(ids) != q2.size:
@@ -500,10 +568,11 @@ def amplitude_guinier(
     q2k = q2[good]
     ampk = amp[good]
     ids_kept = [i for i, g in zip(ids, good, strict=True) if g]
-    if np.unique(q2k).size < 2:
+    n_ang = _resolved_angle_count(angles[good], q2k)
+    if n_ang < 2:
         raise ValueError(
-            'The amplitude-Guinier fit needs at least two usable points at '
-            'distinct q^2.'
+            'The amplitude-Guinier fit needs usable points at two or more distinct '
+            'angles, at distinct q^2.'
         )
 
     y = 1.0 / ampk
@@ -515,30 +584,37 @@ def amplitude_guinier(
     # the amplitude does not decrease with q -- no size, disclosed.
     ratio = (slope / intercept
              if (math.isfinite(intercept) and intercept != 0) else float('nan'))
+    intercept_ok = bool(finite_positive(intercept))
     rg = (math.sqrt(3.0 * ratio)
-          if (math.isfinite(ratio) and ratio > 0
-              and math.isfinite(intercept) and intercept > 0) else float('nan'))
-    amp_q0 = (1.0 / intercept
-              if (math.isfinite(intercept) and intercept > 0) else float('nan'))
+          if (math.isfinite(ratio) and ratio > 0 and intercept_ok) else float('nan'))
+    # A(0) = 1/intercept, signed: the number the reciprocal gives at any finite non-zero
+    # intercept, flagged below where the intercept is not positive.
+    amp_q0 = 1.0 / unc.power_or_nan(intercept, 1)
 
     # Regression SE (statistical only), delta-method through the same
     # slope/intercept jacobian as the Debye Rg -- but Rg = sqrt(3*slope/
     # intercept) is NONLINEAR, so it does not inherit the Debye MC validation:
-    # its own gate (test_amplitude_guinier_se_conservative_montecarlo) runs in
-    # the amplitudes' regime and measures it conservative-safe. Withheld when
-    # two fitted points share a source run: the spread is then partly WITHIN
-    # one correlogram's correlated lag channels, so an independent-points SE
-    # would under-report (the fit_mode_family stance on this same class).
+    # it is Monte-Carlo-validated in the amplitudes' own regime, where it reads
+    # HC3's expected ratio (the module docstring). Withheld when two fitted points share
+    # a source run: the spread is then partly WITHIN one correlogram's correlated
+    # lag channels, so an independent-points SE would under-report (the
+    # fit_mode_family stance on this same class).
     rg_se = None
     nonempty = [i for i in ids_kept if i]
     same_run = len(nonempty) != len(set(nonempty))
-    if (math.isfinite(fit.intercept_se) and math.isfinite(rg) and rg > 0
-            and slope != 0 and intercept != 0):
+    # Rg reads both coefficients, so its ± is gated on both standard errors, the fit's own
+    # word on each (`LinearFit.*_se_absent`, '' where it is reported) the gate and the reason
+    # in one, the first of the two where both are absent; a propagation past the gates that
+    # still gives none keeps '', which the mint rule names not finite (`no_pm_notes`).
+    rg_absent = fit.intercept_se_absent or fit.slope_se_absent
+    if (not rg_absent
+            and math.isfinite(rg) and rg > 0 and slope != 0 and intercept != 0):
         jac = [-rg / (2.0 * intercept), rg / (2.0 * slope)]
         rg_se = unc.se_or_none(unc.propagate(jac, fit.cov))
     if same_run:
-        rg_se = None
-        notes.append(Note('se_withheld_same_run', ('rg_se',)))
+        rg_se, rg_absent = None, 'points_share_run'
+    # Beside no Rg, the Rg's own note is the word.
+    notes.extend(no_pm_notes(('rg_se', rg, rg_se, rg_absent)))
     # A reported Rg SE excludes the inversion's own systematics: a qualifier, read off
     # `mode_resolved` and `rg_se` (core.notes.qualifiers), never a note.
 
@@ -546,7 +622,7 @@ def amplitude_guinier(
     # overridable; never Sedlak's copied 25 nm). Below it the model's total
     # predicted relative change of 1/A across the window,
     # (Rg^2 / 3) * (q2_max - q2_min), is under `min_relative_change`.
-    span = float(q2k.max() - q2k.min())     # > 0: >= 2 distinct q^2 enforced
+    span = float(q2k.max() - q2k.min())     # > 0: two angle levels at distinct q^2 kept
     floor = math.sqrt(3.0 * min_relative_change / span)
     # Below the floor only relative changes are meaningful: a qualifier, read off
     # `below_resolution_floor` (core.notes.qualifiers), never a note.
@@ -556,54 +632,64 @@ def amplitude_guinier(
                if math.isfinite(rg) else float('nan'))
     valid = bool(math.isfinite(qrg_max) and qrg_max <= qrg_max_valid)
 
-    # The size's failed preconditions, each named (invariant 4 clause 1). The design's
-    # conditioning: this fit has one concentration and yields only an apparent Rg, so the
-    # note is about that quantity alone, never Mw/A2.
+    # The fit's failed preconditions, each named (invariant 4 clause 1). The design's
+    # conditioning: this fit has one concentration and yields an apparent Rg and A(0), both
+    # read off the same two coefficients, so the note is about those two, never Mw/A2.
     if not fit.well_conditioned:
-        notes.append(Note('ill_conditioned', ('rg_app_nm',),
+        notes.append(Note('ill_conditioned', ('rg_app_nm', 'amplitude_q0'),
                           {'cond': float(fit.cond), 'limit': float(cond_limit)}))
     # A size the amplitudes cannot yield: the amplitude does not decrease with q (the
     # slope/intercept ratio is not positive), or the intercept 1/A(0) is not.
     if not math.isfinite(rg):
-        if math.isfinite(intercept) and intercept > 0:
+        if intercept_ok:
             values = {'quantity': 'slope/intercept', 'value': float(ratio), 'unit': 'nm²'}
         else:
             values = {'quantity': '1/A(0)', 'value': float(intercept),
                       'unit': '(1/amplitude)'}
         notes.append(Note('no_rg', ('rg_app_nm',), {**values, 'required': 'positive'}))
+    # A(0)'s own failed precondition: the intercept it is the reciprocal of is not positive.
+    if not intercept_ok:
+        notes.append(_non_positive_intercept_note(intercept, ('amplitude_q0',)))
     # The strained-regime verdict is a failed precondition of the METHOD, exactly as on
     # `sls.guinier_analysis` (which cites this class as its pattern source): it drops
-    # `rg_reliable` and names itself.
-    if math.isfinite(qrg_max) and not valid:
-        notes.append(Note('qrg_above_limit', ('rg_app_nm',),
+    # `rg_reliable` and names itself. A measured qRg past the limit fails A(0) as well, the
+    # intercept of the same first-order line (the Debye Mw's rule); no Rg is no qRg to judge.
+    regime_failed = math.isfinite(qrg_max) and not valid
+    if regime_failed:
+        notes.append(Note('qrg_above_limit', ('rg_app_nm', 'amplitude_q0'),
                           {'qrg': float(qrg_max), 'limit': float(qrg_max_valid),
                            'regime': 'amplitude-Guinier'}))
     # The blank names itself HERE, not through a `blank_provenance` record, because this
-    # result has none: it takes bare arrays and no RayleighRatioResult. Without it the flag
-    # went down with nothing to explain it, and the mode-partition exporter -- which
-    # composes its Comments from the fit's notes -- flagged a size and said why on no
-    # surface at all (round d0ce f1). Invariant 4 clause 1.
+    # result has none: it takes bare arrays and no RayleighRatioResult. The mode-partition
+    # exporter composes its Comments from this fit's notes, so without this note a size
+    # flagged for the blank would say why on no surface. Invariant 4 clause 1. A(0) takes
+    # the blank gate too: the residue is additive, so it shifts the intercept A(0) is read off.
     if not blank_measured:
-        notes.append(Note('blank_unmeasured', ('rg_app_nm',)))
-    partition = mode_point_notes(mode_counts, about=('rg_app_nm',)) if mode_counts else ()
+        notes.append(Note('blank_unmeasured', ('rg_app_nm', 'amplitude_q0')))
+    partition = (mode_point_notes(mode_counts, about=('rg_app_nm', 'amplitude_q0'))
+                 if mode_counts else ())
     notes += partition
 
     return AmplitudeGuinierResult(
         q2_nm2=q2k, inv_amplitude=y,
         slope=slope, intercept=intercept,
         rg_app_nm=float(rg), amplitude_q0=float(amp_q0),
-        r_squared=float(fit.r_squared), n_angles=int(q2k.size),
+        r_squared=float(fit.r_squared), n_angles=int(n_ang),
         qrg_max=float(qrg_max), guinier_valid=valid,
         qrg_max_valid=qrg_max_valid,
         rg_resolution_floor_nm=float(floor),
         below_resolution_floor=below,
         min_relative_change=min_relative_change,
         is_apparent=True, mode_resolved=True,
-        rg_se=rg_se, se_estimator=estimator,
+        rg_se=rg_se, se_estimator=estimator, n_points=int(fit.n),
         well_conditioned=fit.well_conditioned, cond=fit.cond,
-        rg_reliable=bool(math.isfinite(rg) and rg > 0 and fit.well_conditioned
-                         and valid and blank_measured and not partition),
+        rg_reliable=compose_reliability(
+            blank_measured=blank_measured, well_conditioned=fit.well_conditioned,
+            finite=(rg,), method=(rg > 0, valid, not partition)),
         blank_measured=bool(blank_measured),
         derived_provenance=derived_provenance,
         notes=tuple(notes),
+        amplitude_q0_reliable=compose_reliability(
+            blank_measured=blank_measured, well_conditioned=fit.well_conditioned,
+            finite=(amp_q0,), method=(intercept_ok, not partition, not regime_failed)),
     )

@@ -22,9 +22,9 @@ its own controls, so switching method or measurement never wipes another view:
   * Summary       — the workspace-wide results tables: one row per measurement, methods
     side by side, and the sample-level Rh table.
 
-All analysis goes through the controller (`run_*`); soft flags (PDI > 0.3,
-non-diffusive, the reliability notes) are GUI overlays, never drawn on the figure.
-Exception, owner-ruled: a failed distribution fit's "failed" note IS drawn on the
+All analysis goes through the controller (`run_*`); soft flags (PDI > 0.3, the
+reliability notes) are GUI overlays, never drawn on the figure.
+One exception: a failed distribution fit's "failed" note IS drawn on the
 legend -- it states what the curve is (a seed estimate, not a fit), the same
 analysis-determined tier as plotting's dropped-point and ceiling-halo markers, so a
 saved image cannot present a seed curve as fitted. It names the METHOD that failed,
@@ -34,7 +34,8 @@ result store (within-session), so a reselection redraws it with no recompute.
 
 The package holds one module per sub-tab (`correlogram.py`, `distribution.py`,
 `sample_analysis.py` for Γ vs q² and D vs c, `mode_map.py`, `ddls.py`, `summary.py`), the
-replicate-averaging dialog (`averaging.py`), what the sub-tabs share (`region.py`, `fits.py`,
-`legend.py`, `tables.py`, `common.py`, `bases.py`) and the tab itself (`module.py`).
+replicate-averaging dialog (`averaging.py`), what the sub-tabs share (`region.py`,
+`rate_line.py`, `fits.py`, `legend.py`, `tables.py`, `common.py`, `bases.py`) and the tab
+itself (`module.py`).
 `gui/dls_module.py` re-exports every name under one import path.
 """

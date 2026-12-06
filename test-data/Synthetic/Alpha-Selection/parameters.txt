@@ -8,8 +8,8 @@ analyze the ~90 deg angle). Enter polymer name + solvent (water); temperature,
 viscosity, refractive index and wavelength are read from the file.
 
 GLOBAL PARAMETERS (Data-tab confirmation step):
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C
   Wavelength              : 532 nm
 
@@ -30,4 +30,4 @@ CASES (ground truth — what the distribution methods should recover):
 Use CONTIN and compare the GCV (default), L-curve, and F-test selectors
 (DLS tab -> Distribution -> CONTIN alpha selection). GCV is the robust default;
 the L-curve tends to smooth more heavily on this kernel. See the
-Theory-and-Equations-Guide (CONTIN) for the methods.
+Theory Guide (CONTIN) for the methods.

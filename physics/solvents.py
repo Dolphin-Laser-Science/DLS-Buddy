@@ -1,29 +1,41 @@
 """Solvent physical-property library: refractive index n(lambda, T) and dynamic
 viscosity eta(T) from a chosen solvent, temperature, and wavelength.
 
-Pure module -- no Qt, no file I/O, no plotting, no input mutation. It mirrors the
-``physics/constants.py`` pattern (``rayleigh_ratio_toluene``): a module-level,
-source-provenanced data table plus pure evaluator functions that **raise on
-out-of-range input rather than extrapolating**.
+Pure module -- no Qt, no file I/O, no plotting, no input mutation. Like
+``physics/constants.py``'s toluene table it is a module-level, source-provenanced
+data table plus pure evaluator functions, with two ways in:
 
-Role in the platform (architecture invariant #3): this library only *offers*
-convenience defaults. The values it returns become part of an analysis solely
-through the user's explicit commit, are provenance-tagged, and are always
-overridable. No solvent constant is ever baked into an analysis function, and
-**dn/dc is never proposed here** (the central low-contrast vulnerability stays
-strictly hand-entered).
+* ``refractive_index_solvent`` / ``viscosity_solvent`` (and their uncertainty
+  accessors) **raise on any input outside a record's validity box**: the Solvent
+  Explorer and a direct caller ask for the validated value or nothing.
+* ``refractive_index_form`` / ``viscosity_form`` evaluate the same form at **any**
+  condition, as ``rayleigh_ratio_toluene`` extrapolates its calibrant value: inside
+  the box the validated value, outside it the form extrapolated with a note naming the
+  box (``FormValue.extrapolation``), and no value only where the form gives no number
+  (a VFT at or below its T0). A measurement's composition reads these: for a solvent
+  the library carries, the library supplies both values at every condition, so a
+  measurement just outside a box gets the extrapolated value with its note rather
+  than none.
 
-Unified forms (both fit offline from the primary literature by the
-maintainer's coefficient-generator script ``gen_solvent_coeffs.py`` -- see
-that script for the source-by-source correlations and the fit procedure):
+Role in the platform (architecture invariant #3): the choice of a solvent this
+library carries is the user's commit of its values, provenance-tagged on screen, and
+naming one's own solvent (a name the library does not carry) hands both values to the
+user. No solvent constant is ever baked into an analysis function, and **dn/dc is
+never proposed here** (the central low-contrast vulnerability stays strictly
+hand-entered).
+
+Unified forms, each record's coefficients fitted offline to its own source (the
+comment on each record of ``_SOLVENT_PROPS`` names the sources; the banner above
+the table states the fit procedure, its bounds and its residual floors):
 
     refractive index   n(lambda, T) = A + B/lam_um^2 + C/lam_um^4
                                         + dn_dT * (T - T_ref)          (lam in um)
     viscosity          eta(T)       = A_vft * exp(B_vft / (T - T0))    (Pa s)
 
 Confidence tiers (``'primary'`` vs ``'estimate'``) are labels only: the runtime
-evaluates both identically. The tier gates which front-end offers the solvent and
-drives display badges; it never changes the math.
+evaluates both identically, and both supply a measurement's values alike. The tier
+drives the display marks (the Data tab's estimate mark, the Solvent Explorer's
+badges); it never changes the math.
 
 A display-only uncertainty accompanies each property. Per architecture invariant
 #8 it is **not** propagated into any analysis standard error -- n/eta uncertainty
@@ -34,9 +46,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from core.data_models import KELVIN_AT_ZERO_CELSIUS, casefold_identity_name
+from physics.constants import KELVIN_AT_ZERO_CELSIUS
 
 
 # ===========================================================================
@@ -51,9 +63,9 @@ class SolventProps:
     (a record may carry n but no eta), signaled by ``eta_vft_A_Pa_s is None``.
     Per-solvent source provenance lives in the code comment beside each row in
     ``_SOLVENT_PROPS`` (mirroring ``constants.py:_TOLUENE_RVV_25C``), with one
-    machine-readable exception: ``eta_source_citekey`` pins the viscosity
-    source so tests can assert against it (see the field's comment). No
-    citation ever reaches the UI.
+    machine-readable exception: ``eta_source_citekey`` names the viscosity
+    source as a bibliography key (see the field's comment). No citation ever
+    reaches the UI.
     """
     tier: str                         # 'primary' | 'estimate'
 
@@ -68,7 +80,7 @@ class SolventProps:
     n_temp_min_K: float
     n_temp_max_K: float
     n_uncertainty: float              # absolute, display-only
-    n_fit_residual: float             # max |unified - source| over the box
+    n_fit_residual: float             # max |unified - source| over the fitted points
     # Grade of the dn/dT slope only (the dispersion shape is always primary):
     # 'measured' -> dn/dT from the same primary source; 'bulk' -> the primary
     # dispersion is single-temperature, so dn/dT is taken from a bulk/handbook
@@ -82,7 +94,10 @@ class SolventProps:
     eta_temp_min_K: Optional[float] = None
     eta_temp_max_K: Optional[float] = None
     eta_uncertainty_rel: Optional[float] = None   # relative, display-only
-    eta_fit_residual_rel: Optional[float] = None  # max relative fit residual
+    # The fit's largest relative residual, floored by record at none, 1, 2 or 3 %
+    # (the table's banner): a value equal to its floor is the floor, not a measured
+    # residual.
+    eta_fit_residual_rel: Optional[float] = None
     # Confidence of the viscosity source, best -> weakest:
     #   'reference' -- a critically-evaluated reference correlation (IUPAC/Assael);
     #   'measured'  -- a dedicated single-lab measurement (e.g. the pure-component
@@ -90,15 +105,16 @@ class SolventProps:
     #   'bulk'      -- a handbook/bulk compilation (CRC, Riddick).
     eta_source_grade: Optional[str] = None
     # Citekey of the shipped viscosity source (e.g. 'santos2006') -- provenance
-    # metadata ONLY: never a physics input, never shown in the UI. It exists so
-    # the CoolProp oracle census can machine-pin OUR side of its independence
-    # labels (tests/test_solvent_coolprop_oracle.py) -- a shipped-source swap
-    # then fails loudly instead of silently degrading a label. Where one
-    # record's fitted points genuinely span two compilations the citekey is the
-    # '+'-joined pair (cs2/dcm: 'crc95+riddick1970'; every part must resolve to a
-    # known citekey). Viscosity only: the RI side blends sources (dispersion vs
-    # dn/dT) on several records, so a single RI citekey would misattribute; its
-    # provenance stays in the row comment. None = no viscosity block.
+    # metadata ONLY: never a physics input, never shown in the UI. It makes the
+    # viscosity source machine-readable, so a check that compares each record
+    # against an independent reference implementation knows which source it is
+    # judging, and a swapped source shows as a changed key rather than as a
+    # silently changed label. Where one record's fitted points genuinely span two
+    # compilations the citekey is the '+'-joined pair (cs2/dcm:
+    # 'crc95+riddick1970'; every part must resolve to a known citekey). Viscosity
+    # only: the RI side blends sources (dispersion vs dn/dT) on several records,
+    # so a single RI citekey would misattribute; its provenance stays in the row
+    # comment. None = no viscosity block.
     eta_source_citekey: Optional[str] = None
 
     # ---- per-condition uncertainty descriptor (display-only) ----
@@ -127,12 +143,31 @@ class SolventProps:
 
 
 # ===========================================================================
-# GENERATED coefficient table -- do not hand-edit.
-# Produced by the maintainer's gen_solvent_coeffs.py from the primary
-# literature; regenerate (never hand-edit) and re-confirm the anchors/residuals
-# in the solvent regression tests after any source change. Per-solvent source
-# provenance is the code comment on each row (plus the machine-readable
-# eta_source_citekey field for the viscosity source).
+# GENERATED coefficient table -- not hand-edited. The coefficients and uncertainty
+# fields are the output of fits to the source each record's comment names (plus the
+# machine-readable eta_source_citekey for the viscosity source), made offline by a
+# fitting script that does not ship with this module. A changed or added record is
+# refitted to its source by the same procedure:
+#   n(lambda, T): linear least squares of A + B/lam_um^2 + C/lam_um^4
+#     + dn_dT (T - T_ref) to the source's values (a dense (lambda, T) grid of its
+#     correlation, or its measured points). Where the source is a single-temperature
+#     dispersion, dn_dT is adopted from the source the comment names and graded by
+#     n_dndt_grade. n_fit_residual is the fit's largest absolute residual.
+#   eta(T): nonlinear least squares of ln eta = ln A + B/(T - T0), the VFT form
+#     A exp(B/(T - T0)), with B >= 0 and T0 <= T_min - 1 K (T_min the lowest fitted
+#     temperature), so the pole stays below the fitted data. T0 is bounded below at
+#     -273.15 K in a fit to a source's continuous correlation (water, toluene,
+#     ethanol) and at -50 K in a fit to tabulated points. A T0 of exactly -50.0000
+#     sits on that bound: it is a fit parameter with no meaning as a divergence
+#     temperature, and the form is used only inside the record's validity box.
+#     eta_fit_residual_rel is the fit's largest relative residual, floored by
+#     record: no floor (water, toluene, ethanol, benzene, cyclohexane, hexane,
+#     methanol), 1 % (ethylene glycol), 2 % (acetone and every estimate-tier
+#     record) or 3 % (glycerol). The floors and the -50 K bound are this program's
+#     choices, with no published source.
+# The per-condition uncertainty fields combine each source's stated accuracy, the
+# fit-residual envelopes, a dn/dT-slope allowance and the inter-laboratory floors
+# below (see SolventProps).
 # ===========================================================================
 
 _SOLVENT_PROPS: Dict[str, SolventProps] = {
@@ -399,8 +434,11 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
         ),
     ),
     # Carbon tetrachloride [estimate]. RI: Moreels 1984 (measured). eta:
-    #   CRC 95th bulk table (VFT). CCl4 has a strong tetrahedral-symmetry
-    #   depolarization -- a good SLS calibrant candidate.
+    #   CRC 95th bulk table (VFT). The molecules are optically isotropic
+    #   (the vapor scatters without depolarization); the liquid depolarizes
+    #   only weakly, through its internal field (Kerker 1969, p. 588):
+    #   rho_u = 0.042 at 633 nm, against 0.528 for toluene (Chu 1991,
+    #   p. 19, Table 2.1.1, from Pike et al. 1975).
     'ccl4': SolventProps(
         tier='estimate',
         n_cauchy_A=1.4470358189788315, n_cauchy_B_um2=0.0045805855873710275, n_cauchy_C_um4=5.199773869387237e-05,
@@ -457,8 +495,9 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
     # DMSO [estimate]. RI: Li et al., Infrared Phys. Technol. 125, 104313
     #   (2022); freezes at 18.5 C -> box from 19 C. eta: Grande et al., JCED
     #   54 (2009), measured pure-component 298-318 K (VFT), stated 5e-4 mPa s
-    #   (sec. 2 p. 652; located 07-29 -- face value, floor dominates). dn/dT
-    #   -4.21e-4/K MEASURED (Akmarov, J. Appl. Spectrosc. 80, 610 (2013)).
+    #   (sec. 2 p. 652), taken at face value: the inter-laboratory floor
+    #   dominates the band. dn/dT -4.21e-4/K MEASURED (Akmarov, J. Appl.
+    #   Spectrosc. 80, 610 (2013)).
     'dmso': SolventProps(
         tier='estimate',
         n_cauchy_A=1.4580943482744348, n_cauchy_B_um2=0.007472730011510397, n_cauchy_C_um4=1.2397072968739486e-05,
@@ -484,8 +523,10 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
     ),
     # DMF [estimate]. RI: Li 2022 (4-Cauchy overshoots the D-line ~3e-3 ->
     #   wide n_unc). eta: Watanabe et al., JCED 61, 4215 (2016), SI Table
-    #   S4, Ur 2%, served rows 293-323 K (VFT; range clip + Nikam 2005
-    #   supersession documented at _ESTIMATE_VISC). dn/dT -4.6e-4/K bulk.
+    #   S4, Ur 2%, its 293-323 K rows only (VFT): below 293 K the source
+    #   departs from other laboratories (its 288 K row is an outlier
+    #   against its own curve), and above 323 K its scatter would push the
+    #   VFT residual past the stated 2 %. dn/dT -4.6e-4/K bulk.
     'dmf': SolventProps(
         tier='estimate',
         n_cauchy_A=1.4092423717835432, n_cauchy_B_um2=0.009103965262542445, n_cauchy_C_um4=-0.0003242900170044999,
@@ -510,7 +551,7 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
             (313.15, 5.310e-03), (323.15, 3.661e-03),
         ),
     ),
-    # Dichloromethane [estimate]. RI: Li 2022 (A2>0/A3<0 signs are correct).
+    # Dichloromethane [estimate]. RI: Li 2022.
     #   eta: CRC bulk + Riddick 15 C point (VFT); DCM boils at 39.6 C ->
     #   box capped at 38 C. dn/dT -5.5e-4/K bulk (Riddick).
     'dcm': SolventProps(
@@ -535,8 +576,7 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
     ),
     # Ethyl acetate [estimate]. RI: Li 2022. eta: Djojoputro &
     #   Ismadji, JCED 50, 727 (2005), measured 293-343 K, stated
-    #   0.004 mPa s -> <=1.5% (VFT; supersedes CRC bulk). dn/dT
-    #   -4.9e-4/K bulk (Riddick).
+    #   0.004 mPa s -> <=1.5% (VFT). dn/dT -4.9e-4/K bulk (Riddick).
     'ethyl acetate': SolventProps(
         tier='estimate',
         n_cauchy_A=1.3588404430949712, n_cauchy_B_um2=0.005135900630671554, n_cauchy_C_um4=-2.4631943919642754e-05,
@@ -637,8 +677,8 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
     # Acetonitrile [estimate]. RI: Moutzouris 2014 (n^2 at 300 K) +
     #   its -3.4e-4/K estimate. eta: Grande et al., JCED 54 (2009),
     #   measured pure-component 298-318 K (VFT), stated 5e-4 mPa s
-    #   (sec. 2 p. 652; face value, floor dominates). Zhang 2018 was
-    #   weighed and reverted -- ThermoML population outlier at 318 K.
+    #   (sec. 2 p. 652), taken at face value: the inter-laboratory
+    #   floor dominates the band.
     'acetonitrile': SolventProps(
         tier='estimate',
         n_cauchy_A=1.334530152490182, n_cauchy_B_um2=0.0013452287122629697, n_cauchy_C_um4=0.00023313865005241243,
@@ -673,16 +713,43 @@ _SOLVENT_PROPS: Dict[str, SolventProps] = {
 _C_TO_K = KELVIN_AT_ZERO_CELSIUS
 
 
+def casefold_identity_name(raw_name: str) -> str:
+    """The comparison form of a name: stripped and casefolded, nothing else.
+
+    THE one normalization behind two uses, so they can never disagree about which names
+    are the same. The solvent library matches a solvent name by it (`_lookup`,
+    `solvent_tier`). Sample identity compares polymer and solvent names by it, in both of
+    its notions (`core.data_models.make_sample_key` and `core.workspace.sample_group_key`);
+    `core.data_models` re-exports it, so every identity comparison imports it from there.
+    Callers store the original string; only comparisons see this form.
+
+    There is deliberately no controlled vocabulary folding "H2O" or "MilliQ" into canonical
+    names. The program does not guess what a name means: casefolding is not a guess,
+    because "Water" and "water" are the same characters, but deciding "H2O" means water
+    is. Instrument metadata makes the point -- a Zetasizer's dispersant cell is free text
+    typed by the operator, and "My Phosphate Buffer" is an ordinary value for it. So "H2O"
+    is its own sample, the library offers it nothing, and the user supplies its refractive
+    index and viscosity by hand (invariant 3). A name picked from the library is canonical
+    by construction, which leaves no normalization for two call sites to disagree about.
+
+    ``str.casefold`` rather than ``str.lower`` because it is the Unicode-correct
+    caseless-matching operation -- German "STRASSE" and "Straße" compare equal,
+    which ``lower`` gets wrong. For the ASCII solvent names in the library the two
+    agree, so this costs nothing and is right for a name the user typed.
+    """
+    return raw_name.strip().casefold()
+
+
 def _lookup(name: str) -> SolventProps:
     """Return the record for ``name``, matched caselessly, or raise a helpful ValueError.
 
     EXACT match after strip + casefold -- no alias vocabulary, because the program
-    does not guess what a solvent name means (see core.data_models). A name picked
+    does not guess what a solvent name means (`casefold_identity_name`). A name picked
     from the library always hits, since every table key below is already a lowercase
     canonical name. A typed or instrument-supplied name generally does NOT, and that
-    is the correct outcome: the caller falls back to asking the user for refractive
-    index and viscosity by hand rather than proposing a value for a solvent it only
-    guessed at (architecture invariant 3).
+    is the correct outcome: the solvent is the user's, who enters its refractive index
+    and viscosity by hand, rather than the library supplying values for a solvent it
+    only guessed at (architecture invariant 3).
     """
     rec = _SOLVENT_PROPS.get(casefold_identity_name(name))
     if rec is None:
@@ -727,25 +794,9 @@ def _check_eta_box(rec: SolventProps, name: str, temperature_K: float) -> None:
         )
 
 
-def refractive_index_solvent(
-    name: str, wavelength_nm: float, temperature_C: float
-) -> float:
-    """Refractive index of ``name`` at the given vacuum wavelength and temperature.
-
-    Evaluates the unified Cauchy + linear-dn/dT form. Raises ``ValueError`` if the
-    solvent is unknown or if the wavelength/temperature falls outside the record's
-    validity box (never silently extrapolates).
-
-    Two sources of record, one per half: the Cauchy dispersion is Samoc 2003 Eq. 3
-    (p. 6170) truncated at three terms -- the truncation that paper itself performs
-    and prints for toluene -- and the linear (dn/dT)(T - T_ref) term is Jakubczyk
-    et al. 2023 Eq. 1 (p. 4). Per-solvent coefficients are refit from each solvent's
-    own authoritative correlation, which is often neither of those two; the unified
-    form is the house choice (Theory-and-Equations-Guide, "The Solvent Inputs: Refractive Index and Viscosity").
-    """
-    rec = _lookup(name)
-    temperature_K = temperature_C + _C_TO_K
-    _check_n_box(rec, name, wavelength_nm, temperature_K)
+def _n_form(rec: SolventProps, wavelength_nm: float, temperature_K: float) -> float:
+    """The unified Cauchy + linear-dn/dT form of `rec` at one condition, unchecked: the
+    one evaluation behind `refractive_index_solvent` and `refractive_index_form`."""
     lam_um2 = (wavelength_nm / 1000.0) ** 2
     return (rec.n_cauchy_A
             + rec.n_cauchy_B_um2 / lam_um2
@@ -753,18 +804,181 @@ def refractive_index_solvent(
             + rec.dn_dT_per_K * (temperature_K - rec.n_ref_temp_K))
 
 
+def _eta_form(rec: SolventProps, temperature_K: float) -> float:
+    """The unified VFT form of `rec` at one temperature above its T0, unchecked: the one
+    evaluation behind `viscosity_solvent` and `viscosity_form`."""
+    return rec.eta_vft_A_Pa_s * math.exp(
+        rec.eta_vft_B_K / (temperature_K - rec.eta_vft_T0_K))
+
+
+def refractive_index_solvent(
+    name: str, wavelength_nm: float, temperature_C: float
+) -> float:
+    """Refractive index of ``name`` at the given vacuum wavelength and temperature.
+
+    Evaluates the unified Cauchy + linear-dn/dT form. Raises ``ValueError`` if the
+    solvent is unknown or if the wavelength/temperature falls outside the record's
+    validity box: this evaluator never extrapolates (the Solvent Explorer and a direct
+    caller read it); a measurement's composition reads `refractive_index_form`.
+
+    Two sources of record, one per half: the Cauchy dispersion is Samoc 2003 Eq. 3
+    (p. 6170) truncated at three terms -- the truncation that paper itself performs
+    and prints for toluene -- and the linear (dn/dT)(T - T_ref) term is Jakubczyk
+    et al. 2023 Eq. 1 (p. 4). Per-solvent coefficients are refit from each solvent's
+    own authoritative correlation, which is often neither of those two; the unified
+    form is this program's choice
+    (Theory-and-Equations-Guide, "The Solvent Inputs: Refractive Index and Viscosity").
+    """
+    rec = _lookup(name)
+    temperature_K = temperature_C + _C_TO_K
+    _check_n_box(rec, name, wavelength_nm, temperature_K)
+    return _n_form(rec, wavelength_nm, temperature_K)
+
+
 def viscosity_solvent(name: str, temperature_C: float) -> float:
     """Dynamic viscosity of ``name`` in Pa s at the given temperature.
 
     Evaluates the unified VFT form. Raises ``ValueError`` if the solvent is
     unknown, carries no viscosity block, or if the temperature is outside the
-    record's validity box (never silently extrapolates).
+    record's validity box: this evaluator never extrapolates; a measurement's
+    composition reads `viscosity_form`.
     """
     rec = _lookup(name)
     temperature_K = temperature_C + _C_TO_K
     _check_eta_box(rec, name, temperature_K)
-    return rec.eta_vft_A_Pa_s * math.exp(
-        rec.eta_vft_B_K / (temperature_K - rec.eta_vft_T0_K))
+    return _eta_form(rec, temperature_K)
+
+
+# ===========================================================================
+# The record's form at any condition: what a measurement's composition reads
+# ===========================================================================
+
+@dataclass(frozen=True)
+class FormValue:
+    """A record's unified form evaluated at one condition, inside or outside its validity
+    box.
+
+    `value` is the form's value, None where the form gives no number (a wavelength at or
+    below zero, a non-finite input or result, no viscosity block, or a temperature at or
+    below the VFT's T0). `sigma` is the absolute per-condition display uncertainty at the
+    condition clamped into the box, so outside the box it is the band at the box's
+    nearest edge; it only picks a display rounding place and is never an analysis input
+    (invariant #8). `extrapolation` is the note naming the box where the condition lies
+    outside it, for example "outside the library's 15–60 °C range for water;
+    extrapolated", and None inside it."""
+    value: Optional[float]
+    sigma: Optional[float]
+    extrapolation: Optional[str]
+
+
+def _outside_note(name: str, spans: List[Tuple[float, float, float, float, str]]
+                  ) -> Optional[str]:
+    """The extrapolation note for a condition against its validity spans, each
+    ``(value, lo, hi, offset, unit)``: the spans the value lies outside of, named in the
+    displayed unit (``lo - offset`` to ``hi - offset``); None when it lies inside every
+    span. The test is made in the record's own units, the same comparison
+    `_check_n_box` and `_check_eta_box` make, so a value at a box edge is inside on both
+    paths."""
+    outside = [f'{lo - offset:g}–{hi - offset:g} {unit}'
+               for value, lo, hi, offset, unit in spans if not lo <= value <= hi]
+    if not outside:
+        return None
+    return (f"outside the library's {' and '.join(outside)} range for "
+            f"{casefold_identity_name(name)}; extrapolated")
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return min(max(value, lo), hi)
+
+
+def refractive_index_form(
+    name: str, wavelength_nm: float, temperature_C: float
+) -> FormValue:
+    """The refractive index of ``name`` from its record's form at any wavelength and
+    temperature (`FormValue`): inside the validity box the value `refractive_index_solvent`
+    returns, outside it the same form extrapolated, with a note naming the box. The
+    uncertainty is the band at the box's nearest edge. No value for a wavelength at or
+    below zero, a non-finite input, or a wavelength so far out that the form's powers
+    overflow or underflow. Raises ``ValueError`` for a solvent the library does not
+    carry."""
+    rec = _lookup(name)
+    temperature_K = temperature_C + _C_TO_K
+    if not (math.isfinite(wavelength_nm) and math.isfinite(temperature_K)
+            and wavelength_nm > 0.0):
+        return FormValue(None, None, None)
+    try:
+        value = _n_form(rec, wavelength_nm, temperature_K)
+    except (ZeroDivisionError, OverflowError):
+        # The form's own failure at an extreme wavelength (its square underflows to zero
+        # or overflows a float power): the guard is the operation itself.
+        return FormValue(None, None, None)
+    if not math.isfinite(value):
+        return FormValue(None, None, None)
+    sigma = _sigma_n(rec,
+                     _clamp(wavelength_nm, rec.n_lambda_min_nm, rec.n_lambda_max_nm),
+                     _clamp(temperature_K, rec.n_temp_min_K, rec.n_temp_max_K))
+    note = _outside_note(name, [
+        (temperature_K, rec.n_temp_min_K, rec.n_temp_max_K, _C_TO_K, '°C'),
+        (wavelength_nm, rec.n_lambda_min_nm, rec.n_lambda_max_nm, 0.0, 'nm')])
+    return FormValue(value, sigma, note)
+
+
+def viscosity_form(name: str, temperature_C: float) -> FormValue:
+    """The dynamic viscosity of ``name`` in Pa s from its record's VFT form at any
+    temperature (`FormValue`): inside the validity box the value `viscosity_solvent`
+    returns, outside it the same form extrapolated, with a note naming the box. No value
+    for a record with no viscosity block, a non-finite temperature, or one at or below the
+    form's T0, where it diverges, or so close above it that the exponential overflows. The
+    relative uncertainty is the band at the box's nearest edge, made absolute at the value
+    (None where that product overflows). Raises ``ValueError`` for a solvent the library
+    does not carry."""
+    rec = _lookup(name)
+    temperature_K = temperature_C + _C_TO_K
+    t0, lo, hi = rec.eta_vft_T0_K, rec.eta_temp_min_K, rec.eta_temp_max_K
+    if (not rec.has_viscosity or t0 is None or lo is None or hi is None
+            or not math.isfinite(temperature_K) or temperature_K <= t0):
+        return FormValue(None, None, None)
+    try:
+        value = _eta_form(rec, temperature_K)
+    except OverflowError:
+        # Just above T0 the exponent exceeds a float's range: no finite number exists.
+        return FormValue(None, None, None)
+    if not math.isfinite(value):
+        return FormValue(None, None, None)
+    absolute = _sigma_eta_rel(rec, _clamp(temperature_K, lo, hi)) * value
+    sigma = absolute if math.isfinite(absolute) else None
+    note = _outside_note(name, [(temperature_K, lo, hi, _C_TO_K, '°C')])
+    return FormValue(value, sigma, note)
+
+
+# The SLS calibration standard is toluene throughout (`physics.constants.
+# rayleigh_ratio_toluene` is its Rayleigh ratio), so its refractive index is this library's
+# toluene record and the name is not a parameter.
+_STANDARD_INDEX_DECIMALS = 5
+
+
+def toluene_standard_index(wavelength_nm: float, temperature_C: float) -> FormValue:
+    """The calibration standard's refractive index the program proposes: toluene's
+    `refractive_index_form` at the SLS data's wavelength and the standard's temperature,
+    with the form's band and, outside the record's validity box, its extrapolation note;
+    no value where the form gives no number, or where the rounded value is not a finite
+    positive number, the rule a typed index meets (far past the box, near 2869 C at 532 nm, the
+    extrapolated form crosses zero, and a refractive index of zero or below is not one).
+
+    The one lookup for the standard's index: the calibration's library-tagged index,
+    evaluated where it is used, and the synthetic generator's standard
+    (`analysis.synthetic_dataset.CalibrationSpec`), so an injected calibrated set carries
+    exactly the value the calibration panel shows. The value is rounded to five decimals
+    at the source: the panel's field shows it as text and re-reads it, so a value that
+    did not round-trip through its own text would stop equalling the library's. Five
+    decimals sit two orders inside the library's band for toluene (+/- 1.2e-3)."""
+    form = refractive_index_form('toluene', wavelength_nm, temperature_C)
+    if form.value is None:
+        return form
+    value = round(form.value, _STANDARD_INDEX_DECIMALS)
+    if not (math.isfinite(value) and value > 0.0):
+        return FormValue(None, None, None)
+    return FormValue(value, form.sigma, form.extrapolation)
 
 
 # ===========================================================================
@@ -782,19 +996,17 @@ def viscosity_solvent(name: str, temperature_C: float) -> float:
 # deliberate, documented decision, never an automatic re-read).
 #
 # N_INTERLAB_FLOOR: absolute sigma_n allowance, applied to every RI record (the
-# library holds no critically-evaluated RI correlation -- all 19 records are
-# single-lab papers, so the floor applies uniformly). Provenance: the median
-# inter-author disagreement of published n(lambda, T) curves -- p50 = 1.20e-3
-# over 204 qualifying nodes, 10 materials, authors brought to a common T with
-# our own dn/dT (re-measured 2026-07-27; the same estimator as
-# tests/test_ri_database_check.py:_DB_TYPICAL_SPREAD). The median of a
-# max-min author envelope adopted as a +/- term is conservative by design
-# (invariant #8 Clause A: the default display must never under-report).
-# NB the twin constant: _DB_TYPICAL_SPREAD holds the same measured number under
-# the OPPOSITE update policy -- it is re-derived on every snapshot bump, while
-# this floor stays frozen. Divergence between the two after a bump is EXPECTED,
-# not an inconsistency; re-freezing this floor to a new measurement is an
-# owner-gated decision (it moves every displayed band and forces regeneration).
+# library holds no critically-evaluated RI correlation -- every record is a
+# single-lab paper, so the floor applies uniformly). Provenance: the median
+# inter-author disagreement of published n(lambda, T) curves in the
+# refractiveindex.info database -- at each (lambda, T) node where several authors
+# cover a material, the max-min spread of their values, with the authors brought
+# to a common T by this table's own dn/dT; the floor is the median of those
+# spreads. It is this program's measurement, not a published figure. The median of
+# a max-min author envelope adopted as a +/- term is conservative by design
+# (invariant 8 Clause A: the default display must never under-report). Re-freezing
+# it to a new measurement is a deliberate decision, since it moves every displayed
+# band and every record's box-wide n_uncertainty.
 N_INTERLAB_FLOOR = 1.20e-3
 
 # ETA_INTERLAB_FLOOR_REL: relative sigma_eta allowance for records whose
@@ -802,14 +1014,14 @@ N_INTERLAB_FLOOR = 1.20e-3
 # (eta_source_grade 'measured'/'bulk'). 'reference' sources are exempt: an
 # evaluated correlation has already done the inter-laboratory analysis, and
 # widening it would double-count the evaluators' completed work. Provenance:
-# the median inter-article p10-p90 spread of published dynamic-viscosity
-# measurements over the six measurable non-reference records is 6.35 %, i.e.
-# +/-3.2 % (ThermoML v2020-09-30). Adopted k:
-# the native p10-p90 half-width, ~1.28 sigma under normality -- stated rather
-# than inherited, and the populations are skewed so the conversion is
-# indicative. Median, not mean (chloroform's 24 % width is an outlier of the
-# set). CS2 and DCM are permanently floor-unmeasurable (0 articles / 1 point
-# in the archive); they still receive this floor via their 'bulk' grade.
+# the median, over the non-reference records whose solvent the archive covers, of
+# the inter-article p10-p90 spread of published dynamic-viscosity measurements is
+# 6.35 %, i.e. +/-3.2 % (ThermoML v2020-09-30); this program's measurement, not a
+# published figure. Adopted k: the native p10-p90 half-width, ~1.28 sigma under
+# normality -- stated rather than inherited, and the populations are skewed so the
+# conversion is indicative. Median, not mean (chloroform's 24 % width is an outlier
+# of the set). CS2 and DCM have too few archive measurements for a spread; they
+# still receive this floor via their 'bulk' grade.
 ETA_INTERLAB_FLOOR_REL = 0.032
 
 
@@ -818,16 +1030,15 @@ def _eta_interlab_floor(grade: Optional[str]) -> float:
     exemption rule: a critically-evaluated ``'reference'`` correlation gets no
     floor; every other grade (``'measured'``/``'bulk'``, and ``None`` for a
     hand-built record, which by definition is not an evaluated correlation)
-    gets ``ETA_INTERLAB_FLOOR_REL``. The runtime accessor and the generator's
-    box-max/report code all dispatch through here."""
+    gets ``ETA_INTERLAB_FLOOR_REL``. The accessors here, and the offline fit that
+    writes each record's box-wide scalar, dispatch through it."""
     return 0.0 if grade == 'reference' else ETA_INTERLAB_FLOOR_REL
 
 
 def _floored_box_n(rec: SolventProps) -> float:
     """The box-wide n scalar with the never-under-report lift -- the SINGLE
-    home of the composition (2026-07-30 review: previously four hand-synced
-    max() copies): a regenerated scalar already contains its floor and passes
-    through unchanged; a hand-built scalar below the floor is lifted to it.
+    home of the composition: a regenerated scalar already contains its floor and
+    passes through unchanged; a hand-built scalar below the floor is lifted to it.
     Called by the sigma fallback and by ``solvent_property_info``."""
     return max(rec.n_uncertainty, N_INTERLAB_FLOOR)
 
@@ -841,9 +1052,9 @@ def _floored_box_eta(rec: SolventProps) -> float:
 def _sigma_n_prefloor_terms(u_src: float, r_lam: float, r_temp: float,
                             slope_term: float) -> float:
     """The INTERNAL (pre-floor) sigma_n quadrature -- the single home of the
-    model's term list. The runtime accessors and the generator's box-max
-    mirror (``gen_solvent_coeffs._sigma_n_from_desc``) all compose from this,
-    so a term added here propagates everywhere or nowhere."""
+    model's term list. The accessors here, and the offline fit that writes each
+    record's box-wide maximum, compose from this, so a term added here reaches
+    both or neither."""
     return math.sqrt(u_src ** 2 + r_lam ** 2 + r_temp ** 2 + slope_term ** 2)
 
 
@@ -885,7 +1096,7 @@ def solvent_uncertainty_n(
     as ``refractive_index_solvent`` (raises outside the box, never
     extrapolates). Display-only per invariant #8 -- never propagated into any
     analysis SE. The box-wide ``n_uncertainty`` is this model's maximum over
-    the validity box (floor included by the generator), so the per-condition
+    the validity box (floor included when the table was fitted), so the per-condition
     value never exceeds it. A record without a descriptor falls back to
     ``max(box-wide scalar, floor)``: a regenerated scalar already contains the
     floor (max() then returns it unchanged -- no double count), while a
@@ -895,6 +1106,13 @@ def solvent_uncertainty_n(
     rec = _lookup(name)
     temperature_K = temperature_C + _C_TO_K
     _check_n_box(rec, name, wavelength_nm, temperature_K)
+    return _sigma_n(rec, wavelength_nm, temperature_K)
+
+
+def _sigma_n(rec: SolventProps, wavelength_nm: float, temperature_K: float) -> float:
+    """sigma_n(lambda, T) of `rec` at one condition inside its box, unchecked: the one
+    computation behind `solvent_uncertainty_n` and `refractive_index_form` (which hands it
+    the condition clamped into the box)."""
     if rec.n_u_src is None:
         return _floored_box_n(rec)
     return math.hypot(
@@ -909,20 +1127,22 @@ def solvent_uncertainty_n(
 def solvent_uncertainty_n_prefloor(
     name: str, wavelength_nm: float, temperature_C: float
 ) -> float:
-    """The INTERNAL (pre-inter-lab-floor) component of ``solvent_uncertainty_n``.
+    """The INTERNAL (pre-inter-lab-floor) component of ``solvent_uncertainty_n``:
+    the same quadrature without ``N_INTERLAB_FLOOR``, so it is always below the
+    displayed band.
 
-    NOT a display quantity: it exists for gates that already carry their own
-    inter-laboratory term and must not count it twice --
-    ``tests/test_ri_database_check.py``'s Group-2 tolerance (internal band +
-    its measured ``_DB_TYPICAL_SPREAD``) is the consumer. Keeping it here, next
-    to the floor, means a change to the floor's composition (a lambda shape, a
-    grade exemption) changes both halves in one place instead of silently
-    breaking an arithmetic inversion in the test. No eta counterpart is needed:
-    the viscosity oracle (CoolProp) deliberately gates on the full displayed
-    band -- a band-containment claim -- not on the internal component.
-    Descriptor branch is exact; the descriptor-less fallback strips the floor
-    from the ceil-rounded scalar in quadrature, which is approximate -- gates
-    needing exactness must assert the descriptor is present.
+    NOT a display quantity: no display or analysis surface may use it. It serves a
+    check that carries its own inter-laboratory term and must not count the floor
+    twice: the maintainer's comparison of these records against an independent
+    refractive-index database, which adds that database's own measured spread and
+    does not ship with the program. Keeping it here, next to the floor, means a
+    change to the floor's composition (a lambda shape, a grade exemption) changes
+    both halves in one place. No eta counterpart is needed: a viscosity check
+    against an independent reference judges the full displayed band -- a
+    band-containment claim -- not the internal component.
+    The descriptor branch is exact; the descriptor-less fallback strips the floor
+    from the ceil-rounded scalar in quadrature, which is approximate -- a check
+    needing exactness must confirm the descriptor is present.
     """
     rec = _lookup(name)
     temperature_K = temperature_C + _C_TO_K
@@ -947,7 +1167,7 @@ def solvent_uncertainty_eta(name: str, temperature_C: float) -> float:
     band stays honestly FLAT (at the record's floor plus the inter-lab
     allowance). Same guards as ``viscosity_solvent``. Display-only per
     invariant #8; the box-wide ``eta_uncertainty_rel`` is this model's maximum
-    over the box (floor included by the generator). A record without a
+    over the box (floor included when the table was fitted). A record without a
     descriptor falls back to ``max(box-wide scalar, floor)`` -- a regenerated
     scalar already contains the floor (returned unchanged), a hand-built one
     below it is LIFTED to it, exactly as on the n side.
@@ -955,6 +1175,13 @@ def solvent_uncertainty_eta(name: str, temperature_C: float) -> float:
     rec = _lookup(name)
     temperature_K = temperature_C + _C_TO_K
     _check_eta_box(rec, name, temperature_K)
+    return _sigma_eta_rel(rec, temperature_K)
+
+
+def _sigma_eta_rel(rec: SolventProps, temperature_K: float) -> float:
+    """sigma_eta_rel(T) of `rec` at one temperature inside its box, unchecked: the one
+    computation behind `solvent_uncertainty_eta` and `viscosity_form` (which hands it the
+    temperature clamped into the box)."""
     floor = _eta_interlab_floor(rec.eta_source_grade)
     if rec.eta_u_src_rel is None:
         return _floored_box_eta(rec)
@@ -994,12 +1221,11 @@ def solvent_property_info(name: str) -> dict:
     paper names or citations. Raises ``ValueError`` for an unknown solvent.
     """
     rec = _lookup(name)
-    # The box-max scalars published here share the never-under-report floor
-    # guarantee of the sigma accessors (same max(scalar, floor) composition,
-    # eta dispatched through the grade rule) -- this is the GUI's "(range max)"
-    # caption path, the third publishing surface next to solvent_uncertainty_n
-    # / _eta. Latent until a record ships an unfloored scalar, but the
-    # guarantee must not depend on the generator always flooring first.
+    # The box-max scalars published here (the GUI's "(range max)" caption) share
+    # the never-under-report floor guarantee of the sigma accessors (same
+    # max(scalar, floor) composition, eta dispatched through the grade rule), so
+    # the guarantee holds for a record whose scalar was never floored, such as a
+    # hand-built one, and does not depend on the fit having floored it first.
     info = {
         'tier': rec.tier,
         'n_lambda_min_nm': rec.n_lambda_min_nm,

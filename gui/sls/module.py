@@ -79,6 +79,11 @@ class SLSModule(QtWidgets.QWidget):
     def selected_item_ids(self) -> list:
         return self.analysis.selected_item_ids()
 
+    def reseed_from_settings(self, moved=None) -> None:
+        """Reseed the per-fit controls seeded from Settings whose field moved (`moved`;
+        every one when None): the Analysis sub-tab's Noise model box."""
+        self.analysis.reseed_from_settings(moved)
+
     def _on_derived(self) -> None:
         """After a derivation, re-point the analysis sub-tab at the same sample so
         the new measurements are picked up without the user re-selecting."""

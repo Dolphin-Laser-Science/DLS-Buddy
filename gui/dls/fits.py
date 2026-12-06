@@ -31,10 +31,9 @@ _DIST_METHODS: List[Tuple[str, str]] = [
 # Every fit that can be drawn over a correlogram, in the order the Correlogram tab's
 # "Fits to show" list presents them: the four that tab runs, then the three the
 # Distribution tab runs. DERIVED from the two rosters rather than typed again, so a
-# method added to either is offered here without a second edit and cannot be half-added
-# (rule 11: drive a family from a scan, never a hand list). The gate that keeps the
-# maps below total over it is
-# `tests/test_gui_smoke.py::test_every_drawable_fit_method_has_a_distinct_line_style_and_a_short_name`.
+# method added to either is offered here without a second edit and cannot be half-added.
+# The maps below stay total over it: every drawable method has a distinct line style and
+# a short name.
 _FIT_METHODS: List[Tuple[str, str]] = _CORR_METHODS + _DIST_METHODS
 
 
@@ -90,7 +89,7 @@ def _failed_without_cause(res, fed) -> bool:
     """A fit that did not succeed, where no line of the surface's notes block says why:
     its failure fails no precondition note (a silent flag), or the block was not fed it
     (`fed`, the ids of the results it was). Such a failure is an operational fact, one
-    short flag line (ui_style_guide §5). A CONTIN result's success is its distribution's."""
+    short flag line. A CONTIN result's success is its distribution's."""
     fit = getattr(res, 'distribution', None) or res
     if getattr(fit, 'success', True) is not False:
         return False

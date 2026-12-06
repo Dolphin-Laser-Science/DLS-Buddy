@@ -7,8 +7,8 @@ The one way the program offers the solvent library in a dropdown.
 Three widgets show this same roster — the Data tab's per-measurement solvent cell,
 the Solvent Explorer's subject picker, and the Settings default-solvent field — and
 before this module they showed it three different ways (10 names vs 19, suffixed vs
-plain). A duplicated populate function is exactly the sibling hazard CLAUDE.md rule 10
-is about, so there is one here and the three call it.
+plain). A duplicated populate function lets one copy drift from the others, so there
+is one here and the three call it.
 
 Two things it fixes beyond the duplication:
 
@@ -48,7 +48,7 @@ OTHER_DATA = '\x00other'
 OTHER_LABEL = 'Other…'
 
 # Section titles. Wording tracks the library's own tier vocabulary and the
-# lib_primary / lib_estimate provenance dots (ui_style_guide §"Colour tokens"),
+# lib_primary / lib_estimate provenance dots (the theme's colour tokens),
 # so a user meets the same distinction under the same words in both places.
 _SECTIONS = (
     ('primary', 'Measured properties'),

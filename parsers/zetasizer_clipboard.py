@@ -205,8 +205,8 @@ class ZetasizerClipboardParser(BaseDLSParser):
         ]
         if not record_cols:
             raise ParseError(
-                f"{file_path!r} has a lag-time header but no record columns. "
-                f"(Expected at least one 'Record N: ...' column after the lag "
+                f"{file_path!r} has a delay-time header but no record columns. "
+                f"(Expected at least one 'Record N: ...' column after the delay-time "
                 f"column.)"
             )
         labels = {i: _extract_label(header_parts[i]) for i in record_cols}
@@ -240,9 +240,9 @@ class ZetasizerClipboardParser(BaseDLSParser):
         if total and n_bad / total > _MAX_BAD_ROW_FRACTION:
             raise ParseError(
                 f"{n_bad} of {total} data rows in {file_path!r} have a non-numeric "
-                f"lag-time cell ({100 * n_bad / total:.0f}%). This does not look "
-                f"like Zetasizer clipboard data (tab-separated, first column the lag "
-                f"axis). If it has header/comment lines, remove them before loading."
+                f"delay-time cell ({100 * n_bad / total:.0f}%). This does not look "
+                f"like Zetasizer clipboard data (tab-separated, first column the "
+                f"delay times). If it has header/comment lines, remove them before loading."
             )
 
         if len(lag_us) == 0:
@@ -261,7 +261,7 @@ class ZetasizerClipboardParser(BaseDLSParser):
         # drop below can never empty the file: at least one column is numeric here.
         if not any(any(v is not None for v in values[i]) for i in record_cols):
             raise ParseError(
-                f"{file_path!r} has a numeric lag axis but no record column with any "
+                f"{file_path!r} has numeric delay times but no record column with any "
                 f"numeric value (every 'Record N' column is non-numeric). This does not "
                 f"look like Zetasizer clipboard data with its record columns intact."
             )
@@ -303,10 +303,8 @@ class ZetasizerClipboardParser(BaseDLSParser):
 
         # ONE note string, both channels (the keep-both convention `generic_sls.py` set):
         # `notes` reaches the GUI as a passive info box, and the UserWarning keeps the
-        # scripted/headless caller informed. The GUI half is the load-bearing one --
-        # `tests/test_notes_bridge.py` exists to establish that stderr is invisible in the
-        # packaged app, which is exactly why a previous stderr-only attempt at this drop
-        # was rejected.
+        # scripted/headless caller informed. The GUI half is the load-bearing one: stderr
+        # is invisible in the packaged app.
         found_notes = []
         # A data row whose lag cell is not a number is skipped for EVERY record (the
         # 5 % ceiling above tolerates a few); that is a lag channel the user never
@@ -317,7 +315,7 @@ class ZetasizerClipboardParser(BaseDLSParser):
                                      'n_loaded': len(lag_us)}))
         if dropped:
             # Every dropped column, by name: a note's values hold names and numbers, never
-            # display text (ui_style_guide §5, the `values` rule).
+            # display text.
             names = tuple(dropped)
             found_notes.append(Note('parser.empty_columns', ('correlogram',),
                                     {'n_empty': len(dropped), 'n': len(record_cols),

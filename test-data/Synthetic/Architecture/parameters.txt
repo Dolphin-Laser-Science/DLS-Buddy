@@ -7,12 +7,19 @@ Cross-Sample Architecture tab: tag the linear samples Linear and a branched samp
 Branched (Chain type, Data tab), and g = (Rg_branched / Rg_linear)^2 is recovered.
 Its reading depends on the selected branching model:
   * regular star            -> f_eff  (arm number, from g = (3f-2)/f^2)
-  * random tri / tetra      -> n      (branch units/molecule; Theory-and-Equations-Guide §5.3.1)
+  * random tri / tetra      -> n      (branch units/molecule; Theory Guide §5.3.1)
+
+Load one sample's files at a time, give them a solute name, solvent and
+temperature, then press Update before loading the next sample's. Each press
+of a load button makes a sample of its own unless its files state the solute,
+solvent, temperature and wavelength; to make two samples one, give both the
+same four and press Update, or right-click one in the sidebar and choose
+Merge into.
 
 GLOBAL PARAMETERS (enter at the Data-tab confirmation step):
   Solvent                 : water
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C (298.15 K)
   Wavelength              : 532 nm
   dn/dc                   : 0.135 mL/g

@@ -6,17 +6,25 @@ General-purpose analysis utilities that do not belong specifically to the DLS
 or SLS modules. Three broad categories live here:
 
   1. Data-quality diagnostics  -- the SLS I*sin(theta) optical-quality check.
-     (The intensity-trace signal-analysis diagnostics -- statistics, baseline,
-     outlier flagging, running average, block variance, count-rate histogram,
-     ADF stationarity -- were promoted to analysis/trace_analysis.py.)
+     (The intensity-trace diagnostics -- statistics, baseline, outlier flagging,
+     running average, blocking analysis, count-rate histogram, ADF stationarity
+     and the spectra -- live in analysis/trace_analysis.py.)
 
-  2. Cross-analysis            -- quantities that link the DLS and SLS pipelines,
-     specifically the shape parameter rho = Rg / Rh, and the Rg/Mw/A2 scaling
-     power-law plus the provenance-aware result-candidate picker.
+  2. Cross-analysis            -- quantities that link the DLS and SLS pipelines:
+     the shape parameter rho = Rg / Rh, the Rg/Rh/A2-vs-Mw scaling power law, the
+     branching contraction factors g (from Rg) and h (from Rh) with their
+     regular-star and random-branching readings, and the provenance-aware
+     result-candidate picker that chooses which stored value feeds each of them.
 
   3. Synthetic data            -- generation of artificial DLS correlograms with
      known ground truth, for validating the cumulant / CONTIN analysis routines
-     or for testing other software.
+     or for testing other software, on a uniform delay grid or on a real
+     correlator's multi-tau lag axis (`multi_tau_lag_axis`). The generator uses
+     the same q and Stokes-Einstein functions as the analysis code, and draws its
+     per-channel noise with the functions in analysis/dls/channel_noise.py, the
+     module the DLS fits take their residual weights from. An error in any of
+     those shared pieces is therefore invisible to a generate -> analyze round
+     trip; the round trip checks the fits, not them.
 
 Design contract (consistent with the rest of the platform)
 ----------------------------------------------------------
@@ -30,39 +38,22 @@ Units
 All inputs are assumed to be in the canonical internal units defined in
 core/data_models.py (count rate in cps, time in seconds, etc.). The
 I*sin(theta) function operates on SLSMeasurement objects.
-
-Change history
---------------
-2026-06-13  Initial implementation. (utilities.py v1)
-            Trace: compute_trace_statistics, identify_baseline, flag_outliers,
-            normalize_trace, running_average, block_variance,
-            fit_count_rate_histogram, test_stationarity_adf.
-            SLS: i_sin_theta.
-            Cross-analysis: compute_rho.
-2026-06-13  Added synthetic correlogram generator. (utilities.py v2)
-            SyntheticPopulation, SyntheticCorrelogramResult,
-            generate_synthetic_correlogram (pure), and
-            export_synthetic_correlogram_csv (writes a generic-parser CSV).
-            Uses physics.constants for q and Stokes-Einstein so the generated
-            data uses the same conventions as the analysis code.
-2026-06-26  Promoted the intensity-trace signal-analysis cluster to
-            analysis/trace_analysis.py (no behavior change). Pruned the now
-            unused imports (scipy optimize/stats, IntensityTrace). (v3)
 """
 
 from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import brentq
 
-from core.data_models import SLSMeasurement, SampleKey
-from core.notes import Note, render
+from core.data_models import SLSMeasurement, SampleKey, finite_positive
+from core.notes import Note, copied_estimator, inherited_absent, no_pm_notes, render
 from analysis import uncertainty as unc
+from analysis.dls.channel_noise import _biganzoli_sd, _channel_sample_times, _schatzel_sd
 from physics.constants import (
     scattering_vector_q_m,
     stokes_einstein_rh,
@@ -105,8 +96,9 @@ class RhoResult:
     sample_key: Optional[SampleKey] = None
     keys_matched: Optional[bool] = None   # None if keys not supplied
     rho_se: Optional[float] = None        # propagated from Rg, Rh SEs (both required)
-    # record notes (the Rg and Rh sample keys disagree); the module also emits each as a
-    # UserWarning, its export clause the message (keep-both).
+    # record notes: the Rg and Rh sample keys disagree, which the module also emits as a
+    # UserWarning, its export clause the message (keep-both); and the `no_pm` record of an
+    # absent rho_se, naming the input that carries no ±.
     notes: Tuple[Note, ...] = ()
 
 
@@ -184,7 +176,7 @@ def i_sin_theta(
             if mean_val == 0:
                 raise ValueError(
                     f"Cannot normalize: mean I*sin(theta) is zero for a "
-                    f"measurement ({label})."
+                    f"run ({label})."
                 )
             values = values / mean_val
         curves.append(ISinThetaCurve(
@@ -206,13 +198,13 @@ def i_sin_theta(
 #: exact geometric ratio (Rg = sqrt(3/5)*R, Rh = R -- no HI approximation, and the one
 #: row with no reference cited) and the microgel range is empirical, so applying it
 #: there would double-count a bias on an already-measured number and contradict our
-#: own generator's sphere ground truth. Which bands carry it is decided in `_rho_band`,
-#: beside the text, so there is no second ladder to fall out of step.
+#: own generator's sphere ground truth. Whether a band carries it is decided once, in
+#: `_rho_band` beside the band's text; `rho_shape_label` repeats the cuts, not the flag.
 _RHO_MEASURED_BIAS_NOTE = (
     " ⓘ These are TABULATED (Kirkwood-Riseman) reference values; measured ρ typically "
-    "runs ~10-14% below them (Theory-and-Equations-Guide §5.1), so a real sample can "
+    "runs ~10-14% below them (Theory Guide §5.1), so a real sample can "
     "read one band low. "
-    "A narrow θ-solvent coil, tabulated at 1.50, often measures 1.29-1.35 -- the "
+    "A narrow θ-solvent coil, tabulated at 1.50, often measures 1.29-1.35 — the "
     "branched/star range.")
 
 
@@ -220,11 +212,13 @@ def _rho_band(rho: float) -> Tuple[str, bool]:
     """`(band verdict, is the band's reference value a Kirkwood-Riseman result?)`.
 
     For a rho already known positive and finite. Returns BOTH in one pass on purpose:
-    the note's scope is a property of each band, and a separate predicate over the same
-    cuts is the second boundary rule 12 exists to warn about. A band added here must
-    state its own flag -- it cannot inherit the wrong one by omission."""
+    the note's scope is a property of each band, so it is decided here, once, beside the
+    band's text, and a separate predicate over the same cuts could disagree with the
+    bands at a boundary. A band added here must state its own flag -- it cannot inherit
+    the wrong one by omission. `rho_shape_label` holds the same cuts in a second ladder,
+    for its short labels and without the flag; a cut moved in one is moved in the other."""
     if rho < 0.3:
-        return ("ρ < ~0.3: more compact than a microgel -- check the inputs, "
+        return ("ρ < ~0.3: more compact than a microgel — check the inputs, "
                 "or a dense core-shell structure."), False       # below every reference
     if rho < 0.7:
         return ("ρ ~ 0.3-0.6 is the microgel / internally cross-linked sphere "
@@ -234,16 +228,16 @@ def _rho_band(rho: float) -> Tuple[str, bool]:
         # band ABOVE is dendrimer, whose KR value 0.977 measures 0.84-0.88 and lands in
         # this band. The alternative is named inline instead, which is true of both.
         return ("ρ ~ 0.78 is the hard-sphere value: a compact, near-spherical "
-                "particle. Dendrimers / soft spheres sit just above (~0.98) -- and the same "
+                "particle. Dendrimers / soft spheres sit just above (~0.98) — and the same "
                 "10-14% offset puts a dendrimer near 0.84-0.88, so one can land in "
                 "this band."), False
     if rho < 1.05:
         return ("ρ ~ 1.0: a dendrimer or soft-sphere / compact object "
                 "(dendrimers are near ~0.98)."), True
     if rho < 1.42:
-        return ("ρ ~ 1.1-1.4 points to a branched or star architecture -- "
+        return ("ρ ~ 1.1-1.4 points to a branched or star architecture — "
                 "regular stars run ~1.08 (many-arm) to 1.33 (4-arm), "
-                "hyperbranched ~1.23, cyclic ~1.25 -- all below the linear coil; "
+                "hyperbranched ~1.23, cyclic ~1.25 — all below the linear coil; "
                 "ρ falls as the arm number / branching rises."), True
     if rho < 1.9:
         return ("ρ ~ 1.5-1.8 is the linear random-coil range (θ solvent "
@@ -251,7 +245,7 @@ def _rho_band(rho: float) -> Tuple[str, bool]:
                 "push it toward ~1.7."), True
     if rho < 2.2:
         return ("ρ ~ 1.9-2.1: a broad or swollen linear coil (a polydisperse "
-                "good-solvent coil reaches ~2.05) -- the upper coil range, "
+                "good-solvent coil reaches ~2.05) — the upper coil range, "
                 "bordering rod-like."), True
     return ("ρ > ~2.2: extended or rigid-rod-like (ρ grows as ln N), "
             "or a very polydisperse / aggregated system."), False   # open-ended, no
@@ -290,7 +284,11 @@ def rho_shape_label(rho: float) -> str:
     Deliberately does NOT carry `_RHO_MEASURED_BIAS_NOTE`: this is a one-line table
     cell and a headline, and the caveat belongs with the detail sentence the two are
     always shown together with (`gui/cross_module` renders the label as the headline
-    ABOVE the interpretation). Adding it here would put a paragraph in a grid column."""
+    ABOVE the interpretation). Adding it here would put a paragraph in a grid column.
+
+    The cuts below are `_rho_band`'s, written out a second time for the short labels, so
+    the label and the interpretation sentence change band at the same rho; a cut moved
+    in one ladder is moved in the other."""
     if not math.isfinite(rho) or rho <= 0:
         return '—'
     if rho < 0.3:
@@ -352,6 +350,12 @@ def compute_rho(
     require_match : bool
         If True and the keys disagree on polymer/solvent/temperature, raise a
         ValueError instead of warning. Default False.
+    rg_se, rh_se : float, optional
+        Statistical standard errors of rg_nm and rh_nm, in nm. Rg (SLS) and Rh (DLS)
+        are independent measurements, so `rho_se` is their ratio propagation
+        (`analysis.uncertainty.ratio_se`), reported only when both are given; with
+        either missing `rho_se` is None, and a `no_pm` record about it names the input
+        without one (`core.notes.inherited_absent`), Rg first.
 
     Returns
     -------
@@ -360,13 +364,12 @@ def compute_rho(
     Raises
     ------
     ValueError
-        If rg_nm or rh_nm is non-positive, or (with require_match=True) the
-        sample keys disagree.
+        If rg_nm or rh_nm is non-positive or non-finite, or (with require_match=True)
+        the sample keys disagree.
     """
     # isfinite as well as > 0. Both values can be HAND-ENTERED (Cross-Sample's manual
     # Rg/Rh fields parse with float(text), which accepts 'inf'/'nan'/'1e400'), and a bare
-    # `> 0` admits +inf -- which made rho = Rg/inf report a clean 0.0 with no note and no
-    # flag (2026-07-31 spec-01 re-review).
+    # `> 0` admits +inf, which would make rho = Rg/inf a clean 0.0 with no note and no flag.
     if not (math.isfinite(rg_nm) and rg_nm > 0):
         raise ValueError(f"rg_nm must be a positive finite number, got {rg_nm!r}.")
     if not (math.isfinite(rh_nm) and rh_nm > 0):
@@ -407,6 +410,8 @@ def compute_rho(
     # Rg (SLS) and Rh (DLS) are independent measurements, so rho's SE is the
     # standard ratio propagation -- only when both inputs carry an SE.
     rho_se = unc.ratio_se(rg_nm, rg_se, rh_nm, rh_se)
+    notes.extend(no_pm_notes(('rho_se', rho, rho_se,
+                              inherited_absent(('Rg', rg_se), ('Rh', rh_se)))))
     return RhoResult(
         rho=rho,
         rg_nm=rg_nm,
@@ -440,9 +445,21 @@ class ScalingResult:
     #                                   range (the fit stays valid -- see fit_power_law)
     r_squared: float
     n_points: int
-    fit_valid: bool                   # at least two positive (x, y) points
-    exponent_se: Optional[float] = None   # regression SE of the exponent (None if < 2 dof)
+    fit_valid: bool                   # at least two positive (x, y) points at distinct x,
+    #                                   else the `too_few_samples` note about the exponent
+    exponent_se: Optional[float] = None   # regression SE of the exponent; None where the
+    #                                       line withholds it (two points leave no point
+    #                                       over), its `no_pm` note in `notes` saying why
     se_estimator: str = 'hc3'             # covariance estimator behind exponent_se
+    # The exponent's verdict: False when a fitted point's x or y is off by a factor no
+    # other point shares, so the slope is not the exponent; `notes` says why. `fit_power_law`
+    # sees bare numbers, so it leaves this True, and the caller that holds each point's
+    # provenance sets it and adds its notes (the Cross-Sample controller: an Mw formed with
+    # no concentration entered, or points whose scale gates differ or are carried at
+    # different wavelengths). A factor common to every point moves each one by the same
+    # step in log x and fails nothing.
+    exponent_reliable: bool = True
+    notes: Tuple[Note, ...] = ()
 
 
 def fit_power_law(x: Sequence[float], y: Sequence[float],
@@ -450,35 +467,62 @@ def fit_power_law(x: Sequence[float], y: Sequence[float],
     """Fit y = prefactor * x^exponent by least squares in log-log space.
 
     Only finite, strictly positive (x, y) pairs are used (a log needs them). With
-    fewer than two such points the fit is marked invalid and exponent/prefactor are
-    NaN -- the caller decides how to present a not-yet-fittable scaling plot.
+    fewer than two of them, or with pairs whose log10(x), the abscissa the regression
+    reads, are one value to the solve (its design has rank 1), the fit is marked invalid,
+    exponent/prefactor/R^2 are NaN and one `too_few_samples` note about the exponent
+    states the count of distinct x (each pair is one point on a cross-sample line, one per
+    Mw fraction of a sample, so two fractions of one sample are two pairs; pairs sharing
+    one x are one there), while `n_points` stays the number of usable pairs.
 
     The prefactor alone can leave float range while the fit is perfectly good: the
     intercept is log10(y) - slope*log10(x), so two points close in x and far apart in
     y (a near-equal-Mw pair with a 10x A2 or Rh spread) push it past +-308. It is then
     NaN -- withheld, never raised, never a subnormal -- and `fit_valid`, the exponent
     (the physically meaningful quantity), R^2 and n_points are unaffected.
+
+    Parameters
+    ----------
+    x, y : sequence of float
+        The two series, paired by index (Mw in g/mol against Rg or Rh in nm, or
+        against A2). Any positive units serve: only the log-log slope is physical.
+    estimator : {'hc3', 'ols'}
+        Covariance estimator behind `exponent_se`, passed to
+        `analysis.uncertainty.linear_fit`: 'hc3' (default), the
+        heteroscedasticity-consistent estimator, or 'ols', the classical one, offered
+        for comparability. Recorded on the result as `se_estimator`.
     """
     xa = np.asarray(x, dtype=float)
     ya = np.asarray(y, dtype=float)
     mask = np.isfinite(xa) & np.isfinite(ya) & (xa > 0) & (ya > 0)
     xv, yv = xa[mask], ya[mask]
     n = int(xv.size)
-    if n < 2:
-        return ScalingResult(xv, yv, float('nan'), float('nan'), float('nan'),
-                             n, False)
     lx, ly = np.log10(xv), np.log10(yv)
-    lf = unc.linear_fit(lx, ly, estimator)  # exponent = slope of log10(y) vs log10(x)
-    # Two-tailed (CLAUDE.md rule 12): a Python-float `**` RAISES past +308 where NumPy
-    # saturates to inf, and past -308 it underflows to a subnormal that would plot as a
-    # fitted line. So saturate, then apply the engine's usable-number predicate --
+    # exponent = slope of log10(y) vs log10(x); with fewer than two pairs there is no fit
+    lf = unc.linear_fit(lx, ly, estimator) if n >= 2 else None
+    # A line needs two distinct abscissae. Points that share one x leave its slope
+    # undetermined, and the solver still returns a number for it. The fit's own rank is
+    # the test, so the guard reads what the solve read: it is 1 for one x written twice
+    # and for two x a rounding apart (128800 g/mol entered again as 128.8 kg/mol), which
+    # a comparison of the values would count as two. The note's count is the distinct x:
+    # the pairs themselves when there are none or one, and one when the rank is 1.
+    if lf is None or lf.rank_deficient:
+        return ScalingResult(xv, yv, float('nan'), float('nan'), float('nan'),
+                             n, False,
+                             notes=(Note('too_few_samples', ('exponent',),
+                                         {'n': min(n, 1)}),))
+    # Guard both float tails: a Python-float `**` RAISES past +308 where NumPy saturates
+    # to inf, and past -308 it underflows to a subnormal that would plot as a fitted
+    # line. So saturate, then apply the engine's usable-number predicate --
     # `power_or_nan` at n = 1 withholds inf, 0.0 and the subnormal window as NaN.
     with np.errstate(over='ignore'):
         prefactor = unc.power_or_nan(float(np.power(10.0, lf.intercept)), 1)
+    exponent_se = unc.se_or_none(lf.slope_se)
     return ScalingResult(xv, yv, float(lf.slope), prefactor,
                          float(lf.r_squared), n, True,
-                         exponent_se=unc.se_or_none(lf.slope_se),
-                         se_estimator=estimator)
+                         exponent_se=exponent_se,
+                         se_estimator=estimator,
+                         notes=no_pm_notes(('exponent_se', float(lf.slope), exponent_se,
+                                            lf.slope_se_absent)))
 
 
 def interpret_scaling_exponent(exponent: float, quantity: str) -> str:
@@ -492,10 +536,19 @@ def interpret_scaling_exponent(exponent: float, quantity: str) -> str:
     mildly negative for flexible coils and ~0 near the theta point. These are guides,
     not hard boundaries -- they depend on chemistry, the Mw range, and polydispersity,
     and a homologous series (one polymer, one solvent) is assumed.
+
+    Parameters
+    ----------
+    exponent : float
+        The fitted slope (`ScalingResult.exponent`). None or non-finite returns the
+        "not determined" sentence.
+    quantity : str
+        'a2' reads `exponent` as an A2-Mw slope. Any other value -- the callers pass
+        'rg' or 'rh' -- reads it as a size exponent nu.
     """
     if exponent is None or not math.isfinite(exponent):
-        return ("exponent not determined — need >=2 samples with both Mw and the "
-                "plotted quantity.")
+        return ("exponent not determined — need >=2 samples or Mw fractions at different "
+                "Mw, each with the plotted quantity.")
     if quantity == 'a2':
         if exponent > 0.05:
             return (f"slope = {exponent:+.2f}: A₂ rising with Mw is unusual for a "
@@ -542,9 +595,9 @@ def interpret_scaling_exponent(exponent: float, quantity: str) -> str:
 
 
 #: The dead band both contraction factors are read against, expressed ONCE and in the
-#: unit it is a tolerance on: a RADIUS excess of 5 %. It exists to keep ordinary
-#: measurement scatter from being read as architecture, so its natural unit is the
-#: measured radius, not whatever power of it a given factor happens to be.
+#: unit it is a tolerance on, the measured radius: a RADIUS excess of 5 %, a reporting
+#: tolerance this program chose (no source prescribes one) to keep ordinary measurement
+#: scatter from being read as architecture.
 #: Its deficit twin is the INVERSE, not `2 - tol`: a 5 % excess is x1.05 and a 5 %
 #: deficit is /1.05 = 0.9524. The two agree to 0.25 % at 1.05 and diverge linearly
 #: (at tol = 1.20, `2 - tol` = 0.80 against the correct 0.833), so the additive form
@@ -564,14 +617,15 @@ def _radius_excess(factor: float, squared: bool) -> float:
     coincidence between two.
 
     EVERY comparison that mixes the two factors goes through this, including the g-vs-h
-    ordering. An earlier version left the ordering on the raw pair, arguing that each
-    factor is monotonic in its radius ratio so the verdict could not change: that is
-    false for a CROSS-comparison, and the disagreement region is exactly h**2 < g < h.
-    At g = 0.85, h = 0.90 the raw test says g < h ("as expected for a star") while
+    ordering. Each factor is monotonic in its own radius ratio, but that does not carry
+    over to a CROSS-comparison: the raw pair and the radius pair order differently
+    exactly where h**2 < g < h. At g = 0.85, h = 0.90 the raw pair reads g < h while
     sqrt(g) = 0.9220 > h -- the hydrodynamic contraction is the stronger one, and every
-    pair in that band is NOT star-like (a real regular star at h = 0.90 has g = 0.645).
-    Nor is there a source convention pulling the other way: Burchard 1980 compares each
-    factor to unity, which is invariant under the root, and states no g-vs-h ordering."""
+    pair in that band is NOT star-like (a regular star with h = 0.90 has g = 0.645, from
+    the two regular-star relations of Burchard, Schmidt & Stockmayer 1980, Table II,
+    p. 1267). Nor is there a source convention pulling the other way: that paper reads
+    each factor against unity (pp. 1266-1267), which the root leaves unchanged, and
+    states no g-vs-h ordering."""
     return math.sqrt(factor) if squared else factor
 
 
@@ -580,47 +634,84 @@ class HydrodynamicResult:
     """Hydrodynamic branching contraction factor h and its regular-star reading.
 
     h = Rh_branched / Rh_linear at matched molar mass (Burchard, Schmidt &
-    Stockmayer 1980). `effective_arms` inverts the regular f-arm-star relation
-    h = sqrt(f)/[(2-f)+sqrt(2)(f-1)] -- a "regular-star equivalent", NOT g's
-    (3f-2)/f^2. Uncertainty is honest: a ± appears ONLY from replicate branched
-    measurements (their spread, via `replicate_mean_se`); a single measurement
-    carries no ± (invariant 8). That ± is the branched replicate spread ONLY -- it
-    treats the fitted linear reference law as exact and does NOT propagate the
-    reference-law fit uncertainty. h is a ratio of radii -> scale-independent
-    (survives an uncalibrated run when the Mw scale is consistent across the
-    tagged samples). The replicate SEM of h is a LINEAR pass-through of the
-    already-validated Rh replicate SEM (h_i = Rh_i / Rh_lin, Rh_lin constant), so
-    it inherits that validation -- no separate Monte-Carlo gate.
+    Stockmayer 1980, Eq. 2, p. 1266, as D_linear/D_branched at the same
+    weight-average degree of polymerization). `effective_arms` inverts the regular
+    f-arm-star relation h = sqrt(f)/[(2-f)+sqrt(2)(f-1)] (their Table II, p. 1267) --
+    a "regular-star equivalent", NOT g's (3f-2)/f^2; it carries no ± of its own (its
+    uncertainty is h's). h's ± is the replicate SEM of h where two or more branched Rh
+    share the Mw (their spread, via `replicate_mean_se`); else the one branched Rh's own
+    ± through h = Rh / Rh_lin, sigma_h = h sigma_Rh / Rh (the law of propagation of
+    uncertainty, the power map of Theory-and-Equations-Guide §6.2 at p = 1), absent
+    where that Rh has none. Either way it holds exact the fitted linear reference law and
+    the branched Mw it is read at: neither the reference-law fit uncertainty nor the
+    branched Mw's own ± is propagated (Theory-and-Equations-Guide §6.4). h is a ratio of
+    radii -> scale-independent (survives an uncalibrated run when the Mw scale is
+    consistent across the tagged samples). Both ± are LINEAR pass-throughs
+    of a validated Rh ± (h = Rh / Rh_lin, Rh_lin constant), so they inherit that
+    validation -- no separate Monte-Carlo gate.
     """
     h: float
-    effective_arms: float                 # f_eff from the star h(f); nan if h not in (0,1]
+    effective_arms: float                 # f_eff from the star h(f); nan where no real root
     interpretation: str
-    h_se: Optional[float] = None          # replicate SEM of h; None for a single measurement
+    h_se: Optional[float] = None          # h's ±, from the repeats or the one Rh (`se_source`)
     effective_arms_se: Optional[float] = None  # f_eff inherits h's uncertainty (shown on h)
-    se_source: Optional[str] = None       # 'replicate' when a ± is reported, else None
+    # 'replicate' for the SEM of two or more branched Rh at one Mw, 'radius' for the one
+    # branched Rh's ± through h; None where no ± is reported.
+    se_source: Optional[str] = None
+    # The basis h's ± is formed on and its count, read as a stored copy's are
+    # (`core.notes.se_basis`): ('repeats', n) from replicates, the branched Rh's own pair from
+    # one Rh; '' and None beside no ±.
+    h_se_basis: str = ''
+    h_se_n: Optional[int] = None
+    h_se_n_max: Optional[int] = None   # the largest count beside h_se_n (`basis_n_max`'s)
+    # The covariance estimator behind the one branched Rh's ± that h's is formed from, copied
+    # from the stored Rh ('hc3' or 'ols'); None for a ± from repeats, which no estimator
+    # produced, for an Rh ± that is itself a spread of repeats, and beside no ±.
+    se_estimator: Optional[str] = None
     n_replicates: int = 1
     mw_branched: Optional[float] = None
     mw_linear_range: Optional[tuple] = None    # (min, max) Mw of the linear reference series
     mw_in_range: Optional[bool] = None    # branched Mw within the linear span? None if unknown
-    # record notes: the linear reference law h was read against (`linear_reference_law`)
+    # record notes: the linear reference law h was read against (`linear_reference_law`),
+    # and the `no_pm` record of an absent h_se (its replicate statistic's reason, or the one
+    # Rh having none); and the precondition behind `h_reliable`, when its caller sets one
     notes: Tuple[Note, ...] = ()
+    # h's verdict: False when h is read against an Mw formed with no concentration
+    # entered, the branched point's own or one the Rh-Mw law was fitted over, which is
+    # off by its own sample's concentration (`notes` names those samples), or against Mw
+    # values on different scales, the branched point's and the law's not all carrying the
+    # same scale gates or carrying them at different wavelengths. This function sees bare
+    # numbers and leaves it True; the Cross-Sample controller, which holds each Mw's
+    # provenance, sets it.
+    h_reliable: bool = True
+    # f_eff's verdict: False wherever h > 1, where the star relation's root, still real up
+    # to h about 1.015, is fewer than two arms, outside the star model (the
+    # `contraction_above_one` note says so); f_eff is reported there and NaN beyond. False
+    # too wherever h's own verdict is, since f_eff is a function of h; this function sees
+    # bare numbers and sets the first cause alone.
+    effective_arms_reliable: bool = True
 
 
 def _star_arms_from_h(h: float) -> float:
     """Invert the regular f-arm-star hydrodynamic relation
-    h = sqrt(f)/[(2 - f) + sqrt(2)(f - 1)] = sqrt(f)/[(sqrt2 - 1)(f + sqrt2)] for f.
+    h = sqrt(f)/[(2 - f) + sqrt(2)(f - 1)] = sqrt(f)/[(sqrt2 - 1)(f + sqrt2)] for f
+    (Burchard, Schmidt & Stockmayer 1980, Table II, p. 1267).
 
     With a = h*(sqrt2 - 1) and u = sqrt(f), the relation is a*u^2 - u + a*sqrt2 = 0,
     whose physical (f >= 2) root is u = [1 + sqrt(1 - 4*sqrt2*a^2)] / (2a), f = u^2.
-    Real and physical only for 0 < h <= 1 (a branched Rh >= its linear analog is not
-    a star); returns NaN otherwise. At h = 1 this gives f = 2 (a linear/two-arm
-    chain). Note h(f) > g(f) for f > 2 -- the hydrodynamic contraction is weaker."""
-    if not (math.isfinite(h) and 0.0 < h <= 1.0):
+    Physical only for 0 < h <= 1 (a branched Rh >= its linear analog is not a star); at
+    h = 1 this gives f = 2 (a linear/two-arm chain). The same root stays real past h = 1
+    while the discriminant 1 - 4*sqrt2*a^2 is non-negative, up to h about 1.015 (it is
+    about 0.029 at h = 1), giving f between sqrt(2) and 2: the number the relation gives,
+    fewer than two arms, which the caller flags. NaN for a non-positive or non-finite h,
+    and where the discriminant is negative (no real root). Note h(f) > g(f) for f > 2 --
+    the hydrodynamic contraction is weaker."""
+    if not finite_positive(h):
         return float('nan')
     a = h * (math.sqrt(2.0) - 1.0)
     disc = 1.0 - 4.0 * math.sqrt(2.0) * a * a
-    if disc < 0.0:                        # guard rounding at the h = 1 boundary
-        disc = 0.0
+    if disc < 0.0:                        # no real root: h above about 1.015
+        return float('nan')
     u = (1.0 + math.sqrt(disc)) / (2.0 * a)
     return u * u
 
@@ -637,40 +728,75 @@ class ArchitectureResult:
     inverts the Zimm & Stockmayer FRACTION relation for that functionality (Eqs.
     47a/47b = Burchard 1999 Eqs. 65/66); `branching_model` names the assumption.
     The same g gives a DIFFERENT n under a different model -- model-dependence is
-    the headline caveat, surfaced in `interpretation`. Uncertainty is honest:
-    a ± appears ONLY from replicate branched measurements (their spread, via
-    `replicate_mean_se`); a single measurement carries no ± (invariant 8). That ±
-    is the branched replicate spread ONLY -- it treats the fitted linear reference
-    law as exact and does NOT propagate the reference-law fit uncertainty. Both
-    `effective_arms` and `branching_index` are deterministic transforms of the
-    REPORTED g, so their uncertainty IS g's (shown on g); neither carries a
-    separate ± (`branching_index_se` is always None). g is a ratio of radii ->
+    the headline caveat, surfaced in `interpretation`. g's ± is the replicate SEM of
+    g where two or more branched Rg share the Mw (their spread, via
+    `replicate_mean_se`); else the one branched Rg's own ± through the square
+    g = (Rg / Rg_lin)^2, sigma_g = 2 g sigma_Rg / Rg (the law of propagation of
+    uncertainty, the power map of Theory-and-Equations-Guide §6.2 at p = 2,
+    Monte-Carlo-validated), absent where that Rg has none. Either way it holds exact the
+    fitted linear reference law and the branched Mw it is read at: neither the
+    reference-law fit uncertainty nor the branched Mw's own ± is propagated
+    (Theory-and-Equations-Guide §6.4). Both `effective_arms` and
+    `branching_index` are deterministic transforms of the REPORTED g, so their
+    uncertainty IS g's (shown on g); neither carries a separate ±
+    (`branching_index_se` is always None). g is a ratio of radii ->
     scale-independent (survives an uncalibrated run when the Mw scale is
     consistent across the tagged samples).
     """
     g: float
-    effective_arms: float                 # f_eff from g=(3f-2)/f^2; nan if g not in (0,1]
+    effective_arms: float                 # f_eff from g=(3f-2)/f^2; nan where no real root
     interpretation: str
-    g_se: Optional[float] = None          # replicate SEM of g; None for a single measurement
+    g_se: Optional[float] = None          # g's ±, from the repeats or the one Rg (`se_source`)
     effective_arms_se: Optional[float] = None  # f_eff inherits g's uncertainty (shown on g)
-    se_source: Optional[str] = None       # 'replicate' when a ± is reported, else None
+    # 'replicate' for the SEM of two or more branched Rg at one Mw, 'radius' for the one
+    # branched Rg's ± through g; None where no ± is reported.
+    se_source: Optional[str] = None
+    # The basis g's ± is formed on and its count, read as a stored copy's are
+    # (`core.notes.se_basis`): ('repeats', n) from replicates, the branched Rg's own pair from
+    # one Rg; '' and None beside no ±.
+    g_se_basis: str = ''
+    g_se_n: Optional[int] = None
+    g_se_n_max: Optional[int] = None   # the largest count beside g_se_n (`basis_n_max`'s)
+    # The covariance estimator behind the one branched Rg's ± that g's is formed from, copied
+    # from the stored Rg ('hc3' or 'ols'); None for a ± from repeats, which no estimator
+    # produced, and beside no ±.
+    se_estimator: Optional[str] = None
     n_replicates: int = 1
     mw_branched: Optional[float] = None
     mw_linear_range: Optional[tuple] = None    # (min, max) Mw of the linear reference series
     mw_in_range: Optional[bool] = None    # branched Mw within the linear span? None if unknown
-    # record notes: the linear reference law g was read against (`linear_reference_law`)
+    # record notes: the linear reference law g was read against (`linear_reference_law`),
+    # and the `no_pm` record of an absent g_se (its replicate statistic's reason, or the one
+    # Rg having none); and the precondition behind `g_reliable`, when its caller sets one
     notes: Tuple[Note, ...] = ()
     branching_model: str = 'regular_star'      # 'regular_star' | 'random_tri' | 'random_tetra'
     branching_index: Optional[float] = None    # n (branch units/molecule) for a random model; None for the regular star OR g out of (0,1]
     branching_index_se: Optional[float] = None  # ALWAYS None: n is a deterministic transform of the reported g (its ± is shown on g)
+    # g's verdict: False when g is read against an Mw formed with no concentration
+    # entered, the branched point's own or one the Rg-Mw law was fitted over, which is
+    # off by its own sample's concentration (`notes` names those samples), or against Mw
+    # values on different scales, the branched point's and the law's not all carrying the
+    # same scale gates or carrying them at different wavelengths. This function sees bare
+    # numbers and leaves it True; the Cross-Sample controller, which holds each Mw's
+    # provenance, sets it.
+    g_reliable: bool = True
+    # f_eff's verdict: False wherever g > 1, where the star relation's root, still real up
+    # to g = 9/8, is fewer than two arms, outside the star model; f_eff is reported up to
+    # 9/8 and NaN beyond. The `contraction_above_one` note says so, about `branching_index`
+    # too under a random model, which has no root above g = 1. False too wherever g's own
+    # verdict is, since f_eff is a function of g; this function sees bare numbers and sets
+    # the first cause alone.
+    effective_arms_reliable: bool = True
 
 
 def _star_arms_from_g(g: float) -> float:
     """Invert the regular f-arm-star relation g = (3f - 2)/f^2 for f:
-    f = [3 + sqrt(9 - 8g)] / (2g). Real and physical (f >= 2) only for
-    0 < g <= 1; returns NaN otherwise (a branched Rg >= its linear analog is not
-    a star). At g = 1 this gives f = 2, i.e. a linear (two-arm) chain."""
-    if not (math.isfinite(g) and 0.0 < g <= 1.0):
+    f = [3 + sqrt(9 - 8g)] / (2g). Physical (f >= 2) only for 0 < g <= 1 (a branched Rg
+    >= its linear analog is not a star); at g = 1 this gives f = 2, i.e. a linear
+    (two-arm) chain. The same root stays real up to g = 9/8, giving f between 4/3 and 2:
+    the number the relation gives, fewer than two arms, which the caller flags. NaN for
+    a non-positive or non-finite g, and above 9/8, where 9 - 8g is negative (no real root)."""
+    if not (finite_positive(g) and 8.0 * g <= 9.0):
         return float('nan')
     return (3.0 + math.sqrt(9.0 - 8.0 * g)) / (2.0 * g)
 
@@ -708,9 +834,9 @@ def random_branching_index(g: float, *, functionality: int) -> float:
     g(n) is monotone-decreasing from g(0) = 1 toward 0, so a unique n >= 0 exists for
     every 0 < g <= 1; it is solved by a bracketing root-find (SciPy `brentq`, the
     canonical/authoritative bracketing method -- Brent 1973). Returns 0.0 at g = 1 (no
-    contraction -> no branching) and NaN for g <= 0, g > 1, or non-finite g, mirroring
-    `_star_arms_from_g`'s domain guard (a branched Rg >= its linear analog is not a
-    contracted fraction). Model-dependent: the SAME g gives a DIFFERENT n for a
+    contraction -> no branching) and NaN for g <= 0, g > 1, or non-finite g, where no
+    n >= 0 has g(n) = g (a branched Rg >= its linear analog is not a contracted
+    fraction). Model-dependent: the SAME g gives a DIFFERENT n for a
     different functionality -- the caller must state the assumed model.
 
     Parameters
@@ -768,8 +894,11 @@ def _interpret_g(g: float, f_eff: float, mw_in_range: Optional[bool],
     n_txt = f"{branching_index:.1f}" if n_finite else "n/a"
     g_r = _radius_excess(g, squared=True)
     if g_r > _CONTRACTION_RADIUS_TOL:
+        # Up to g = 9/8 the star relation still gives a root, below two arms, which the
+        # result reports flagged; the reading names it rather than deny it exists.
         tail = ("Not branched (no branching index)." if is_random
-                else "Not a star (no arm number).")
+                else f"Not a star (f_eff ≈ {f_eff:.2f}, fewer than two arms)."
+                if math.isfinite(f_eff) else "Not a star (no arm number).")
         return (f"g = {g:.3f} > 1: the branched Rg exceeds its linear reference at "
                 "this Mw. This can reflect an input problem (check the linear "
                 "reference / Mw, or measurement noise) or the expected signature of "
@@ -780,16 +909,16 @@ def _interpret_g(g: float, f_eff: float, mw_in_range: Optional[bool],
         # never contradicts a stored n.
         extra = (f" Assuming random {fdesc} branching, n ≈ {n_txt} branch units per "
                  "molecule (essentially linear)." if (is_random and n_finite) else '')
-        return (f"g = {g:.3f} ~ 1: little or no contraction -- consistent with a "
+        return (f"g = {g:.3f} ~ 1: little or no contraction — consistent with a "
                 f"linear (unbranched) chain.{extra}" + range_note)
     arms = f"{f_eff:.1f}" if math.isfinite(f_eff) else "n/a"
     if is_random:
         return (f"g = {g:.3f} (< 1: more compact than a linear chain at the same Mw). "
                 f"Assuming random {fdesc} branching: n ≈ {n_txt} branch units per "
-                "molecule -- model-dependent (a different model gives a different n; "
+                "molecule — model-dependent (a different model gives a different n; "
                 f"as a regular star, f_eff ≈ {arms})." + range_note)
     return (f"g = {g:.3f} (< 1: more compact than a linear chain at the same Mw). "
-            f"Regular-star equivalent f_eff ~ {arms} arms -- guidance, not a literal "
+            f"Regular-star equivalent f_eff ~ {arms} arms — guidance, not a literal "
             "count (assumes uniform arms; biased for polydisperse arms and high f)."
             + range_note)
 
@@ -797,7 +926,7 @@ def _interpret_g(g: float, f_eff: float, mw_in_range: Optional[bool],
 def _linear_reference_notes(quantity: str, about: str, n_linear_points: Optional[int],
                             mw_range: Optional[tuple]) -> Tuple[Note, ...]:
     """The record of the linear reference law a contraction factor was read against: its
-    radius, how many linear samples fitted it and their Mw span; none when the caller
+    radius, how many linear points fitted it and their Mw span; none when the caller
     did not say both."""
     if n_linear_points is None or mw_range is None:
         return ()
@@ -822,6 +951,42 @@ def _mw_range_verdict(mw_linear_range: Optional[Sequence[float]],
     return mw_in_range, mw_range_out
 
 
+def _contraction_pm(stats: 'unc.ReplicateStats', radii: np.ndarray, power: float,
+                    radius: str, radius_se: Optional[float],
+                    radius_basis: Tuple[str, Optional[int]], radius_estimator: Optional[str],
+                    radius_n_max: Optional[int] = None):
+    """A contraction factor's ± and what records it, as `(±, se_source, (basis, n, n_max),
+    estimator, why absent)`, for a factor proportional to `radius` ('Rg' or 'Rh') to the
+    `power` (2 for g, 1 for h), the linear reference radius held exact: neither the linear
+    reference law's fit uncertainty nor the ± of the branched Mw it is read at enters.
+
+    From two or more branched radii at one Mw (`radii`): the SEM of their factors
+    (`stats`), its basis their repeats and no estimator, none producing it. From one:
+    that radius's own ± `radius_se` through the power map, |power| * factor * sigma / radius
+    (the law of propagation of uncertainty, `analysis.uncertainty.power_law_se`), with the
+    radius's stored basis pair, its largest count (`radius_n_max`, None but for a ± from
+    repeats whose counts differ) and estimator. An absent ± records neither, with why: the
+    replicate statistic's reason, or the one radius's ± not a positive finite number, named
+    as a ± formed from another's is (`core.notes.inherited_absent`).
+
+    Raises ValueError where a radius's ± is handed beside two or more radii: a ± from
+    repeats is their spread, and one radius's ± describes none of them."""
+    if radii.size > 1:
+        if (radius_se is not None or tuple(radius_basis) != ('', None)
+                or radius_estimator is not None or radius_n_max is not None):
+            name = f'{radius.lower()}_branched'
+            raise ValueError(
+                f'{name}_se, {name}_basis and {name}_estimator describe one branched '
+                f'{radius}; beside {radii.size} values a ± from repeats is their spread.')
+        if stats.sem is None:
+            return None, None, ('', None, None), None, stats.sem_absent
+        return stats.sem, 'replicate', ('repeats', int(stats.n), None), None, ''
+    pm = unc.power_law_se(stats.mean, float(radii[0]), radius_se, power)
+    if pm is None:
+        return None, None, ('', None, None), None, inherited_absent((radius, radius_se))
+    return pm, 'radius', (*tuple(radius_basis), radius_n_max), radius_estimator, ''
+
+
 def branching_contraction_factor(
     rg_branched,
     rg_linear: float,
@@ -830,6 +995,10 @@ def branching_contraction_factor(
     mw_linear_range: Optional[Sequence[float]] = None,
     n_linear_points: Optional[int] = None,
     model: str = 'regular_star',
+    rg_branched_se: Optional[float] = None,
+    rg_branched_basis: Tuple[str, Optional[int]] = ('', None),
+    rg_branched_estimator: Optional[str] = None,
+    rg_branched_n_max: Optional[int] = None,
 ) -> ArchitectureResult:
     """Scattering branching contraction factor g = Rg_br^2 / Rg_lin^2 at matched Mw.
 
@@ -840,13 +1009,15 @@ def branching_contraction_factor(
     rg_branched : float or sequence of float
         The branched sample's radius of gyration, in the same unit as
         `rg_linear`. A sequence is treated as REPLICATE measurements of one
-        sample: g and the effective arm number are then reported as the replicate
-        mean +/- SEM (`replicate_mean_se`); a single value carries no ± (deferred
-        to replicate-averaging, invariant 8). Non-positive / non-finite values are
-        dropped.
+        sample: g is then reported as the replicate mean +/- SEM
+        (`replicate_mean_se`), and the effective arm number (and, under a random
+        model, the branching index) is the deterministic inverse of that mean g,
+        with no ± of its own -- its uncertainty is g's. Where one value remains, g's ±
+        is that Rg's ± through the square (`rg_branched_se`). Non-positive /
+        non-finite values are dropped.
     rg_linear : float
-        The linear-reference Rg at the branched sample's Mw -- from the fitted
-        linear-only Rg-Mw power law (route 2). Same unit as `rg_branched`.
+        The linear-reference Rg at the branched sample's Mw -- from the Rg-Mw power
+        law fitted to the linear samples alone. Same unit as `rg_branched`.
     mw_branched : float, optional
         The branched sample's Mw, for the `mw_in_range` extrapolation check and
         provenance (does not enter g).
@@ -854,14 +1025,32 @@ def branching_contraction_factor(
         The Mw span of the linear reference series. With `mw_branched`, sets
         `mw_in_range` (False -> g relies on extrapolating the law).
     n_linear_points : int, optional
-        How many linear samples the reference law was fitted to. With
-        `mw_linear_range`, recorded as the `linear_reference_law` note.
+        How many points the reference law was fitted to: one per Mw fraction of a
+        linear sample with a usable Mw and Rg, so two fractions of one sample are two.
+        With `mw_linear_range`, recorded as the `linear_reference_law` note.
     model : {'regular_star', 'random_tri', 'random_tetra'}
         Which architecture the reading assumes. The regular-star `effective_arms`
         is computed for EVERY model (always available); a random model ADDITIONALLY
         inverts g -> `branching_index` (n, branch units/molecule) via the Zimm &
         Stockmayer fraction relation for that functionality (Eqs. 47a/47b). g itself
         is model-free -- only its interpretation changes.
+    rg_branched_se : float, optional
+        The standard error of the one branched Rg, same unit. Read only where one
+        positive finite `rg_branched` remains: g's ± is then
+        sigma_g = 2 g rg_branched_se / Rg (the law of propagation of uncertainty
+        through the square, `rg_linear` held exact: the linear reference law and the
+        branched Mw it is read at, whose uncertainties do not enter). Absent where it is
+        None or not a positive finite number, the `no_pm` record naming the Rg.
+    rg_branched_basis : (basis, count)
+        The basis that Rg's ± is formed on and its count, as `core.notes.basis_pair`
+        reads a stored value's, ('fit', 60): recorded as g's (`g_se_basis`, `g_se_n`)
+        beside the ± formed from it.
+    rg_branched_estimator : str, optional
+        The covariance estimator behind that Rg's ± ('hc3' or 'ols'), recorded as
+        `se_estimator` beside the ± formed from it.
+    rg_branched_n_max : int, optional
+        The largest count of that Rg's ± where it is from repeats whose counts differ, as
+        `core.notes.basis_n_max` reads a stored value's: recorded as g's `g_se_n_max`.
 
     Returns
     -------
@@ -870,8 +1059,10 @@ def branching_contraction_factor(
     Raises
     ------
     ValueError
-        If `rg_linear` is not positive, no positive `rg_branched` remains, or
-        `model` is not a recognised branching model.
+        If `rg_linear` is not positive, no positive `rg_branched` remains,
+        `model` is not a recognised branching model, or a branched Rg's ±, basis or
+        estimator is handed beside two or more remaining values, whose ± is their
+        spread.
     """
     if model not in _BRANCHING_MODELS:
         raise ValueError(f"model must be one of {_BRANCHING_MODELS}, got {model!r}.")
@@ -886,15 +1077,21 @@ def branching_contraction_factor(
 
     g_vals = (rg / rg_linear) ** 2
     g_stats = unc.replicate_mean_se(g_vals)
-    g, g_se = g_stats.mean, g_stats.sem            # sem is None for n < 2 or a zero spread
+    g = g_stats.mean
+    # The SEM of two or more at one Mw, else the one Rg's ± through the square; either way
+    # the linear reference law and the branched Mw it is read at are held exact.
+    g_se, se_source, (g_se_basis, g_se_n, g_se_n_max), se_estimator, g_se_absent = (
+        _contraction_pm(g_stats, rg, 2.0, 'Rg', rg_branched_se, rg_branched_basis,
+                        rg_branched_estimator, rg_branched_n_max))
 
     # f_eff is the deterministic regular-star inverse of the REPORTED g, so it can
-    # never contradict the displayed g. (Averaging per-replicate inversions over a
-    # different, silently-shrunk subset -- some replicates' g>1 drop out of the arms
-    # calc but not the g calc -- gave self-contradictory readings: a "linear" mean g
-    # beside a many-arm f_eff.) Its uncertainty IS g's (reported on g), so f_eff
-    # carries no separate ±; it is NaN when g is outside the star domain (g > 1).
+    # never contradict the displayed g. (Averaging per-replicate inversions instead
+    # would average a different subset -- a replicate with g > 1 has no arm number but
+    # still enters g -- and could print a "linear" mean g beside a many-arm f_eff.) Its
+    # uncertainty IS g's (reported on g), so f_eff carries no separate ±. Above g = 1 it is
+    # fewer than two arms, reported with its flag False, and NaN above 9/8 (no real root).
     f_eff = _star_arms_from_g(g)
+    above_one = bool(g > 1.0)
 
     # A random model ADDITIONALLY inverts g -> n (branch units/molecule) for its
     # functionality; same deterministic-transform-of-reported-g logic as f_eff, so n
@@ -905,6 +1102,15 @@ def branching_contraction_factor(
             g, functionality=_RANDOM_BRANCHING_FUNCTIONALITY[model])
 
     mw_in_range, mw_range_out = _mw_range_verdict(mw_linear_range, mw_branched)
+    notes = _linear_reference_notes('Rg', 'g', n_linear_points, mw_range_out)
+    if above_one:
+        # The star model's precondition, g <= 1, failed: f_eff is fewer than two arms (or
+        # has no root), and a random model's n has no root at all.
+        about = (('effective_arms', 'branching_index')
+                 if model in _RANDOM_BRANCHING_FUNCTIONALITY else ('effective_arms',))
+        notes += (Note('contraction_above_one', about,
+                       {'factor': 'g', 'value': float(g), 'limit': 1.0}),)
+    notes += no_pm_notes(('g_se', g, g_se, g_se_absent))
 
     return ArchitectureResult(
         g=float(g),
@@ -913,12 +1119,17 @@ def branching_contraction_factor(
                                     branching_index=branching_index),
         g_se=g_se,
         effective_arms_se=None,        # f_eff inherits g's uncertainty (shown on g)
-        se_source='replicate' if g_se is not None else None,
+        se_source=se_source,
+        g_se_basis=g_se_basis,
+        g_se_n=g_se_n,
+        g_se_n_max=g_se_n_max,
+        se_estimator=se_estimator,
         n_replicates=int(g_stats.n),
         mw_branched=mw_branched,
         mw_linear_range=mw_range_out,
         mw_in_range=mw_in_range,
-        notes=_linear_reference_notes('Rg', 'g', n_linear_points, mw_range_out),
+        notes=notes,
+        effective_arms_reliable=not above_one,
         branching_model=model,
         # None when no random model was selected OR the inversion is undefined (g out of
         # (0,1]): a non-finite n must NOT leak as a stored value (consumers guard `is None`).
@@ -937,15 +1148,22 @@ def branching_contraction_factor(
 # The hydrodynamic SIBLING of g (Burchard, Schmidt & Stockmayer 1980). Where g compares
 # mean-square radii of gyration (SLS), h compares hydrodynamic radii (DLS):
 # h = D_linear/D_branched = <Rh^-1>_lin / <Rh^-1>_br, i.e. Rh_br/Rh_lin at matched Mw. A
-# REGULAR f-arm star follows its OWN relation, NOT g's (3f-2)/f^2 -- the Kirkwood/Zimm
-# pre-averaged, non-draining, theta closed form
-#     h = sqrt(f) / [ (2 - f) + sqrt(2) (f - 1) ]   (Burchard 1980, Table II)
-# -- weaker than the geometric contraction (h > g typically), so comparing g and h probes
-# chain topology / draining. Interpretive guidance, never a hard flag.
+# REGULAR f-arm star follows its OWN relation, NOT g's (3f-2)/f^2, its model stated in
+# `_interpret_h`. h is weaker than the geometric contraction (h > g typically), so comparing
+# g and h probes chain topology / draining. Interpretive guidance, never a hard flag.
 
 
 def _interpret_h(h: float, f_eff: float, mw_in_range: Optional[bool]) -> str:
-    """A short, guidance-tier reading of a hydrodynamic contraction factor."""
+    """A short, guidance-tier reading of a hydrodynamic contraction factor.
+
+    The regular-star relation h = sqrt(f) / [(2 - f) + sqrt(2)(f - 1)] (Burchard 1980,
+    Table II, p. 1267) holds for uniform arms of Gaussian subchains with the free-draining
+    term neglected (Burchard 1983, Table 4, p. 90, from Eq. C.22, p. 23, which it credits to
+    Stockmayer & Fixman 1953; the free-draining term neglected, pp. 17 and 84), under theta
+    conditions (Burchard 1980, p. 1266). The zero-time D it rests on does not depend on
+    hydrodynamic pre-averaging (Burchard 1983, p. 15). For small Mw the free-draining term
+    must not be neglected (Burchard 1983, p. 84). The note names that model.
+    """
     if not math.isfinite(h) or h <= 0:
         return "h is not a positive finite number; check the Rh inputs."
     range_note = ''
@@ -959,13 +1177,13 @@ def _interpret_h(h: float, f_eff: float, mw_in_range: Optional[bool]) -> str:
                 "a polydisperse branched architecture. Not a star (no arm number)."
                 + range_note)
     if h >= _CONTRACTION_RADIUS_TOL_LOW:
-        return (f"h = {h:.3f} ~ 1: little or no hydrodynamic contraction -- "
+        return (f"h = {h:.3f} ~ 1: little or no hydrodynamic contraction — "
                 "consistent with a linear (unbranched) chain." + range_note)
     arms = f"{f_eff:.1f}" if math.isfinite(f_eff) else "n/a"
     return (f"h = {h:.3f} (< 1: smaller Rh than a linear chain at the same Mw). "
             f"Regular-star equivalent f_eff ~ {arms} arms (hydrodynamic relation, "
-            "NOT g's) -- guidance, not a literal count (assumes uniform arms; "
-            "pre-averaged, non-draining, theta)." + range_note)
+            "NOT g's) — guidance, not a literal count (assumes uniform arms, "
+            "Gaussian (theta) chains, free-draining term neglected)." + range_note)
 
 
 def hydrodynamic_contraction_factor(
@@ -975,6 +1193,10 @@ def hydrodynamic_contraction_factor(
     mw_branched: Optional[float] = None,
     mw_linear_range: Optional[Sequence[float]] = None,
     n_linear_points: Optional[int] = None,
+    rh_branched_se: Optional[float] = None,
+    rh_branched_basis: Tuple[str, Optional[int]] = ('', None),
+    rh_branched_estimator: Optional[str] = None,
+    rh_branched_n_max: Optional[int] = None,
 ) -> HydrodynamicResult:
     """Hydrodynamic branching contraction factor h = Rh_br / Rh_lin at matched Mw.
 
@@ -982,11 +1204,17 @@ def hydrodynamic_contraction_factor(
     Stockmayer 1980)
 
     The hydrodynamic sibling of `branching_contraction_factor` (g). Parameters
-    mirror it exactly, with Rh in place of Rg. A sequence `rh_branched` is treated
-    as REPLICATE measurements of one sample -> h and its effective arm number are
-    the replicate mean +/- SEM (`replicate_mean_se`); a single value carries no ±
-    (deferred to replicate-averaging, invariant 8). Non-positive / non-finite
-    values are dropped.
+    mirror it exactly, with Rh in place of Rg, and there is no `model`: h has only
+    the regular-star reading. A sequence `rh_branched` is treated as REPLICATE
+    measurements of one sample -> h is the replicate mean +/- SEM
+    (`replicate_mean_se`), and the effective arm number is the regular-star inverse
+    of that mean h, with no ± of its own (its uncertainty is h's). Where one value
+    remains, h's ± is that Rh's ± through h = Rh / Rh_lin,
+    sigma_h = h rh_branched_se / Rh, `rh_linear` held exact (the linear reference law and
+    the branched Mw it is read at, whose uncertainties do not enter), absent where
+    `rh_branched_se` is None or not a positive finite number; `rh_branched_basis` and
+    `rh_branched_estimator` are that Rh's basis pair and estimator, recorded beside the
+    ± formed from it, and `rh_branched_n_max` its largest count (`rg_branched_n_max`'s). Non-positive / non-finite values are dropped.
 
     Returns
     -------
@@ -995,7 +1223,9 @@ def hydrodynamic_contraction_factor(
     Raises
     ------
     ValueError
-        If `rh_linear` is not positive, or no positive `rh_branched` remains.
+        If `rh_linear` is not positive, no positive `rh_branched` remains, or a
+        branched Rh's ±, basis or estimator is handed beside two or more remaining
+        values, whose ± is their spread.
     """
     if not (math.isfinite(rh_linear) and rh_linear > 0):
         raise ValueError(f"rh_linear must be positive, got {rh_linear!r}.")
@@ -1008,14 +1238,28 @@ def hydrodynamic_contraction_factor(
 
     h_vals = rh / rh_linear
     h_stats = unc.replicate_mean_se(h_vals)
-    h, h_se = h_stats.mean, h_stats.sem            # sem is None for n < 2 or a zero spread
+    h = h_stats.mean
+    # The SEM of two or more at one Mw, else the one Rh's ± through h, a linear map; either
+    # way the linear reference law and the branched Mw it is read at are held exact.
+    h_se, se_source, (h_se_basis, h_se_n, h_se_n_max), se_estimator, h_se_absent = (
+        _contraction_pm(h_stats, rh, 1.0, 'Rh', rh_branched_se, rh_branched_basis,
+                        rh_branched_estimator, rh_branched_n_max))
 
     # f_eff is the deterministic regular-star inverse of the REPORTED h, so it can
     # never contradict the displayed h (mirrors the g path; its uncertainty IS h's,
-    # reported on h). NaN when h is outside the star domain (h > 1).
+    # reported on h). Above h = 1 it is fewer than two arms, reported with its flag False,
+    # and NaN above about 1.015 (no real root).
     f_eff = _star_arms_from_h(h)
+    above_one = bool(h > 1.0)
 
     mw_in_range, mw_range_out = _mw_range_verdict(mw_linear_range, mw_branched)
+    notes = _linear_reference_notes('Rh', 'h', n_linear_points, mw_range_out)
+    if above_one:
+        # The star model's precondition, h <= 1, failed: f_eff is fewer than two arms, or
+        # has no root.
+        notes += (Note('contraction_above_one', ('effective_arms',),
+                       {'factor': 'h', 'value': float(h), 'limit': 1.0}),)
+    notes += no_pm_notes(('h_se', h, h_se, h_se_absent))
 
     return HydrodynamicResult(
         h=float(h),
@@ -1023,26 +1267,39 @@ def hydrodynamic_contraction_factor(
         interpretation=_interpret_h(h, f_eff, mw_in_range),
         h_se=h_se,
         effective_arms_se=None,        # f_eff inherits h's uncertainty (shown on h)
-        se_source='replicate' if h_se is not None else None,
+        se_source=se_source,
+        h_se_basis=h_se_basis,
+        h_se_n=h_se_n,
+        h_se_n_max=h_se_n_max,
+        se_estimator=se_estimator,
         n_replicates=int(h_stats.n),
         mw_branched=mw_branched,
         mw_linear_range=mw_range_out,
         mw_in_range=mw_in_range,
-        notes=_linear_reference_notes('Rh', 'h', n_linear_points, mw_range_out),
+        notes=notes,
+        effective_arms_reliable=not above_one,
     )
 
 
 def compare_g_h(g: Optional[float], h: Optional[float]) -> str:
     """A short interpretive note comparing the geometric (g) and hydrodynamic (h)
-    contraction factors for one branched sample (Burchard 1980). Guidance only --
-    no threshold gates a decision. Empty string when a clean comparison isn't
-    possible (a missing or non-star value).
+    contraction factors for one branched sample (Burchard, Schmidt & Stockmayer 1980).
+    Guidance only: the sentence is text, never a flag.
 
-    Every comparison below -- the "exceeds 1" tests AND the g/h ordering -- runs on
-    each factor's RADIUS ratio, not on the factor itself (see `_radius_excess`).
-    Ordering on the raw pair is NOT equivalent: per-variable monotonicity says nothing
-    about a cross-comparison, and g = 0.85, h = 0.90 flips between the two orderings
-    (measured in review)."""
+    What it returns, in the order the tests below run:
+
+    * '' when either factor is None, non-finite, or not positive;
+    * the "both exceed 1" sentence when both radius ratios exceed
+      `_CONTRACTION_RADIUS_TOL`;
+    * the "g and h disagree" sentence when exactly one of them does;
+    * otherwise an ordering sentence: "√g ≈ h" for equal radius ratios, "√g < h" when
+      h > sqrt(g) (the weaker hydrodynamic contraction every regular star shows), and
+      "h < √g" when h < sqrt(g).
+
+    Every comparison -- the "exceeds 1" tests AND the ordering -- runs on each factor's
+    RADIUS ratio, sqrt(g) and h, not on the factor itself (see `_radius_excess`), and
+    the ordering sentences' labels name those two quantities: at g = 0.85, h = 0.90 the
+    "h < √g" sentence is returned, sqrt(g) = 0.922 > h although h > g."""
     if g is None or h is None or not (math.isfinite(g) and math.isfinite(h)):
         return ''
     if g <= 0 or h <= 0:
@@ -1050,23 +1307,24 @@ def compare_g_h(g: Optional[float], h: Optional[float]) -> str:
     g_r = _radius_excess(g, squared=True)     # sqrt(g): Rg_br / Rg_lin
     h_r = _radius_excess(h, squared=False)    # h already IS Rh_br / Rh_lin
     if g_r > _CONTRACTION_RADIUS_TOL and h_r > _CONTRACTION_RADIUS_TOL:
-        return ("Both g and h exceed 1 -- not necessarily an input problem: this is "
+        return ("Both g and h exceed 1 — not necessarily an input problem: this is "
                 "the expected signature of a polydisperse or randomly-branched "
-                "architecture (an A_f polycondensate has g ≈ 2 and h ≈ 1.2-1.4; "
-                "Theory-and-Equations-Guide §5.4.1). If a contracted single "
+                "architecture (an A_f polycondensate with f = 3 to 6 has g = 2.0 to "
+                "2.5 and h ≈ 1.2-1.4; "
+                "Theory Guide §5.4.1). If a contracted single "
                 "architecture was "
                 "expected, check the linear reference / Mw.")
     if h_r > _CONTRACTION_RADIUS_TOL or g_r > _CONTRACTION_RADIUS_TOL:
-        return ("g and h disagree on whether the chain is contracted -- treat with "
+        return ("g and h disagree on whether the chain is contracted — treat with "
                 "care (linear reference, Mw match, or noise).")
     if math.isclose(g_r, h_r, rel_tol=1e-9):
-        return ("g ≈ h: the geometric and hydrodynamic contractions are equal -- "
+        return ("√g ≈ h: the geometric and hydrodynamic contractions are equal — "
                 "little architectural distinction to draw at this Mw.")
     if h_r > g_r:
-        return ("g < h: the hydrodynamic contraction is weaker than the geometric "
-                "one, as expected for a star -- consistent with a non-draining "
+        return ("√g < h: the hydrodynamic contraction is weaker than the geometric "
+                "one, as expected for a star — consistent with a non-draining "
                 "branched chain. A larger g/h gap leans toward more draining.")
-    return ("h < g: the hydrodynamic contraction exceeds the geometric one -- "
+    return ("h < √g: the hydrodynamic contraction exceeds the geometric one — "
             "unusual for a simple star; check the inputs or consider a different "
             "architecture (guidance, not a hard rule).")
 
@@ -1095,69 +1353,150 @@ def compare_g_h(g: Optional[float], h: Optional[float]) -> str:
 class ResultCandidate:
     """One candidate value for a derived quantity, with its provenance.
 
-    Used by the GUI's source pickers (Rh and Rg for rho; Mw for scaling plots).
-    `value` is the number; everything else describes where it came from and how
-    good it is, so the choice can be made transparently.
+    The GUI's source pickers (Rh and Rg for rho; Mw for the scaling plots) offer a list
+    of these, and `select_default_candidate` picks the passive default among them.
+    `value` is the number; every other field says where it came from and how far to
+    trust it, so the choice is made in the open and a picked value carries its own
+    verdicts to wherever it is stored.
+
+    Attributes
+    ----------
+    value : float
+        The candidate number.
+    label : str
+        Plain-language provenance, shown verbatim beside the value.
+    kind : str
+        Machine tag, e.g. 'dls_cumulant', 'manual'.
+    is_apparent : bool
+        True for an apparent value (single q or single c).
+    tier : int
+        Selection priority, higher preferred: a physical hierarchy the caller assigns.
+    quality, quality_kind : float or None, str
+        A comparison score within a tier, higher better, and what it is, for display
+        ('r_squared', ...).
+    source_id : str
+        Optional identity for re-selecting the candidate (item id / concentration).
+    value_se : float or None
+        Statistical SE of `value`; None if undefined.
+    value_se_estimator : str or None
+        Covariance estimator behind `value_se` ('hc3' / 'ols'), copied from the source
+        fit's `se_estimator`; None for a non-regression SE or no SE. Named to pair with
+        `value_se` as a passthrough, not as a primary-fit tag.
+    value_se_basis, value_se_n : str, int or None
+        The basis `value_se` is formed on and its count, copied from the source as
+        `core.notes.basis_pair` reads it ('fit' and its points, 'repeats' and its runs); ''
+        and None without a `value_se`. A store copies them beside the estimator.
+    value_range : (float or None, float or None) or None
+        An asymmetric profile range in place of `value_se`, which is then None: its
+        (lower, upper) half-widths, None on a side the profile leaves open. None where the
+        ± is symmetric or absent.
+    value_noise_choice : str or None
+        The `noise_choice` of the ellipsoid or core-shell fit behind `value` and
+        `value_range`, copied from it ('' where its data offered no choice); None for a value
+        from any other source. A store copies it beside the estimator.
+    calibrated : bool or None
+        None where calibration does not apply (Rg, Rh); otherwise the source's flag for a
+        scale-dependent SLS Mw or A2.
+    standard_index_known : bool or None
+        The source fit's own flag: False when it applied k_c with the standard's
+        refractive index left blank, the cause of `calibrated` False; None where it does
+        not apply (Rg, Rh). A store copies it beside `calibrated`.
+    dn_dc_supplied : bool or None
+        The second, INDEPENDENT scale flag, carried for the same reason `calibrated` is:
+        a picked value arrives with its own scale verdict, never one re-derived later
+        from a label string. None where it does not apply (Rg, Rh) or is unknown; False
+        when the source run had no dn/dc, so K was 1 and the value is on an arbitrary
+        optical scale.
+    concentration_supplied : bool or None
+        The third scale flag, carried for the same reason. None where it does not apply
+        (Rg, Rh) or is unknown; False when the source fit had no concentration entered,
+        so its Mw is on an arbitrary concentration scale.
+    model_dependent : bool
+        True when the value assumes a particle SHAPE (a form-factor P(q) fit: sphere,
+        coil, ellipsoid, Mie, core-shell), so it is right only if that shape is right;
+        False for a model-AGNOSTIC value (a slope: Zimm, Berry, Debye, Guinier, DLS),
+        right whatever the shape. An honesty axis orthogonal to `is_apparent`: at equal
+        tier a model-agnostic candidate outranks a model-dependent one
+        (`select_default_candidate`).
+    model : str
+        The assumed shape when `model_dependent` (e.g. 'sphere'), for the label.
+    degenerate : bool
+        True when the value comes from a DEGENERATE form-factor fit: an ellipsoid or
+        core-shell whose scattering data several solutions reproduce comparably. Always
+        implies `model_dependent`, and is the stronger qualifier: the shape assumption is
+        not merely required, it is one the data cannot pin down, so the pick is guided
+        manual entry among physically admissible solutions. The GUI marks it as neutral
+        information (ⓘ), not a warning, and every surface that carries
+        `model_dependent` carries this beside it.
+    notes : tuple of Note
+        The failed preconditions behind the label's clause, each about `value`: what a
+        store copies onto the sample, re-aimed at its value field, so the Cross-Sample
+        row marks the value (`core.workspace.set_value_notes`). Beside a finite `value`
+        with neither `value_se` nor `value_range`, also one `no_pm` record about those
+        two fields saying why the candidate has no ±: the reason of the ± it copies, or
+        its own where the candidate itself withholds one; a store re-aims it at its ±
+        field. () when none failed and the ± is there.
+    auto_selectable : bool
+        False when the passive default never picks it (`select_default_candidate`
+        filters it out): it is offered in the picker as an EXPLICIT user pick only. Each
+        per-solution candidate of a degenerate fit sets it False, so a degenerate
+        solution is never the tab's silent default; an ambiguous shape fit's across-shape
+        Rg and Mw keep it True, each the best fit's value with a range over every shape
+        the data cannot rule out.
+    solution_descriptor : str
+        The discriminating shape parameters of a degenerate solution, e.g.
+        'prolate (ε≈2.1, Rg 129 nm)' or 'core 12 nm / outer 37 nm', so the user can
+        map an offered solution to their own picture of the sample; '' for a
+        non-degenerate candidate.
+    fit_inputs : dict
+        What the fit or fits behind `value` used, a record copied from the result or
+        Summary row the candidate is built from (the amplitude cutoff `fit_cutoff`, the
+        leading channels skipped `n_skipped`, the residual weighting `weighting`, each
+        present only where the method has it), a record a store copies beside the value.
+        {} where it names none.
     """
     value: float
     label: str                       # plain-language provenance, shown verbatim
     kind: str                        # machine tag, e.g. 'dls_cumulant', 'manual'
     is_apparent: bool                # True = apparent (single q or single c)
     tier: int = 0                    # selection priority; higher = preferred
-    quality: Optional[float] = None  # comparison score, higher = better (see below)
+    quality: Optional[float] = None  # comparison score, higher = better
     quality_kind: str = ''           # what `quality` means, for display ('r_squared', ...)
     source_id: str = ''              # optional identity for re-selecting (item id / conc)
     value_se: Optional[float] = None # statistical SE of `value` (None if undefined)
-    value_se_estimator: Optional[str] = None  # covariance estimator behind value_se, copied from the
-    #                                  source fit's se_estimator ('hc3'/'ols'); None for a non-regression
-    #                                  SE or no SE. Named value_se_estimator (not se_estimator) so it pairs
-    #                                  with value_se and stays a passthrough, not a primary-fit tag.
+    value_se_estimator: Optional[str] = None  # 'hc3' / 'ols' behind value_se; None without one
     calibrated: Optional[bool] = None  # None = calibration N/A (Rg/Rh); real flag for scale-dependent SLS Mw/A2
-    standard_index_known: Optional[bool] = None  # the source fit's own: False = it applied k_c with the
-    #                                  standard's refractive index blank, the cause of calibrated=False;
-    #                                  None = N/A (Rg/Rh). A store copies it beside `calibrated`.
-    # The second, INDEPENDENT scale flag, carried for the same reason `calibrated` is: a
-    # picked value must arrive with its own scale verdict, never one re-derived later from
-    # a label string. None = N/A (Rg/Rh) or unknown; False = the source run had no dn/dc,
-    # so K was 1 and the value is on an arbitrary optical scale.
-    dn_dc_supplied: Optional[bool] = None
-    model_dependent: bool = False    # True = the value assumes a particle SHAPE (a form-factor P(q) fit:
-    #                                  sphere/coil/ellipsoid/Mie/core-shell), so it is right only if that
-    #                                  shape is right. False = model-AGNOSTIC (a slope: Zimm/Berry/Debye/
-    #                                  Guinier/DLS), right regardless of shape. An orthogonal honesty axis
-    #                                  to `is_apparent` -- a model-agnostic candidate outranks a contingent
-    #                                  one at equal tier (see select_default_candidate).
+    standard_index_known: Optional[bool] = None  # False = k_c applied with the standard's RI blank
+    dn_dc_supplied: Optional[bool] = None          # False = no dn/dc, K = 1, arbitrary optical scale
+    concentration_supplied: Optional[bool] = None  # False = no concentration, arbitrary Mw scale
+    model_dependent: bool = False    # True = the value assumes a particle shape (form-factor fit)
     model: str = ''                  # the assumed shape when model_dependent (e.g. 'sphere'), for the label
-    degenerate: bool = False         # True = this value comes from a DEGENERATE form-factor fit (an
-    #                                  ellipsoid/core-shell whose scattering data several solutions
-    #                                  reproduce comparably). Always implies model_dependent. A stronger
-    #                                  qualifier than model_dependent alone: the shape assumption is not
-    #                                  merely required, it is one the data cannot pin down -> the pick is
-    #                                  guided manual entry among physically-admissible solutions. Rendered
-    #                                  neutral ⓘ (ui_style_guide §5), and propagated like model_dependent
-    #                                  (rule 10). See select_default_candidate + auto_selectable (G1/G3).
-    notes: Tuple[Note, ...] = ()     # the failed preconditions behind the label's clause, each
-    #                                  about `value`: what a store copies onto the sample, re-aimed
-    #                                  at its value field, so the Cross-Sample row marks the value
-    #                                  (core.workspace.set_value_notes). () when it failed none.
-    auto_selectable: bool = True     # False = never chosen by the passive default (select_default_candidate
-    #                                  filters it out) -- it is offered in the picker but is only ever an
-    #                                  EXPLICIT user pick. Each degenerate per-solution candidate sets this
-    #                                  False (G3: a degenerate solution is never the tab's silent default);
-    #                                  the agree-on-Rg consensus candidate keeps it True (size is determined).
-    solution_descriptor: str = ''    # the discriminating shape params of a degenerate solution, e.g.
-    #                                  'prolate (ε≈2.1, Rg 129 nm)' / 'core 12 nm / outer 37 nm' -- lets
-    #                                  the user map an offered solution to their external picture (G3);
-    #                                  '' for a non-degenerate candidate.
+    degenerate: bool = False         # True = from a degenerate form-factor fit; implies model_dependent
+    notes: Tuple[Note, ...] = ()     # failed preconditions about `value`, a no-± record
+    auto_selectable: bool = True     # False = offered in the picker, never the passive default
+    solution_descriptor: str = ''    # a degenerate solution's discriminating shape params; '' otherwise
+    value_range: Optional[Tuple[Optional[float], Optional[float]]] = None  # in place of value_se
+    value_noise_choice: Optional[str] = None  # the shape fit's noise_choice behind value; None otherwise
+    value_se_basis: str = ''         # the basis value_se is formed on; '' without one
+    value_se_n: Optional[int] = None  # its count of points or runs; None without one
+    # The largest count of a ± from repeats whose points hold different counts, beside the
+    # smallest in value_se_n (`core.notes.basis_n_max`); None otherwise.
+    value_se_n_max: Optional[int] = None
+    fit_inputs: Dict[str, Any] = field(default_factory=dict)  # a record of what the fit used
 
     def __post_init__(self):
         # An estimator label is meaningless without an SE for it to govern. A source fit sets
         # se_estimator UNCONDITIONALLY but None-guards its *_se when the point estimate is
         # non-physical (e.g. a Debye fit with a non-positive q->0 intercept), so a caller may
         # copy value_se=None beside value_se_estimator='ols'. Drop the orphan tag here so the
-        # "None if no SE" contract holds for every consumer (invariant-8 Clause A).
+        # "None if no SE" contract holds for every consumer (invariant-8 Clause A), and the
+        # orphan basis and count with it.
         if self.value_se is None:
             self.value_se_estimator = None
+            self.value_se_basis, self.value_se_n, self.value_se_n_max = '', None, None
+        # A ± from repeats was produced by no regression estimator, whatever the source fit
+        # was called with: the copy records none (`core.notes.copied_estimator`).
+        self.value_se_estimator = copied_estimator(self.value_se_basis, self.value_se_estimator)
 
 
 def select_default_candidate(
@@ -1180,15 +1519,20 @@ def select_default_candidate(
                                       when it sits a strictly higher tier than every
                                       agnostic one (tier is consulted first).
       3. highest `quality`         -- fit quality within a (tier, model-dependence)
-                                      group (R^2, etc.). A None quality sorts below
-                                      any real number.
+                                      group: R^2 for a regression, -rms for a single
+                                      correlogram fit, or a constant: Zimm 1.0
+                                      before Berry 0.0, whose ordinates differ so
+                                      R^2 cannot compare them, and a replicate
+                                      average 1.0 before a single cumulant, so a
+                                      value averaged on purpose is preferred. A
+                                      None quality sorts below any real number.
       4. earliest in the input     -- a stable, deterministic tiebreak. For true
                                       replicates this is "the first in the list";
                                       it is never random.
 
     Candidates whose value is non-finite are ignored, as are candidates flagged
-    `auto_selectable=False` (a degenerate form-factor solution -- offered in the
-    picker but never the passive default; G3). Returns None if no eligible finite
+    `auto_selectable=False` (for example a degenerate form-factor solution --
+    offered in the picker but never the passive default). Returns None if no eligible finite
     candidate exists.
     """
     finite = [c for c in candidates
@@ -1321,9 +1665,8 @@ def multi_tau_lag_axis(dt0_s: float, channels_per_octave: int = 8,
 
     ell = int(channels_per_octave)
     # BOTH guards below are sized to what LEAVES this function, not to an input and not
-    # to an intermediate. An earlier version guarded the block sample time dt_j and let
-    # an axis of `inf` LAGS through, because the emitted value is k*dt_j with k up to
-    # 2L -- the guard and the operation named different quantities, twice over. There is
+    # to an intermediate: the emitted value is k*dt_j with k up to 2L, so a guard on the
+    # block sample time dt_j alone would let an axis of `inf` LAGS through. There is
     # one emitted array; these are its two failure modes, magnitude and size.
     k_last = 2 * ell if duplicate_boundary_lag else 2 * ell - 1
     # MAGNITUDE. The largest emitted lag is k_last * dt0_s * 2**(n_blocks-1). Bounded in
@@ -1362,11 +1705,11 @@ def multi_tau_lag_axis(dt0_s: float, channels_per_octave: int = 8,
         # ldexp(dt0, j), NOT dt0 * 2.0**j: the latter forms 2**j as an intermediate,
         # which OverflowErrors past j = 1023 even where the product dt0*2**j is
         # perfectly representable (dt0 = 25e-9, n_blocks = 1025 is exactly that case).
-        # Guarding that intermediate would have needed a second predicate naming a
-        # different quantity from the one the guard above states -- rule 12's gap. ldexp
-        # scales the exponent directly, so there is no intermediate left to overflow and
-        # the frexp guard above is sized to the only operation that remains. Exact for
-        # powers of two, so the duplicate-boundary bit-identity is unaffected.
+        # Guarding that intermediate would need a second predicate on a different
+        # quantity from the one the frexp guard above states. ldexp scales the exponent
+        # directly, so there is no intermediate left to overflow and the frexp guard
+        # above is sized to the only operation that remains. Exact for powers of two,
+        # so the duplicate-boundary bit-identity is unaffected.
         dt_j = math.ldexp(dt0_s, j)
         # Block 0 spans k = 1 ... k_last (the tau = 0 channel is dropped -- see the
         # docstring); every later block spans k = L ... k_last, which begins exactly
@@ -1388,588 +1731,6 @@ def multi_tau_lag_axis(dt0_s: float, channels_per_octave: int = 8,
     )
 
 
-def _schatzel_sd(tau: np.ndarray, sample_times: np.ndarray, gamma_bar: float,
-                 beta: float,
-                 mean_count_rate_cps: Optional[float] = None) -> np.ndarray:
-    """Relative per-channel SD of g2-1 from Schaetzel (1990) Eq. (49), ALL SIX groups.
-
-    Eq. (49) (printed p. 296) writes the variance of a photon-correlation estimate for
-    a single exponential as a prefactor `M_k^-1 beta^2` times six term groups. Four of
-    them depend only on the intercept beta, the decay per sample time
-    Gamma_k = gamma_bar * Delta_t_k, and the channel index k = tau_k / Delta_t_k. The
-    remaining two carry the mean counts per sample time n_bar -- the cross and
-    shot-noise contributions -- and sit inside the same braces:
-
-        + 2 beta^-1 n_bar^-1 [1 + e^(-4 Gamma_k k) + 2 beta e^(-2 Gamma_k k)]
-        + beta^-2 n_bar^-2 [1 + beta e^(-2 Gamma_k k)]
-
-    `mean_count_rate_cps=None` (the default) drops those two, which is the
-    infinite-count-rate CLASSICAL LIMIT that `_schatzel_classical_sd` exposes as its own
-    entry point. That function's docstring is the home for the shared approximations,
-    the citations, and how far the limit is from real data; this one is the computation
-    both go through, so the two forms cannot drift apart.
-
-    n_bar_k = mean_count_rate_cps * Delta_t_k -- mean counts per sample time, evaluated
-    per block, the multi-tau substitution of Biganzoli and Ferri (2018, p. 29381). The
-    run duration T still cancels with the shot groups present: it enters only through
-    the common 1/M_k = Delta_t_k / T prefactor, and neither new group carries an M of
-    its own. The return is therefore a RELATIVE shape in arbitrary units, exactly as in
-    the classical case -- only ratios between its entries mean anything.
-
-    The Theory-and-Equations-Guide, "The Noise on a Correlogram" carries the equation
-    for a reader who does not have this file.
-    """
-    dt = sample_times
-    gamma_dt = gamma_bar * dt
-    # Guarded on the COMPUTED product, not on gamma_bar or dt separately: coth(Gamma)
-    # is 1/tanh, so a Gamma that underflows to 0.0 divides by zero, and neither input
-    # alone can be blamed -- a small gamma_bar with a fine sample time is what gets
-    # there. The other tail is safe: a huge Gamma sends tanh to 1 and every
-    # exponential to 0.
-    if not (np.all(np.isfinite(gamma_dt)) and np.min(gamma_dt) > 0):
-        raise ValueError(
-            f"the Schaetzel noise model needs a positive finite decay-per-sample-time "
-            f"gamma_bar * Delta_t on every channel; the smallest is "
-            f"{float(np.min(gamma_dt))!r} for gamma_bar = {gamma_bar!r} s^-1. Check the "
-            f"population sizes and multitau_dt0_s."
-        )
-    k = tau / dt
-    coth_2g = 1.0 / np.tanh(2.0 * gamma_dt)
-    coth_g = 1.0 / np.tanh(gamma_dt)
-    e4 = np.exp(-4.0 * gamma_dt * k)
-    e2 = np.exp(-2.0 * gamma_dt * k)
-    braces = (
-        coth_2g
-        + e4 * (2.0 * k + coth_2g)
-        + 2.0 * beta * e4 * (-2.0 * k + coth_2g - 2.0 * coth_g)
-        + 4.0 * beta * e2 * coth_g
-    )
-    # 1/M_k = Delta_t_k / T, with the common 1/T dropped -- see the docstring.
-    if mean_count_rate_cps is None:
-        var = (beta * beta * dt) * braces
-    else:
-        # n_bar is COMPUTED from two inputs, so the guard is on it and on the variance
-        # it produces rather than on the count rate alone, and it is two-sided: a huge
-        # rate is harmless (the shot groups vanish, recovering the classical limit)
-        # while a tiny one sends 1/n_bar^2 to inf long before n_bar itself underflows
-        # to 0. Computing first and testing the result is what keeps the predicate and
-        # the operation the same expression. `nbar * nbar`, never `nbar ** 2`: on a
-        # Python float `**` RAISES OverflowError where `*` saturates to inf, which
-        # would beat the guard to the answer.
-        nbar = mean_count_rate_cps * dt
-        with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
-            braces = braces + (
-                (2.0 / (beta * nbar)) * (1.0 + e4 + 2.0 * beta * e2)
-                + (1.0 / (beta * beta * nbar * nbar)) * (1.0 + beta * e2)
-            )
-            var = (beta * beta * dt) * braces
-        if not (np.all(np.isfinite(nbar)) and np.min(nbar) > 0
-                and np.all(np.isfinite(var))):
-            raise ValueError(
-                f"mean_count_rate_cps = {mean_count_rate_cps!r} gives mean counts per "
-                f"sample time that the Schätzel variance's shot-noise terms cannot use "
-                f"(Theory-and-Equations-Guide §2.3): the smallest "
-                f"n_bar over the channels is {float(np.min(nbar))!r}, and the terms in "
-                f"1/n_bar and 1/n_bar^2 must stay finite on every channel. Use a "
-                f"realistic photon count rate (a real file's is tens to hundreds of kHz)."
-            )
-    # The third group is negative-going, so floating cancellation can leave a variance
-    # a few ulp below zero where the true value is ~0; clamping keeps that from
-    # becoming a nan SD. It is a rounding floor, not a physical one.
-    return np.sqrt(np.maximum(var, 0.0))
-
-
-def _schatzel_classical_sd(tau: np.ndarray, sample_times: np.ndarray,
-                           gamma_bar: float, beta: float) -> np.ndarray:
-    """Relative per-channel SD of g2-1 from Schaetzel (1990) Eq. (49), CLASSICAL LIMIT.
-
-    Eq. (49) (printed p. 296) gives the
-    variance of a photon-correlation estimate for a single exponential in six term
-    groups. The last two carry `n_bar^-1` and `n_bar^-2` -- the cross and shot-noise
-    contributions -- and vanish as the mean count rate goes to infinity. What is left
-    is the CLASSICAL group, which depends only on
-
-        beta          the intercept,
-        Gamma_k       = gamma_bar * Delta_t_k, the decay per sample time,
-        k             = tau_k / Delta_t_k, the channel index within its block,
-        M_k           = T / Delta_t_k, the number of products averaged,
-
-    all of which the generator already knows. Peters (1993, p. 152) reports, for one
-    latex sample (0.25 ms decay time, 300 kHz mean count rate, ALV-5000), that this
-    classical intensity noise "dominates in almost every correlation channel except the
-    first 32 channels, where photon noise still contributes significantly". On that run
-    the limit describes most of the axis; the channel count belongs to that sample and
-    count rate, not to axes in general. That the limit degrades at low count rate is this
-    program's own reading of the two dropped groups (see (4) below), not Peters'.
-
-    THE RUN DURATION T CANCELS, so this function does not take one. M_k enters only as
-    1/M_k = Delta_t_k / T, in which T is the same for every channel; the caller uses
-    the RELATIVE shape and sets the absolute scale itself, and a common factor divides
-    out of a ratio. (This was carried as an unverified assumption for a while -- it
-    holds, both algebraically here and numerically in
-    tests/test_utilities.py::test_schatzel_shape_is_independent_of_run_duration.) The
-    per-channel Delta_t_k survives, which is what makes the coarse blocks the noisy
-    ones.
-
-    TWO STATED APPROXIMATIONS. (1) Eq. (49) is derived for a SINGLE exponential; a
-    multimodal spectrum is fed in through its amplitude-weighted mean decay rate
-    gamma_bar, which is the generator's own ground truth rather than a fitted guess,
-    but it is still an effective-Gamma substitution. (2) Only the SHAPE is used --
-    the caller sets the absolute scale via noise_level (see
-    `generate_synthetic_correlogram`), because an absolute prediction would need a real
-    photon count rate and the acquisition's normalisation convention, neither of which
-    a generator can honestly supply. The return is
-    therefore in ARBITRARY UNITS -- only ratios between its entries mean anything.
-
-    (3) Eq. (49) is a CLOSED FORM derived for Gamma = Delta_t / tau_c << 1 (Biganzoli
-    and Ferri 2018, p. 29378). A multi-tau axis violates that in its coarsest blocks by
-    construction, which is where this shape is least trustworthy. Their Eq. (9) is the
-    exact-in-Gamma generalisation and the canonical replacement, implemented beside this
-    function as `_biganzoli_sd`; the generator offers that exact form as
-    noise_model='biganzoli_classical' / 'biganzoli_full' and keeps this closed form as
-    its 'schatzel_*' models. This closed form weights no real data: the nonlinear
-    cumulant's sourced weight evaluates the exact form, of which this is the Gamma << 1
-    limit -- kept as the generator's 'schatzel_*' models and as the limit oracle the
-    exact form is tested against, never as a user-selectable weighting.
-
-    (4) HOW WRONG THE CLASSICAL LIMIT IS, measured 2026-09-06 rather than left
-    qualitative. Dropping the two n_bar terms is not a small approximation over the
-    channels that carry fit weight: across the retained range this shape spans 1.9x
-    where real replicate groups span 2.5-22.6x (ALV) and 34-145x (Brookhaven). The
-    retained range IS the short-lag region, which is exactly where Peters (1993, p. 152)
-    says shot noise still matters, so the limit is at its worst precisely where the fit
-    looks. Scored as log10-RMS against the measured per-channel SD on the SIX scorable
-    ALV replicate groups, this shape reaches a median 0.180 where the full six-term
-    Eq. (49) reaches 0.101 -- and the sample-SD estimator's own noise floor at n = 10 is
-    0.107, so the full form is at the floor and this one is not. (The five Brookhaven
-    groups are n = 3, where the floor is 0.277 and the arms are 0.335 against 0.282:
-    same ordering, far less resolving power.) Those shot terms now EXIST, opt-in: they
-    take one new input, a photon count rate, which the ALV and Brookhaven headers
-    already carry, and `generate_synthetic_correlogram`'s `noise_model='schatzel_full'`
-    turns them on.
-    The Theory-and-Equations-Guide, "The Noise on a Correlogram" carries this limit
-    and its figures for the reader who does not have this file.
-
-    This function is the `mean_count_rate_cps=None` branch of `_schatzel_sd`, which
-    carries all six term groups. Both forms go through that one computation, so the
-    limit cannot drift from the equation it is a limit of.
-    """
-    return _schatzel_sd(tau, sample_times, gamma_bar, beta,
-                        mean_count_rate_cps=None)
-
-
-#: Above this decay per sample time Gamma_k, `_biganzoli_sd` evaluates Eq. (9) in its
-#: large-Gamma asymptotic form rather than directly: sinh^6(Gamma) leaves float near
-#: Gamma ~ 120, and past 30 every factor the asymptote drops is 1 to below float
-#: resolution (6 e^(-60) ~ 5e-26). Measured 2026-09-11 on k = 1..30, beta in {1, 0.8,
-#: 0.5}, classical and n_bar in {1, 0.1}, with and without a run duration: the two forms
-#: agree on the variance to 1.0e-15 just below the switch and 6.7e-16 just above it, and
-#: each to 8.9e-16 of Eq. (9) in 250-digit arithmetic (never above 7e-15 on 15..100).
-_BIGANZOLI_ASYMPTOTE_GAMMA = 30.0
-
-#: Below this Gamma, Eq. (10)'s chi0^2 is summed from its Taylor series rather than
-#: formed as written, whose cancellation costs ~eps / Gamma. Measured 2026-09-11 on
-#: [0.05, 0.2] against 60-digit arithmetic: the series to 2.2e-16, the closed form to
-#: 3.6e-15, the two within 3.4e-15 of each other on either side of the switch.
-_BIGANZOLI_CHI0_SERIES_GAMMA = 0.1
-#: chi0^2 = 2 * sum_{n >= 0} (-2 Gamma)^n / (n + 2)!, coefficients of Gamma^n.
-_BIGANZOLI_CHI0_SERIES = tuple(2.0 * (-2.0) ** n / math.factorial(n + 2)
-                               for n in range(14))
-
-#: How far from an integer, relative to it, a lag index k = tau / Delta_t is still that
-#: integer in `_biganzoli_sd`: the tolerance the Brookhaven parser matches a delay written
-#: as '%.9e' to (`parsers.brookhaven_dat._HS_DELAY_RTOL`). Why it is needed: near k = 1
-#: Eq. (9)'s S5 group grows as (k - 1) e^Gamma, so k = 1 + ulp moves the SD by -15 % at
-#: Gamma = 48 and k = 1 - ulp inflates it x153 at Gamma = 60.
-_BIGANZOLI_LAG_INDEX_RTOL = 1e-6
-
-
-class _Eq9Refused(ValueError):
-    """`_biganzoli_sd` refused its inputs, and on which: `cause` is the refusal's key
-    (`decay_per_sample_time`, `lag_index`, `run_duration`, `count_rate`, `channel_sd`),
-    the one a weight that falls back names (`cumulants._WEIGHT_CAUSES`), and the message
-    names the input to change. A `ValueError`, so a caller that catches one still does."""
-
-    def __init__(self, cause: str, message: str) -> None:
-        super().__init__(message)
-        self.cause = cause
-
-
-def _biganzoli_sd(tau: np.ndarray, sample_times: np.ndarray, gamma_bar: float,
-                  beta: float, mean_count_rate_cps: Optional[float] = None,
-                  duration_s: Optional[float] = None) -> np.ndarray:
-    """Relative per-channel SD of g2-1 from Biganzoli and Ferri (2018) Eq. (9), exact in Gamma.
-
-    The synthetic generator's two 'biganzoli_*' noise models draw through this same
-    function, so a planted correlogram's SD and a weight built from it are one
-    computation.
-
-    Eq. (9) with Eq. (10) (printed p. 29378) is the variance of a photon-correlation
-    estimate for a single exponential with triangular averaging carried to all orders,
-    so it holds for any decay per sample time Gamma = Delta_t / tau_c, not only
-    Gamma << 1. With k the lag index, M = T / Delta_t the number of sample times in the
-    run, n_bar the mean counts per sample time, and the shorthands
-    S_n = sinh^n(Gamma) / Gamma^n, E2 = e^(-2 Gamma k), E4 = e^(-4 Gamma k):
-
-        sigma^2(k) = beta^2 / (M - k) * {
-              2 S2 chi0^2 E4 + 4 beta S2 chi0^2 E2 + 8 beta S3 chi0 E4
-            + S4 [coth(2 Gamma) - 1 + 4 beta E2 (coth(Gamma) - 1)
-                  + E4 (a coth(2 Gamma) + c)]
-            + 4 beta S6 E4 (coth(Gamma) - 1) - 8 beta S5 E4 (k - 2 + coth(Gamma))
-            + chi0^4
-            + 2 beta^-1 n_bar^-1 [chi0^2 + S2 E2 (E2 + 2 beta chi0)
-                                  + 2 beta S3 E4 - 2 beta S4 E4]
-            + beta^-2 n_bar^-2 [1 + beta S2 E2] }
-
-    with, from Eq. (10), chi0^2 = (2 Gamma - 1 + e^(-2 Gamma)) / (2 Gamma^2),
-    a = 1 + 2 beta and c = 2k + 4 beta k - 2 - 8 beta + 4 beta chi0^2 - 16 beta chi0.
-    The same page states that Eq. (9) tends to Schaetzel (1990) Eq. (49), printed p. 296
-    (`_schatzel_sd`), as Gamma << 1; the sum converges at O(Gamma^2), though its term
-    groups do not map one to one onto Eq. (49)'s. The paper's own restatement of
-    Eq. (49), its printed Eq. (7), carries a misprint (-2 coth(2 Gamma) where Schaetzel
-    has -2 coth(Gamma)); the paper's Fig. 2 was computed with Schaetzel's form, so
-    Eq. (49) is the reference and Eq. (7) is not coded from.
-
-    THE RUN DURATION NO LONGER CANCELS. Eq. (9) replaces Eq. (49)'s 1/M by 1/(M - k),
-    the effective number of products at lag k (p. 29378), and on a channel of sample
-    time Delta_t_k that is Delta_t_k / (T - tau_k). The tau_k in it differs per channel,
-    so T drops out of the RELATIVE shape only when T >> tau_max. Given `duration_s`, the
-    prefactor is Delta_t_k / (T - tau_k); without one it is Delta_t_k, the T -> infinity
-    form with the common 1/T dropped, exactly the convention `_schatzel_sd` uses for its
-    1/M. Either way the return is a relative shape in arbitrary units. A lag at or past
-    the end of the run has no products and is refused, never returned as an infinite or
-    negative variance.
-
-    Per channel, Gamma_k = gamma_bar * Delta_t_k, k = tau_k / Delta_t_k and
-    n_bar_k = mean_count_rate_cps * Delta_t_k, with beta the same on every stage -- the
-    multi-tau substitution of Biganzoli and Ferri (2018, p. 29381). k enters Eq. (9) as
-    a whole lag index of at least 1 (tau_k = k Delta_t_k, their Eq. (2), p. 29376), which
-    a multi-tau axis satisfies, so a k within `_BIGANZOLI_LAG_INDEX_RTOL` of an integer --
-    the rounding a written delay carries -- is evaluated AT that integer. Any other k on a
-    channel with tau_k > 0 is REFUSED before anything is evaluated, naming the channel's
-    lag, sample time and index: off the integers the expression is not a variance (near
-    k = 1 its S5 group grows as (k - 1) e^Gamma, so a k below 1 can give an SD inflated
-    without limit, and one just above 1 a collapsed one, both finite and positive). A
-    sample time that does not divide its lag a whole number of times contradicts it. The
-    axis stand-in (`_channel_sample_times`) always gives a whole index, so only a stated
-    sample time can reach the refusal. A tau = 0 channel (k = 0 exactly) is evaluated as
-    it is. The estimator it describes
-    uses the symmetric normalization of their Eqs. (2)-(3) (p. 29376). That premise is
-    inherited from Eq. (49) and disclosed here, not chosen: no export records which
-    normalization the correlator applied.
-
-    CANONICAL-METHOD ANCHOR: the canonical form. Eq. (9) is the exact-in-Gamma variance
-    and supersedes Eq. (49) outside Gamma << 1. Three named practicality divergences,
-    each a limit or a rewriting of Eq. (9), none a different model:
-    (1) the CLASSICAL LIMIT when `mean_count_rate_cps` is None -- the two n_bar brackets
-        are dropped, as `_schatzel_sd` drops Eq. (49)'s;
-    (2) the T -> INFINITY FORM when `duration_s` is None -- 1/(M - k) taken as 1/M, the
-        common 1/T dropped;
-    (3) the LARGE-GAMMA ASYMPTOTIC BRANCH above `_BIGANZOLI_ASYMPTOTE_GAMMA`. Direct
-        evaluation leaves float range near Gamma ~ 120, where sinh^6(Gamma) overflows,
-        and a correlator's coarsest blocks reach past that on slow samples. Above the
-        switch every S_n is taken as e^(n Gamma) / (2 Gamma)^n and every coth as 1 plus
-        its leading exponential; the factors dropped are 1 to below float resolution
-        there. Each surviving exponential is merged with the E2 or E4 it multiplies into
-        one exp of an integer multiple of Gamma, and the classical braces are carried
-        scaled by Gamma^2, since they fall as chi0^4 ~ 1/Gamma^2 and the variance would
-        otherwise underflow past Gamma ~ 1e154 while the SD stays representable. The
-        switch sits at Gamma = 30; measured 2026-09-11, the two forms agree there with
-        each other and with Eq. (9) in 250-digit arithmetic to about 1e-15 relative on
-        the variance, on both sides (the constant's comment carries the figures).
-
-    Below `_BIGANZOLI_CHI0_SERIES_GAMMA`, chi0^2 is summed from its Taylor series,
-    1 - 2 Gamma / 3 + Gamma^2 / 3 - ..., because the closed form cancels to a relative
-    error ~ eps / Gamma and reaches zero or below near Gamma ~ 1e-16. Every coth - 1 is
-    formed as 2 / expm1(2 x), and k - 2 + coth(Gamma) as (k - 1) + (coth(Gamma) - 1), so
-    the k = 1 channel does not cancel.
-
-    Raises `_Eq9Refused`, a ValueError carrying the refusal's cause key, naming the input
-    to change, unless Gamma_k, n_bar_k (when a rate is given) and T - tau_k (when a
-    duration is given) are finite and positive on every channel, every channel with
-    tau_k > 0 has a whole lag index of at least 1, and the SD returned is finite and
-    positive on every channel.
-    """
-    tau, dt = np.broadcast_arrays(np.asarray(tau, dtype=float),
-                                  np.asarray(sample_times, dtype=float))
-    gamma_dt = gamma_bar * dt
-    # Guarded on the COMPUTED product, as in `_schatzel_sd`: an underflowed Gamma divides
-    # by zero in every coth, and no single input is to blame for the product.
-    if not (np.all(np.isfinite(gamma_dt)) and np.min(gamma_dt) > 0):
-        raise _Eq9Refused(
-            'decay_per_sample_time',
-            f"the Biganzoli-Ferri variance needs a positive finite decay-per-sample-time "
-            f"gamma_bar * Delta_t on every channel; the smallest is "
-            f"{float(np.min(gamma_dt))!r} for gamma_bar = {gamma_bar!r} s^-1."
-        )
-    # Eq. (9) is a function of an INTEGER lag index, and k = tau / Delta_t comes from two
-    # floats a file or a layout wrote: a k one rounding from an integer IS that integer.
-    # Snapped here, where k is formed, so no second predicate stands beside it (owner-
-    # ruled 2026-09-11, this comment its normative home).
-    with np.errstate(over='ignore', invalid='ignore'):
-        k = tau / dt
-        k_int, whole = _whole_lag_index(k)
-    k = np.where(whole, k_int, k)
-    # What the snap leaves off the integers is refused before anything is evaluated: Eq. (9)
-    # is written on tau_k = k Delta_t with k a whole number of at least 1, and off that
-    # premise the expression is not a variance. A tau = 0 channel (k = 0 exactly) is exempt
-    # and evaluated as it always was: whether Eq. (9) should weight a zero lag at all is a
-    # separate question this refusal does not settle.
-    off_index = (tau > 0) & ~whole
-    if np.any(off_index):
-        bad = int(np.argmax(off_index))
-        raise _Eq9Refused(
-            'lag_index',
-            f"The Biganzoli–Ferri variance is written on a whole lag index k = tau / "
-            f"Delta_t of at least 1 (Theory-and-Equations-Guide §3.2.9), and "
-            f"the channel at lag tau = {float(tau[bad])!r} s has sample time Delta_t = "
-            f"{float(dt[bad])!r} s, so k = {float(k[bad])!r}: the sample time contradicts "
-            f"its lag. Give each channel the sample time its correlator accumulated it over, "
-            f"which divides its lag a whole number of times."
-        )
-    if duration_s is None:
-        inv_products = dt
-    else:
-        # The guard names the prefactor the variance multiplies, not only T - tau_k: a
-        # positive but subnormal remainder still overflows dt / (T - tau_k).
-        with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
-            remaining = duration_s - tau
-            inv_products = dt / remaining
-        usable = (np.isfinite(remaining) & (remaining > 0)
-                  & np.isfinite(inv_products))
-        if not (math.isfinite(duration_s) and duration_s > 0 and np.all(usable)):
-            bad = int(np.argmin(usable))
-            raise _Eq9Refused(
-                'run_duration',
-                f"duration_s = {duration_s!r} s leaves no products at lag tau = "
-                f"{float(tau[bad])!r} s: the Biganzoli–Ferri variance's 1/(M - k) = "
-                f"Delta_t / (T - tau) needs a finite run duration longer than every lag "
-                f"(Theory-and-Equations-Guide §3.2.9). Give the measurement's run "
-                f"duration, or None for the T -> infinity form."
-            )
-    nbar = None if mean_count_rate_cps is None else mean_count_rate_cps * dt
-
-    asymptotic = gamma_dt > _BIGANZOLI_ASYMPTOTE_GAMMA
-    direct = ~asymptotic
-    root_braces = np.empty(gamma_dt.shape)
-    with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
-        if np.any(direct):
-            root_braces[direct] = np.sqrt(_biganzoli_direct_braces(
-                k[direct], gamma_dt[direct], beta,
-                None if nbar is None else nbar[direct]))
-        if np.any(asymptotic):
-            root_braces[asymptotic] = _biganzoli_asymptotic_root_braces(
-                k[asymptotic], gamma_dt[asymptotic], beta,
-                None if nbar is None else nbar[asymptotic])
-        # The square roots are taken apart so neither product can underflow on the way.
-        sd = beta * np.sqrt(inv_products) * root_braces
-
-    if nbar is not None:
-        # Two-sided, as in `_schatzel_sd`: a huge rate is harmless (the shot brackets
-        # vanish), a tiny one sends 1/n_bar^2 to inf long before n_bar underflows. The
-        # predicate names the shot terms themselves, which is what the message blames: an
-        # SD left non-finite by anything else (a negative beta) is the guard below's.
-        with np.errstate(over='ignore', divide='ignore'):
-            inv_nbar2 = 1.0 / (nbar * nbar)
-        if not (np.all(np.isfinite(nbar)) and np.min(nbar) > 0
-                and np.all(np.isfinite(inv_nbar2))):
-            raise _Eq9Refused(
-                'count_rate',
-                f"mean_count_rate_cps = {mean_count_rate_cps!r} gives mean counts per "
-                f"sample time that the Biganzoli–Ferri variance's shot-noise terms cannot "
-                f"use (Theory-and-Equations-Guide §3.2.9): the smallest "
-                f"n_bar over the channels is {float(np.min(nbar))!r}, and the terms in "
-                f"1/n_bar and 1/n_bar^2 must stay finite on every channel. Use a "
-                f"realistic photon count rate (a real file's is tens to hundreds of kHz)."
-            )
-    if not (np.all(np.isfinite(sd)) and np.min(sd) > 0):
-        bad = int(np.argmin(np.isfinite(sd) & (sd > 0)))
-        raise _Eq9Refused(
-            'channel_sd',
-            f"The Biganzoli–Ferri variance (Theory-and-Equations-Guide §3.2.8) gives no "
-            f"finite positive SD at lag tau = {float(tau[bad])!r} s "
-            f"(Gamma_k = {float(gamma_dt[bad])!r}, k = {float(k[bad])!r}) for "
-            f"gamma_bar = {gamma_bar!r} s^-1 and beta = {beta!r}. Check beta, the fitted "
-            f"intercept (0 < beta <= 1); that gamma_bar * Delta_t is not so small that "
-            f"1/Gamma_k overflows; and, with a count rate, that it is not so low that the "
-            f"1/n_bar^2 term overflows."
-        )
-    return sd
-
-
-def _whole_lag_index(k: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    """The nearest whole lag index to k, at least 1, and where k already is that index.
-
-    "Already is" means within `_BIGANZOLI_LAG_INDEX_RTOL` of it, relative -- the rounding a
-    written delay carries. One computation for the two sites that ask the question:
-    `_biganzoli_sd` snaps such a k onto the integer and refuses the rest, and
-    `_channel_sample_times` keeps the forward spacing wherever it already gives such a k.
-    k = 0 is not whole (its nearest index is 1), and a non-finite k never is.
-    """
-    k_int = np.maximum(np.round(k), 1.0)
-    return k_int, np.abs(k - k_int) <= _BIGANZOLI_LAG_INDEX_RTOL * k_int
-
-
-def _biganzoli_direct_braces(k: np.ndarray, gamma: np.ndarray, beta: float,
-                             nbar: Optional[np.ndarray]) -> np.ndarray:
-    """The braces of Eq. (9), evaluated as printed, for `_biganzoli_sd` below its switch.
-
-    `nbar=None` drops the two shot-noise brackets. The closed forms are rearranged only
-    where float would cancel; the docstring of `_biganzoli_sd` says which and why.
-    """
-    series = gamma < _BIGANZOLI_CHI0_SERIES_GAMMA
-    g_closed = np.maximum(gamma, _BIGANZOLI_CHI0_SERIES_GAMMA)
-    chi2 = np.where(
-        series,
-        np.polynomial.polynomial.polyval(gamma, _BIGANZOLI_CHI0_SERIES),
-        (2.0 * g_closed + np.expm1(-2.0 * g_closed)) / (2.0 * g_closed * g_closed))
-    chi = np.sqrt(chi2)
-    s1 = np.sinh(gamma) / gamma
-    s2 = s1 * s1
-    s3 = s2 * s1
-    s4 = s2 * s2
-    s5 = s4 * s1
-    s6 = s4 * s2
-    e2 = np.exp(-2.0 * gamma * k)
-    e4 = np.exp(-4.0 * gamma * k)
-    coth_g_m1 = 2.0 / np.expm1(2.0 * gamma)           # coth(Gamma) - 1
-    coth_2g_m1 = 2.0 / np.expm1(4.0 * gamma)          # coth(2 Gamma) - 1
-    a = 1.0 + 2.0 * beta
-    c = (2.0 * k + 4.0 * beta * k - 2.0 - 8.0 * beta
-         + 4.0 * beta * chi2 - 16.0 * beta * chi)
-    braces = (
-        2.0 * s2 * chi2 * e4
-        + 4.0 * beta * s2 * chi2 * e2
-        + 8.0 * beta * s3 * chi * e4
-        + s4 * (coth_2g_m1 + 4.0 * beta * e2 * coth_g_m1
-                + e4 * (a * (1.0 + coth_2g_m1) + c))
-        + 4.0 * beta * s6 * e4 * coth_g_m1
-        - 8.0 * beta * s5 * e4 * ((k - 1.0) + coth_g_m1)
-        + chi2 * chi2
-    )
-    if nbar is not None:
-        braces = braces + (
-            (2.0 / (beta * nbar)) * (chi2 + s2 * e2 * (e2 + 2.0 * beta * chi)
-                                     + 2.0 * beta * s3 * e4 - 2.0 * beta * s4 * e4)
-            + (1.0 / (beta * beta * nbar * nbar)) * (1.0 + beta * s2 * e2)
-        )
-    return braces
-
-
-def _biganzoli_asymptotic_root_braces(k: np.ndarray, gamma: np.ndarray, beta: float,
-                                      nbar: Optional[np.ndarray]) -> np.ndarray:
-    """Square root of Eq. (9)'s braces in the large-Gamma form, for `_biganzoli_sd`.
-
-    With u = 1/Gamma: S_n -> e^(n Gamma) u^n / 2^n, coth(Gamma) - 1 -> 2 e^(-2 Gamma),
-    coth(2 Gamma) - 1 -> 2 e^(-4 Gamma), coth(2 Gamma) -> 1 inside a coth(2 Gamma) + c,
-    and Gamma chi0^2 -> 1 - u/2. Every exponential is merged with the E2 or E4 it
-    multiplies. The classical braces are formed times Gamma^2 and square-rooted before
-    the 1/Gamma is put back; the shot-noise brackets, which do not fall with Gamma, are
-    added in quadrature unscaled. `nbar=None` drops them.
-    """
-    u = 1.0 / gamma
-    u2 = u * u
-    q = 1.0 - 0.5 * u                                  # Gamma * chi0^2
-    chi = np.sqrt(u * q)
-    x24 = np.exp((2.0 - 4.0 * k) * gamma)              # S2 E4 without its u^2 / 4
-    x22 = np.exp((2.0 - 2.0 * k) * gamma)              # S2 E2, S4 E2 (coth(Gamma) - 1)
-    x34 = np.exp((3.0 - 4.0 * k) * gamma)              # S3 E4, S5 E4 (coth(Gamma) - 1)
-    x44 = np.exp((4.0 - 4.0 * k) * gamma)              # S4 E4, S6 E4 (coth(Gamma) - 1)
-    km1 = k - 1.0
-    # (k - 1) S5 E4: zero on k = 1 exactly, where exp(Gamma) alone would overflow.
-    x54 = np.where(km1 == 0.0, 0.0, km1 * np.exp((5.0 - 4.0 * k) * gamma))
-    a = 1.0 + 2.0 * beta
-    c = (2.0 * k + 4.0 * beta * k - 2.0 - 8.0 * beta
-         + 4.0 * beta * u * q - 16.0 * beta * chi)
-    classical_scaled = (
-        0.5 * u * q * x24
-        + beta * u * q * x22
-        + beta * u * chi * x34
-        + 0.125 * u2
-        + 0.5 * beta * u2 * x22
-        + 0.0625 * u2 * (a + c) * x44
-        + 0.125 * beta * u2 * u2 * x44
-        - 0.25 * beta * u2 * u * (x54 + 2.0 * x34)
-        + q * q
-    )
-    root = np.sqrt(classical_scaled) * u
-    if nbar is None:
-        return root
-    shot = (
-        (2.0 / (beta * nbar)) * (u * q + 0.25 * u2 * (x24 + 2.0 * beta * chi * x22)
-                                 + 0.25 * beta * u2 * u * x34
-                                 - 0.125 * beta * u2 * u2 * x44)
-        + (1.0 / (beta * beta * nbar * nbar)) * (1.0 + 0.25 * beta * u2 * x22)
-    )
-    return np.hypot(root, np.sqrt(shot))
-
-
-#: How far from a half-integer, relative to it, a lag-to-spacing ratio still counts as that
-#: half-integer in `_channel_sample_times`, so a tie rounds up on every channel. The written
-#: precision measured on the committed delay axes (2026-09-14: ALV rounding to 7.7e-5,
-#: Brookhaven CSV ties to 9.2e-5, the Panta's to 1.5e-6). Its own constant, not
-#: `_BIGANZOLI_LAG_INDEX_RTOL`, which is about evaluating Eq. (9) AT an integer (owner-ruled
-#: 2026-09-14). Wider than needed is harmless: a ratio that near a tie has no preferred
-#: direction, and above k = 1 / (2 * this), where it covers every ratio, rounding up moves
-#: Delta_t by at most 1 / k.
-_SAMPLE_TIME_HALF_SNAP_RTOL = 1e-4
-
-
-def _channel_sample_times(tau: np.ndarray) -> np.ndarray:
-    """Per-channel sample time for an axis that does not carry one explicitly.
-
-    On a multi-tau axis Delta_t_k is a property of the block and comes from
-    `MultiTauAxis`; an axis that states none gets a stand-in read off its lags, which
-    Eq. (9) (`_biganzoli_sd`) then evaluates at the lag index k = tau_k / Delta_t_k. The
-    rule has two halves.
-
-    WHERE THE LAGS ARE WHOLE MULTIPLES, THE FORWARD SPACING. Each channel's step to the one
-    after it, the last channel borrowing the one before it, is kept wherever it already
-    gives a whole lag index (`_whole_lag_index`). That is the reading under which Schaetzel's printed
-    multi-tau layout (Sec. 3.2, p. 300; what `multi_tau_lag_axis` builds) comes back
-    exactly on every channel: block j spans the lags L*Delta_t_j ... (2L-1)*Delta_t_j, so
-    block j begins one fine step after block j-1 ends, at L*Delta_t_j = 2L*Delta_t_(j-1)
-    -- no lag is shared -- and that channel's forward step is its own block's sample time.
-    The backward spacing reads half of it there (owner-ruled 2026-09-08: follow the paper;
-    the engine's `analysis.dls._common.channel_sample_times` is the ruling's home).
-
-    ELSEWHERE, THE NEAREST SAMPLE TIME WITH A WHOLE LAG INDEX. On a plain log or linear
-    grid, or a real staircase whose written lags carry rounding or sit offset from their
-    block's multiples (most channels of every committed real axis), the forward spacing s_k
-    gives a fractional k, on which Eq. (9) is not a variance. There Delta_t_k =
-    tau_k / n_k, with n_k = tau_k / s_k rounded half up and at least 1: a lag shorter than
-    its spacing takes Delta_t_k = tau_k. A ratio within `_SAMPLE_TIME_HALF_SNAP_RTOL` of a
-    half-integer counts as that half-integer first, so a tie rounds up on every channel,
-    exact or carrying float noise either side; above k = 5000 that relative window covers
-    every ratio and the ratio simply rounds up. This is a stand-in with no source -- no
-    source evaluates the variance off the integers or says what sample time to use when
-    a file states none -- chosen so Eq. (9) stays on the premise it is written on, not as
-    a more accurate Delta_t (owner-ruled 2026-09-14; `channel_sample_times`'s docstring in
-    `analysis.dls._common` is the ruling's home).
-
-    A tau = 0 channel keeps its forward spacing, as does a channel whose ratio is not
-    finite. Only an infinite lag gets there, and the data model refuses one: on a strictly
-    increasing finite axis no step is zero (gradual underflow), and tau / step stays below
-    2^53. A one-channel axis returns Delta_t = tau (k = 1).
-    Used by the four per-channel noise models on non-staircase axes, and by the engine,
-    so a planted SD and the weight built from it are one computation.
-    """
-    tau = np.asarray(tau, dtype=float)
-    if tau.size < 2:
-        return tau.copy()
-    step = np.diff(tau)
-    spacing = np.concatenate((step, [step[-1]]))
-    with np.errstate(divide='ignore', over='ignore', invalid='ignore'):
-        ratio = tau / spacing
-        _nearest, whole = _whole_lag_index(ratio)
-        half = np.floor(ratio) + 0.5
-        tied = np.abs(ratio - half) <= _SAMPLE_TIME_HALF_SNAP_RTOL * half
-        n = np.maximum(np.floor(np.where(tied, half, ratio) + 0.5), 1.0)
-        rounded = tau / n
-    replace = (tau > 0) & np.isfinite(ratio) & ~whole
-    return np.where(replace, rounded, spacing)
-
-
 @dataclass
 class SyntheticPopulation:
     """One size population for a synthetic correlogram.
@@ -1977,7 +1738,8 @@ class SyntheticPopulation:
     Attributes
     ----------
     rh_nm : float
-        Median hydrodynamic radius of the population, in nm.
+        Median hydrodynamic radius of the population, in nm: the median of the
+        log-normal below, and the one size when spread_cv is 0.
     weight : float
         Relative scattering amplitude of this population -- its contribution to
         the field autocorrelation g1 (equivalently, to the scattered intensity).
@@ -1985,9 +1747,17 @@ class SyntheticPopulation:
         more strongly than small ones; specify the weights to reflect the
         intensity contribution you want to see in the correlogram.
     spread_cv : float
-        Coefficient of variation (sigma/median) of the size distribution within
-        this population, modeled as log-normal. 0.0 (default) means a perfectly
-        monodisperse population (a single exponential). 0.1 means a 10% spread.
+        Coefficient of variation, SD/mean, of the population's log-normal
+        distribution of Rh. Like `weight`, that distribution is of g1 AMPLITUDE --
+        each size's share of the scattered intensity as the correlogram carries it --
+        not a number or mass distribution, which differ from it by the steep size
+        dependence of each particle's scattering (`analysis.optical_model` converts
+        between them). The generator turns it into the log-space width exactly for
+        that definition, sigma_ln = sqrt(ln(1 + CV^2)), since a log-normal's SD/mean
+        is sqrt(exp(sigma_ln^2) - 1), and samples the distribution over +/-3 sigma_ln,
+        so the emitted spectrum's SD/mean sits slightly below CV (the cut tails).
+        0.0 (default) means a perfectly monodisperse population (a single
+        exponential). 0.1 means a 10% spread.
     """
     rh_nm: float
     weight: float
@@ -2003,20 +1773,21 @@ class SyntheticCorrelogramResult:
     (gammas, amps) pairs summed into `signal` -- so they hold for any population
     shape, and are never a closed form for one assumed distribution.
 
-    TWO THINGS THAT SENTENCE IS CAREFUL ABOUT, both of which have already bitten:
+    TWO THINGS THAT SENTENCE IS CAREFUL ABOUT:
 
     1. "the discretised spectrum", NOT the nominal distribution asked for. A
        `spread_cv` population is sampled on a grid truncated at +/-3 sigma_ln (~99.7 %
-       of the mass); that truncation is negligible at order 2 and not above it.
-       Measured against the analytic lognormal over spread_cv 0.05..0.5: mu2 off by
-       2.4..5.0 %, mu3 by 12..22 %, mu4 by 10..36 %, and kappa4 -- a difference of two
-       nearly-equal quantities, so the error is amplified -- by 47..410 %, including a
-       SIGN FLIP below spread_cv ~ 0.15. None of that makes these fields wrong: an
-       ideal cumulant fit of THIS curve recovers THESE numbers, which is exactly what
-       an oracle needs. It does mean they must not be checked against a closed form for
-       the nominal distribution. For a fixture whose moments must match a named
-       distribution to high order, plant it explicitly as zero-width populations --
-       `tests/test_utilities.py::_schulz_populations` is the worked example.
+       of the mass); that truncation is small at order 2 and not above it. Against
+       the analytic lognormal, over spread_cv 0.05..0.5 on the default 80-point grid,
+       mu2 is off by 2.4..5.5 %, mu3 by 12..22 %, mu4 by 10..36 %, and kappa4 -- a
+       difference of two nearly-equal quantities, so the error is amplified -- by
+       47..410 %, with a SIGN FLIP at spread_cv of about 0.1 and below. None of that
+       makes these fields wrong: an ideal cumulant fit of THIS curve recovers THESE
+       numbers, which is exactly what an oracle needs. It does mean they must not be
+       checked against a closed form for the nominal distribution. For a fixture whose
+       moments must match a named distribution to high order, plant that distribution
+       explicitly as a list of zero-width populations, one per size, with the
+       distribution's own weights.
     2. Only the first three are recoverable by ANY cumulant fit. The fourth order is
        ARM-SPECIFIC: a linear (`mailer2015` Eq. 12) fit's quartic coefficient gives
        kappa4 and never mu4; a nonlinear (Eq. 13) fit gives mu4 and never kappa4. Both
@@ -2058,9 +1829,8 @@ class SyntheticCorrelogramResult:
     d_eff_m2_s: float                  # effective diffusion coefficient
     rh_eff_nm: float                   # effective (apparent) hydrodynamic radius
 
-    # Multi-tau / per-channel-noise context. Defaulted so every existing caller and
-    # every existing constructed instance is unaffected; the first two are what a
-    # variance-weighting study reads back.
+    # Multi-tau / per-channel-noise context: the noise model and the per-channel sample
+    # times are what a variance-weighting study reads back.
     noise_model: str = 'constant'      # 'constant' | 'schatzel_classical' | 'schatzel_full'
     #                                    | 'biganzoli_classical' | 'biganzoli_full'
     sample_times_s: Optional[np.ndarray] = None    # per-channel Delta_t_k
@@ -2073,10 +1843,26 @@ class SyntheticCorrelogramResult:
     # the count rate the shot-noise terms consumed (None unless noise_model is one of
     # the full models), the run duration Eq. (9)'s 1/(M - k) consumed (None unless a
     # 'biganzoli_*' model was given one), and the lag-1 channel-to-channel correlation
-    # planted in the draw (0.0 = independent channels, the historical behaviour).
+    # planted in the draw (0.0 = independent channels).
     mean_count_rate_cps: Optional[float] = None
     duration_s: Optional[float] = None
     noise_correlation: float = 0.0
+
+
+def draw_seed() -> int:
+    """A fresh seed for a synthetic draw whose caller gave none. The builders record it on
+    their result, so an unseeded set says how to reproduce it rather than recording None."""
+    return int(np.random.SeedSequence().entropy % (1 << 63))
+
+
+def require_noise_level(noise_level: float, name: str = 'noise_level') -> None:
+    """Refuse a fractional noise level that is not a finite number >= 0 (ValueError),
+    naming it `name`. The one check the correlogram generators and the SLS-set builder
+    (`analysis.synthetic_dataset`) make. An intensity set drawn at a negative level would
+    hold the positive level's noise mirrored, draw for draw, and record the negative
+    number as its own."""
+    if not (math.isfinite(noise_level) and noise_level >= 0):
+        raise ValueError(f"{name} must be a finite number >= 0, got {noise_level!r}.")
 
 
 def generate_synthetic_correlogram(
@@ -2107,8 +1893,21 @@ def generate_synthetic_correlogram(
 ) -> SyntheticCorrelogramResult:
     """Generate an artificial DLS correlogram from specified size populations.
 
-    The physics mirrors a real measurement exactly, using the same q and
-    Stokes-Einstein functions as the analysis code:
+    The contract, channel by channel on the delay axis tau_k:
+
+        signal_k = F(beta * g1(tau_k)^2 + B) + sigma_k * e_k
+
+    where g1 is the amplitude-weighted sum of exponentials below, B is `baseline`,
+    and F maps the g2-1 scale onto `output_form` (unchanged for 'g2m1', 1 + x for
+    'g2'; 'g1' emits g1 itself and takes no B). sigma_k is `noise_level` times the
+    chosen `noise_model`'s per-channel SD shape divided by that shape's value on the
+    first channel, so sigma_0 = noise_level under every model (and every sigma_k is
+    noise_level under 'constant'). The e_k are unit-variance Gaussian draws,
+    independent per channel unless `noise_correlation` makes them an AR(1) in
+    channel index. The result carries the ground truth: the cumulants of the
+    discretized decay-rate spectrum the curve was built from.
+
+    The physics uses the same q and Stokes-Einstein functions as the analysis code:
 
         each size  ->  D = k_B T / (6 pi eta Rh)     (Stokes-Einstein)
                    ->  Gamma = D q^2                  (decay rate)
@@ -2130,45 +1929,29 @@ def generate_synthetic_correlogram(
     beta : float
         Coherence factor (intercept of g2-1 at tau=0). In (0, 1]. Default 0.8.
     noise_level : float
-        Standard deviation of Gaussian noise added to the output `signal`
-        column. 0.0 (default) gives a clean correlogram. A realistic value for
-        g2m1 data is around 0.002-0.01. The noise is applied on the scale of
-        the chosen output_form.
+        The SD of the Gaussian noise added to the output `signal` column, on the
+        scale of the chosen output_form: every channel's SD under
+        noise_model='constant', the FIRST channel's under the other models. 0.0
+        (default) gives a clean correlogram. A realistic value for g2m1 data is
+        around 0.002-0.01.
 
-        TWO WAYS THIS NOISE IS NOT WHAT AN INSTRUMENT PRODUCES, EACH NOW
-        OPT-IN -- the defaults still produce neither, so read both before
-        drawing a correctness conclusion from generated data. Both were measured
-        against the committed real replicate groups.
-
-        (1) The draws are INDEPENDENT PER CHANNEL unless `noise_correlation` is
-        set. Real correlogram noise is correlated between neighbouring lag
-        channels: measured lag-1 correlation is +0.27 to +0.43, against -0.019
-        for an independent draw. The bracket's two ends are two
-        different nuisance corrections and neither is a point estimate -- the
-        lower end removes per-run amplitude AND per-run decay-rate drift, which
-        also removes some real noise, and at n = 3 it over-corrects; the clean
-        ALV-only figure is +0.304. Correlated noise is the kind a regularized
-        fit absorbs: Peters (1993, ch. 3) measured distorted CONTIN
-        distributions on single real measurements against their mean (Figs.
-        3.14-3.19, printed pp. 165-168) and found that added synthetic photon
-        noise left "almost no visible difference" (p. 166; his Fig. 3.20,
-        p. 168). The effect on the smoothing-parameter selection itself is his
-        stated expectation, not a measurement: such algorithms "assume
-        independent normally distributed noise to ensure correct determination
-        of the optimum regularizer strength" (p. 174). At the default
-        `noise_correlation=0.0` this generator cannot exercise that failure mode
-        at all, and a validation run there runs under the one condition that
-        makes the pathology vanish.
-
-        (2) The per-channel SD SPAN is far too narrow over the channels that
-        carry fit weight unless `noise_model` is one of the full models: 1.9x for the
-        classical limit against 2.5-22.6x (ALV) and 34-145x (Brookhaven)
-        measured. The cause is the missing shot-noise terms -- see
-        `_schatzel_sd`, and `mean_count_rate_cps` for what turning them on buys.
-
-        The Theory-and-Equations-Guide, "The Noise on a Correlogram" states
-        both limits with their figures, for the reader who does not have this
-        file.
+        The defaults draw noise unlike an instrument's in two ways, each opt-in to
+        change, so read both before drawing a correctness conclusion from generated
+        data. (1) The draws are INDEPENDENT PER CHANNEL unless `noise_correlation` is
+        set, where real correlogram noise is correlated between neighbouring lag
+        channels. Correlated noise is the kind a regularized fit absorbs: Peters
+        (1993, ch. 3) measured distorted CONTIN distributions on single real
+        measurements against their mean (Figs. 3.14-3.19, printed pp. 165-168) and
+        found that added synthetic photon noise left "almost no visible difference"
+        (p. 166; his Fig. 3.20, p. 168). The effect on the smoothing-parameter
+        selection itself is his stated expectation, not a measurement: such
+        algorithms "assume independent normally distributed noise to ensure correct
+        determination of the optimum regularizer strength" (p. 174). At the default
+        `noise_correlation=0.0` this generator cannot exercise that failure mode at
+        all. (2) The per-channel SD SPAN is far too narrow over the channels that
+        carry fit weight unless `noise_model` is one of the full models, because the
+        shot-noise terms are missing (`mean_count_rate_cps`). The
+        Theory-and-Equations-Guide, "The Per-Channel Noise", states both limits.
     delay_min_s, delay_max_s : float
         Range of delay times, in seconds. Default 1e-7 s to 1 s spans the
         typical DLS window. IGNORED when grid='multitau', whose axis is set by the
@@ -2181,7 +1964,7 @@ def generate_synthetic_correlogram(
         quasi-logarithmic staircase a real correlator actually emits, built by
         `multi_tau_lag_axis` from the multitau_* parameters below. Every instrument
         this program supports emits a multi-tau axis, so 'multitau' is the realistic
-        choice; 'log' remains the default so existing callers are untouched.
+        choice.
     output_form : str
         'g2m1' (default): the column is g2(tau)-1.
         'g2'  : the column is g2(tau) = 1 + g2(tau)-1 (baseline 1, not subtracted).
@@ -2192,27 +1975,29 @@ def generate_synthetic_correlogram(
         Number of discrete sizes used to represent each polydisperse population
         (ignored for monodisperse populations). Default 80.
     seed : int, optional
-        Seed for the noise RNG, for reproducibility.
+        Seed for the noise RNG, for reproducibility. When omitted, a seed is drawn and
+        recorded on the result, so an unseeded correlogram can still be reproduced.
     noise_model : str
-        'constant' (default): one SD across every channel, the historical behaviour --
-        and a premise no correlator satisfies.
+        'constant' (default): one SD across every channel -- a premise no correlator
+        satisfies.
         'schatzel_classical': the SD varies channel by channel with the SHAPE of
         Schaetzel (1990) Eq. (49) in its classical (infinite-count-rate) limit, scaled
         so that `noise_level` is the SD of the FIRST channel. See
-        `_schatzel_classical_sd` for the formula, its two stated approximations, and
-        why only the shape is taken.
+        `analysis.dls.channel_noise._schatzel_classical_sd` for the formula, its two
+        stated approximations, and why only the shape is taken.
         'schatzel_full': the same shape with Eq. (49)'s two shot-noise term groups
         restored. It REQUIRES `mean_count_rate_cps` -- there is no honest default for a
         photon count rate -- and it is the arm that reproduces the per-channel SD span
         real files show; the models without '_full' refuse that argument. See
-        `_schatzel_sd`.
+        `analysis.dls.channel_noise._schatzel_sd`.
         'biganzoli_classical' / 'biganzoli_full': the per-channel SD with the SHAPE of
         Biganzoli and Ferri (2018) Eq. (9), printed p. 29378, which is exact in
         Gamma = Delta_t / tau_c where Eq. (49) is a closed form for Gamma << 1 -- the
         difference that matters in a multi-tau axis's coarsest blocks. Anchored on the
         first channel exactly as the Schaetzel models are, and evaluated by
-        `_biganzoli_sd`, the same function a fit weight built on Eq. (9) evaluates, so
-        the planted SD and such a weight are one computation. 'biganzoli_full' REQUIRES
+        `analysis.dls.channel_noise._biganzoli_sd`, the same function a fit weight
+        built on Eq. (9) evaluates, so the planted SD and such a weight are one
+        computation. 'biganzoli_full' REQUIRES
         `mean_count_rate_cps` as 'schatzel_full' does, and 'biganzoli_classical', its
         classical limit, refuses it. Both consume `duration_s`.
 
@@ -2224,18 +2009,18 @@ def generate_synthetic_correlogram(
         falling and rises only in the last stage, where the lag times become
         comparable with the measuring time and Eq. (9)'s 1/(M - k) factor grows
         (printed p. 29378): the upturn Biganzoli and Ferri (2018, printed p. 29382)
-        report, and absent when the run is long against the longest lag. Over a 22-octave ALV-like axis
-        it spans a factor of ~20. That span is RELATIVE -- the absolute scale is the
-        caller's noise_level -- so Peters' measured per-channel range is not a check
-        on it; what the sources corroborate is the shape, not the magnitude.
-        Weighting the accumulation count alone would instead ramp
-        monotonically by ~1400x and bury the longest lags in noise larger than the
-        signal.
+        report, and absent when the run is long against the longest lag. The span is
+        RELATIVE -- the absolute scale is the caller's noise_level -- so Peters'
+        measured per-channel range is not a check on it; what the sources corroborate
+        is the shape, not the magnitude. Weighting the accumulation count alone would
+        instead ramp monotonically and bury the longest lags in noise larger than the
+        signal (the Theory-and-Equations-Guide, "The Noise on a Correlogram", draws
+        the profiles).
 
         Under the two Schaetzel models the run duration does not appear: it is common
         to every channel and cancels out of the relative shape (see
-        `_schatzel_classical_sd`). Under the two exact models it does not cancel; see
-        `duration_s`.
+        `analysis.dls.channel_noise._schatzel_classical_sd`). Under the two exact
+        models it does not cancel; see `duration_s`.
 
         Orthogonal to `grid`: on a 'log' or 'linear' axis Delta_t_k is the axis
         stand-in `_channel_sample_times` gives, the nearest sample time with a whole lag
@@ -2258,10 +2043,9 @@ def generate_synthetic_correlogram(
         instrument baseline a real correlator leaves behind when its measured baseline
         does not equal its calculated one -- the condition the floating-baseline
         cumulant fit exists to absorb, and the one the KWW data-form decay criterion is
-        sensitive to. Named ``baseline`` (never ``offset``) to match the fixture it
-        replaces, ``tests/fixtures/synthetic_dls.py::monomodal``, and to stay clear of
-        ``build_count_rate_trace``'s ``offset_*`` family, which is a count-rate STEP on
-        a different builder.
+        sensitive to. Named ``baseline`` (never ``offset``) to stay clear of
+        ``analysis.synthetic_dataset.build_count_rate_trace``'s ``offset_*`` family,
+        which is a count-rate STEP on a different builder.
 
         Applied on the g2-1 scale BEFORE the output-form mapping, so ``'g2'`` carries it
         too (``1 + B + beta|g1|^2``). ``output_form='g1'`` with a non-zero baseline is
@@ -2280,27 +2064,22 @@ def generate_synthetic_correlogram(
         ``output_form='g1'``, and for the same reason: a knob the generator accepts and
         then does not use is a quiet no-op the caller has no way to notice.
 
-        What it buys: with a real file's vendor count rate the full model reproduces
-        that file's measured per-channel SD to within the sample-SD estimator's own
-        noise floor on every one of the twelve committed replicate groups -- seven
-        ALV angles at n = 10 and five Brookhaven fractions at n = 3, the dust-affected
-        ALV 44 degree run excluded by identity -- where the classical limit exceeds
-        that floor on seven of them -- four ALV angles and three Brookhaven fractions,
-        two of those by less than the floor estimator's own spread (measured
-        2026-09-07; the fidelity test in
-        `tests/test_utilities.py` is the record). Real files carry tens to hundreds of
-        kHz, and the shot terms dominate the span at the low end of that range.
+        What it buys: with the count rate of the file being imitated, the full models
+        restore the short-lag width of the per-channel SD span that real files show
+        and the classical limits lack. Real files carry tens to hundreds of kHz, and
+        the shot terms dominate the span at the low end of that range.
     noise_correlation : float
         Lag-1 correlation coefficient rho of the noise between neighbouring channels,
-        strictly inside (-1, 1). 0.0 (default) draws every channel independently,
-        exactly as before. A non-zero value draws a stationary AR(1) sequence in CHANNEL
-        INDEX with unit variance per channel, so the per-channel SD is untouched and
-        only the neighbour correlation moves; the planted value is echoed on the result.
+        strictly inside (-1, 1). 0.0 (default) draws every channel independently. A
+        non-zero value draws a stationary AR(1) sequence in CHANNEL INDEX with unit
+        variance per channel, so the per-channel SD is untouched and only the
+        neighbour correlation moves; the planted value is echoed on the result. A few
+        tenths is the size real replicate groups show (Theory-and-Equations-Guide,
+        "Correlated Noise").
 
         A FLAGGED CONVENIENCE SIMPLIFICATION, not the canonical model. An AR(1) in
-        channel index reproduces the measured lag-1 statistic (+0.27 to +0.43 on real
-        data; +0.30 is the clean ALV figure) and NOTHING ELSE about the covariance --
-        neither the multi-tau block structure nor the coherence-time correlation that
+        channel index reproduces the lag-1 statistic and NOTHING ELSE about the
+        covariance -- neither the multi-tau block structure nor the coherence-time correlation that
         reaches beyond one channel. The canonical alternative is the full covariance:
         Schaetzel (1990) Eq. (48), printed p. 296, generalised across multi-tau stages
         by Peters (1993, sec. 3.3.1, Eqs. 3.9 and 3.11), drawn through a Cholesky factor
@@ -2317,7 +2096,7 @@ def generate_synthetic_correlogram(
         the T -> infinity form. REFUSED with every other model, as
         ``mean_count_rate_cps`` is: Eq. (49)'s relative shape cancels T. A duration
         that the axis's lags reach or pass leaves a channel with no products and is
-        refused by `_biganzoli_sd`, naming ``duration_s``.
+        refused by `analysis.dls.channel_noise._biganzoli_sd`, naming ``duration_s``.
 
     Returns
     -------
@@ -2327,8 +2106,11 @@ def generate_synthetic_correlogram(
     ------
     ValueError
         On invalid inputs (empty populations, non-positive sizes/weights,
-        beta outside (0, 1], bad grid/output_form, delay_min >= delay_max,
-        n_points < 2).
+        beta outside (0, 1], bad grid/output_form/noise_model, delay_min >= delay_max,
+        n_points < 2); on a non-zero baseline with output_form='g1'; on a count rate,
+        correlation or duration the chosen noise model cannot use; on optics whose q^2
+        underflows or is not finite; and when the noise model's first-channel SD
+        shape is not a positive finite number.
     """
     pops = list(populations)
     if len(pops) == 0:
@@ -2345,8 +2127,7 @@ def generate_synthetic_correlogram(
                 f"population spread_cv must be a finite number >= 0, got {p.spread_cv!r}.")
     if not (0 < beta <= 1.0):
         raise ValueError(f"beta must be in (0, 1], got {beta!r}.")
-    if not (math.isfinite(noise_level) and noise_level >= 0):
-        raise ValueError(f"noise_level must be a finite number >= 0, got {noise_level!r}.")
+    require_noise_level(noise_level)
     if not (math.isfinite(delay_min_s) and delay_min_s > 0
             and math.isfinite(delay_max_s) and delay_max_s > delay_min_s):
         raise ValueError(
@@ -2383,7 +2164,7 @@ def generate_synthetic_correlogram(
             f"noise_model={noise_model!r} evaluates its equation's shot-noise terms, "
             f"which need a positive finite mean_count_rate_cps (counts per second); got "
             f"{mean_count_rate_cps!r}. There is no honest default for a photon count "
-            f"rate -- take it from the file you are imitating, or use noise_model="
+            f"rate — take it from the file you are imitating, or use noise_model="
             f"{noise_model.replace('_full', '_classical')!r}, its infinite-count-rate "
             f"limit."
         )
@@ -2412,7 +2193,7 @@ def generate_synthetic_correlogram(
             f"duration_s={duration_s!r} is consumed only by the exact-in-Gamma models "
             f"('biganzoli_classical', 'biganzoli_full'), so passing it with noise_model="
             f"{noise_model!r} would leave it unused: the Schätzel variance's relative "
-            f"shape cancels the run duration (Theory-and-Equations-Guide §2.3). Refused rather than silently ignored, exactly as "
+            f"shape cancels the run duration (Theory Guide §2.3). Refused rather than silently ignored, exactly as "
             f"mean_count_rate_cps is refused with a model that does not consume it."
         )
 
@@ -2429,7 +2210,7 @@ def generate_synthetic_correlogram(
     if not (math.isfinite(_q2) and _q2 > 0):
         raise ValueError(
             f"the scattering vector is unusable for these optics (q = {q!r} m^-1, so "
-            f"q^2 underflows or is not finite) -- check angle_deg={angle_deg!r}, "
+            f"q^2 underflows or is not finite) — check angle_deg={angle_deg!r}, "
             f"wavelength_nm={wavelength_nm!r}, "
             f"solvent_refractive_index={solvent_refractive_index!r}."
         )
@@ -2506,8 +2287,8 @@ def generate_synthetic_correlogram(
     else:  # 'g1'
         signal = g1.copy()
 
-    # Per-channel noise SD. 'constant' broadcasts one value (the historical
-    # behaviour); the two Schaetzel models take the per-channel SHAPE of Eq. (49) and
+    # Per-channel noise SD. 'constant' broadcasts one value; the two Schaetzel
+    # models take the per-channel SHAPE of Eq. (49) and
     # the two Biganzoli models that of Eq. (9) -- each its classical limit, or with the
     # shot-noise terms at the given count rate -- and all four rescale it so noise_level
     # remains the first channel's SD. See the docstring for what that models and, just
@@ -2533,6 +2314,8 @@ def generate_synthetic_correlogram(
         sigma = noise_level * (shape / shape[0])
     else:
         sigma = np.full(tau.shape, float(noise_level))
+    if seed is None:
+        seed = draw_seed()
     if noise_level > 0:
         rng = np.random.default_rng(seed)
         if noise_correlation != 0.0:
@@ -2562,9 +2345,9 @@ def generate_synthetic_correlogram(
     # planted distribution itself rather than from a Schulz closed form (`mailer2015`
     # Eq. 18), because the generator plants ARBITRARY populations and that closed form
     # holds only for a Schulz: an oracle built on it would be approximate exactly where
-    # the populations stop being Schulz-shaped. `tests/test_utilities.py` checks these
-    # sums AGAINST Eq. 18 on a deliberately Schulz-shaped case, which is the right way
-    # round -- the literature validates the computation, it does not define it.
+    # the populations stop being Schulz-shaped. On a deliberately Schulz-shaped set of
+    # populations these sums reproduce Eq. 18, which is the right way round -- the
+    # literature validates the computation, it does not define it.
     mu3 = float(np.sum(amps * (gammas - gamma_bar) ** 3))
     mu4 = float(np.sum(amps * (gammas - gamma_bar) ** 4))
     # `mu2 * mu2`, never `mu2 ** 2`: a Python-float `**` RAISES OverflowError on the

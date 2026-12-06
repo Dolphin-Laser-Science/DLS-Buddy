@@ -60,12 +60,12 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from core.data_models import KCPS_TO_CPS
 from core.notes import Note, render
 from parsers.base_parser import (
     BaseDLSParser,
     BaseTraceParser,
     DLSFilePreview,
-    KCPS_TO_CPS,
     TraceFilePreview,
     MalformedDataError,
     ParseError,

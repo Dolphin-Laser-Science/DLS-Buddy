@@ -69,7 +69,7 @@ EXTRACTED from the file (populated in each preview):
     - standard_rayleigh_ratio_file  from "Rayleigh Ratio of Calibration Liquid"
                               (informational only; analysis uses the program-
                                computed toluene value instead — Takahashi 2019
-                               at 532 nm / Sivokhin & Kazantsev 2021 at 660 nm)
+                               at 532 nm / Pike et al. 1975 at 632.8 nm)
     - standard_refractive_index  from "Refractive Index of Calibration Liquid"
     - sample_label            from "Sample ID"
 
@@ -94,6 +94,7 @@ Change history
 
 from __future__ import annotations
 
+import csv
 import math
 import os
 import re
@@ -101,6 +102,7 @@ from typing import Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
+from core.data_models import MG_PER_ML_TO_G_PER_ML
 from parsers.base_parser import (
     BaseSLSParser,
     MalformedDataError,
@@ -154,8 +156,6 @@ _SAMPLE_INTENSITY_KEY_RE = re.compile(
 _LIQUID_INTENSITY_KEY_RE = re.compile(
     r'^Liquid\s+Intensity\s*-\s*Angle\s+(\d+)\s*$', re.IGNORECASE)
 
-_MG_PER_ML_TO_G_PER_ML = 1.0e-3
-
 # Ceiling on a declared Angle/Concentration count -- see `_parse_count`.
 _MAX_DECLARED_COUNT = 10_000
 
@@ -177,8 +177,10 @@ def _read_rows(file_path: str) -> List[Tuple[str, str]]:
     """Read the file into a list of (key, value) string pairs.
 
     Each row is split on the FIRST comma only, because some values (notably
-    the Sample ID) contain commas and other punctuation. Rows that do not
-    contain a comma are skipped.
+    the Sample ID) contain commas and other punctuation. A value that opens
+    with a double quote is the vendor's quoted CSV field and is read as one
+    CSV field, which drops the quotes; an unquoted value is kept whole. Rows
+    that do not contain a comma are skipped.
 
     Raises
     ------
@@ -194,7 +196,13 @@ def _read_rows(file_path: str) -> List[Tuple[str, str]]:
         if _DELIMITER not in line:
             continue
         key, value = line.split(_DELIMITER, 1)   # split on first comma only
-        rows.append((key.strip(), value.strip()))
+        value = value.strip()
+        if value.startswith('"'):
+            try:
+                value = next(csv.reader([value], delimiter=_DELIMITER), [''])[0].strip()
+            except csv.Error:
+                pass    # a field csv cannot read (one past its size limit) stays whole
+        rows.append((key.strip(), value))
     return rows
 
 
@@ -231,10 +239,10 @@ def _bad_float_message(value: str, key: str, file_path: str) -> str:
             f"as a number.")
 
 
-# TWO THIN PAIRS, not one helper with an `exc_cls=` keyword, for a GATE reason rather than a
-# style one: `tests/test_parser_error_taxonomy.py` enumerates every `raise ParseError(...)`
-# in `parsers/` by AST, matching on the class NAME, so a `raise exc_cls(...)` is invisible
-# to it -- and a call site that forgot to pass the subclass would not turn it red.
+# TWO THIN PAIRS, not one helper with an `exc_cls=` keyword: each raise names its class
+# (`ParseError` or `MalformedDataError`) in its own source, so which side of the commit
+# point a site is on can be read, and checked, at the site; a `raise exc_cls(...)` hides
+# it, and a call site that forgot to pass the subclass would raise the wrong one silently.
 
 # WHICH ONE TO CALL. Everything ABOVE `parse`'s `--- format commit point ---` marker uses
 # the plain pair: reading `Number of Angles` IS the sniff, and a plain two-column SLS CSV
@@ -295,7 +303,7 @@ def _parse_count(value: str, key: str, file_path: str) -> int:
     bad one is a plain `ParseError`, the "not my format" verdict autodetect swallows.
 
     THREE tails, and they fail differently, which is why one helper owns all of them
-    instead of a predicate at each call site (rule 12):
+    instead of a predicate at each call site:
 
       * non-numeric  -> `_parse_float`'s ParseError, as before.
       * non-finite   -> `int(float('nan'))` raises ValueError and `int(float('inf'))`
@@ -495,7 +503,7 @@ class BrookhavenSLSParser(BaseSLSParser):
 
         # Calibration reference values (informational only; never used in
         # analysis, which uses the program-computed toluene value — Takahashi
-        # 2019 at 532 nm / Sivokhin & Kazantsev 2021 at 660 nm).
+        # 2019 at 532 nm / Pike et al. 1975 at 632.8 nm).
         cal_constant = _optional_float(metadata.get(_KEY_CAL_CONSTANT))
         standard_name = metadata.get(_KEY_CAL_LIQUID)
         standard_rayleigh = _optional_float(metadata.get(_KEY_RAYLEIGH_STANDARD))
@@ -525,7 +533,7 @@ class BrookhavenSLSParser(BaseSLSParser):
                     )
                 intensities[a_idx - 1] = intensity_grid[cell]
 
-            conc_g_per_mL = conc_table[c_idx] * _MG_PER_ML_TO_G_PER_ML
+            conc_g_per_mL = conc_table[c_idx] * MG_PER_ML_TO_G_PER_ML
 
             preview = SLSFilePreview(
                 source_file=abs_path,
@@ -578,11 +586,11 @@ class BrookhavenSLSScanParser(BaseSLSParser):
     blank was measured in the same run: the instrument's plain export -- a sample scan,
     a solvent scan, the toluene calibrant -- carries `Sample Intensity` rows alone. When
     the block is present the blank comes first (`concentration_g_per_mL = 0.0`, label
-    suffixed `(solvent blank)`), then the sample; `Workspace.regroup` routes a c = 0 SLS
-    series into the sample's solvent-reference slot, so one such file is enough to run
-    an excess-Rayleigh analysis once the user has confirmed the parameters. Without it
-    the single preview is the sample, referenced against whichever blank the sample
-    holds (a separately loaded solvent scan, or the one picked in the Data tab).
+    suffixed `(solvent blank)`), then the sample; the slot rule (`Workspace.attach_run`)
+    puts a c = 0 SLS series into the sample's solvent-reference slot, so one such file is
+    enough to run an excess-Rayleigh analysis once the user has confirmed the parameters.
+    Without it the single preview is the sample, referenced against whichever blank the
+    sample holds (a separately loaded solvent scan, or the one picked in the Data tab).
 
     What the file does NOT carry, and the user therefore supplies at the confirmation
     step -- two more than layout A:

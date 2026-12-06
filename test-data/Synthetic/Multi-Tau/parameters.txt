@@ -33,8 +33,8 @@ two and nothing else.
 GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
 -----------------------------------------------------------
   Solvent                 : water
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C (298.15 K)
   Wavelength              : 532 nm
 
@@ -53,8 +53,8 @@ GROUND TRUTH
                  while carrying fewer independent samples
 
 
-WHAT THE PAIR SHOWS (measured 2026-08-21 on these exact files; re-measured 2026-09-07)
---------------------------------------------------------------------------------------
+WHAT THE PAIR SHOWS (measured 2026-08-21; re-measured 2026-09-07 and 2026-11-07)
+--------------------------------------------------------------------------------
 The two files are the same physics. Whether they fit the same way depends on how the
 cumulant fit chooses its window, and this pair is where that was first measured.
 
@@ -73,10 +73,11 @@ cumulant fit chooses its window, and this pair is where that was first measured.
 
   Since the fit's retained range was made CONTIGUOUS (it ends at the first channel
   below the cutoff and never re-admits the tail) the blow-up is gone. Re-measured
-  2026-09-07 at the default cutoff, nonlinear arm, all reliable with no note:
-    multi-tau     Rh = 40.1 / 43.2 / 41.3 / 41.5 nm at 75 / 90 / 120 / 135 deg
-    uniform-log   Rh = 44.2 / 44.5 / 45.4 / 44.9 nm at the same angles
-  The multi-tau file still fits 4-11 % LOW where its uniform-log twin does not, and
+  2026-11-07 on the set drawn at the solvent library's water, at the default cutoff,
+  nonlinear arm, all reliable:
+    multi-tau     Rh = 43.0 / 44.5 / 43.8 / 44.2 nm at 75 / 90 / 120 / 135 deg
+    uniform-log   Rh = 44.9 / 44.9 / 45.5 / 44.9 nm at the same angles
+  The multi-tau file still fits 1-4 % LOW where its uniform-log twin does not, and
   that residual is what the pair measures now.
 
 Nothing here is a defect. The point is that this sensitivity was **unreachable from

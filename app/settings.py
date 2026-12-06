@@ -5,13 +5,14 @@ app/settings.py
 Global user preferences (the Settings module's data), as a framework-agnostic
 dataclass owned by the controller.
 
-The platform's locked rule is **seed, never override**: a setting is the *initial*
-value a module's per-run control starts at, and the per-run value the user actually
-chooses is what is applied and recorded in the result. A setting never silently
-multiplies or replaces a computed number. So every analysis-affecting field here is
-consumed as a default the GUI control is seeded with (or that a controller method
-falls back to when the caller passes None) — not as a hidden global. Appearance
-fields (theme) are the one exception: they are purely global presentation.
+The platform's rule (a locked decision, CLAUDE.md "Current state") is **seed, never
+override**: a setting is the *initial* value a module's per-run control starts at,
+and the per-run value the user actually chooses is what is applied and recorded in
+the result. A setting never silently multiplies or replaces a computed number. So
+every analysis-affecting field here is consumed as a default the GUI control is
+seeded with (or that a controller method falls back to when the caller passes None)
+— not as a hidden global. Appearance fields (theme) are the one exception: they are
+purely global presentation.
 
 Because the values live here, decoupled from where they are edited, moving a setting
 between modules later is a localized GUI change (relocate the widget, bind it to the
@@ -102,8 +103,8 @@ class SettingsState:
     #                                         default -- robust GCV at contin_gcv_gamma
     #                                         below), 'lcurve' (Hansen max-curvature
     #                                         corner), or 'ftest' (Provencher F-test)
-    contin_ftest_prob_reject: float = 0.5   # F-test probability-to-reject level
-    #                                         (Provencher default 0.5); higher -> smoother
+    contin_ftest_prob_reject: float = 0.5   # F-test probability-to-reject level (CONTIN's
+    #                                         default PLEVEL 0.5); higher -> smoother
     contin_gcv_gamma: float = 0.1           # robustness parameter of Lukas's robust GCV
     #                                         (RGCV), on (0, 1]: 0.1 (the default, the
     #                                         value its sources print) is robust GCV, the
@@ -111,6 +112,14 @@ class SettingsState:
     #                                         ruling and its sources are in fit_contin's
     #                                         docstring. Seeds the Distribution sub-tab's
     #                                         per-run control.
+    dls_rate_line: str = 'origin'           # the line of decay rates against q^2 D is
+    #                                         read from: 'origin' or 'free' (a free
+    #                                         intercept), core.data_models.RATE_LINES.
+    #                                         Seeds the switches the user has not set
+    #                                         (Gamma vs q^2, Mode Map, DDLS), each fit
+    #                                         of an unset Mode Map included; the
+    #                                         Cross-Sample builders' lines fit through
+    #                                         the origin. Other tokens are refused.
 
     # --- file loading ---
     brookhaven_dat_baseline: str = 'calculated'   # which baseline normalizes a Brookhaven
@@ -124,24 +133,31 @@ class SettingsState:
     # --- SLS defaults ---
     standard_geometry: str = 'VU'           # toluene Rayleigh geometry: VU / VV / VH
     guinier_qrg_max: float = 1.0            # the q*Rg validity limit every qRg verdict reads;
-    #                                         equals analysis.sls.QRG_MAX_VALID_DEFAULT (pinned
-    #                                         in tests/test_sls.py)
+    #                                         equals analysis.sls.QRG_MAX_VALID_DEFAULT, the
+    #                                         default the verdicts themselves take
+    shape_fit_noise_choice: str = 'combined'  # what an ellipsoid or core-shell fit of a set
+    #                                         with replicates reports: 'combined' (both
+    #                                         noise models, the default), 'replicates' or
+    #                                         'equal_relative' (one alone); one of
+    #                                         analysis.sls.SHAPE_NOISE_CHOICES. Seeds the
+    #                                         SLS tab's per-fit Noise model box.
 
     # --- solvent library ---
     default_solvent: str = 'water'          # preselects the Solvent Explorer combo
     #                                         (seed, not a physics override)
 
     # --- uncertainty (applies to every regression SE: SLS + DLS Gamma-q^2/kD) ---
-    se_estimator: str = 'hc3'               # 'hc3' (robust, default; never under-reports)
-    #                                         or 'ols' (classical s^2(X'X)^-1, opt-in for
-    #                                         comparability; can under-report). See the
+    se_estimator: str = 'hc3'               # 'hc3' (robust, default; reads wide on few
+    #                                         points) or 'ols' (classical s^2(X'X)^-1,
+    #                                         opt-in for comparability; reads narrow where
+    #                                         the noisier points sit at the ends). See the
     #                                         Theory-and-Equations-Guide, "The Estimator: HC3 Heteroscedasticity-Consistent Standard Errors".
 
     # NOTE: the synthetic-generator (β/noise/points) and intensity-trace (outlier k,
     # baseline, block-variance, ADF) defaults used to live here. They were moved into
     # their own tabs as plain session-only fields (Synthetic generator / Traces),
     # seeded each launch from in-module code constants, and the controller's trace
-    # methods fall back to the constants in app/controller.py. They are intentionally
+    # methods fall back to the constants in app/controller_traces.py. They are intentionally
     # no longer persisted settings.
 
     # --- result display (GUI-global; applies directly, not a seed) ---
@@ -158,7 +174,8 @@ class SettingsState:
     plot_palette: str = 'okabe_ito'         # 'okabe_ito' / 'tab10' / 'grayscale'
     plot_match_theme: bool = False          # theme the ON-SCREEN plot to the dark app
     #                                         theme (opt-in). Export ALWAYS stays white
-    #                                         regardless (locked; style guide R10.3).
+    #                                         regardless, so saved images are clean and
+    #                                         print the same (locked).
     # Plot-axis display units: {quantity: unit}. Empty = the human-scale defaults
     # from plotting.plots. Applied globally to the plots.
     plot_units: Dict[str, str] = field(default_factory=dict)

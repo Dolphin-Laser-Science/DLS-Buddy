@@ -152,7 +152,9 @@ class GenericTraceParser(BaseTraceParser):
     """
 
     def parse(self, file_path: str) -> List[GenericTraceFilePreview]:
-        raw_lines = read_text_lines(file_path, ('utf-8', 'latin-1'))
+        # UTF-8 first, dropping a leading byte-order mark (Excel's "CSV UTF-8" writes
+        # one); fall back to latin-1.
+        raw_lines = read_text_lines(file_path, ('utf-8-sig', 'latin-1'))
 
         lines = [l for l in raw_lines if l.strip()]
         if len(lines) < _MIN_ROWS:

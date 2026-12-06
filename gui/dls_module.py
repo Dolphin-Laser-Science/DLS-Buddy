@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from plotting.plots import display_factor as _disp_factor
 from gui.dls.region import _AnalysisRegion, _region_fit_kwargs, RegionCheckBox
+from gui.dls.rate_line import (RATE_LINE_LABELS, INTERCEPT_RELATIVE_LABEL, INTERCEPT_ROW_TIP,
+                               intercept_label, tip_intercept_row, RateLineChoice)
 from gui.dls.fits import (_CORR_METHODS, _DIST_METHODS, _FIT_METHODS,
                           _CORR_RESULT_KINDS, _corr_run_key, _FIT_SHORT_LABELS, _METHOD_LINESTYLE,
                           _fit_label, _failed_without_cause, _neutral_ink, draw_fit_residuals)

@@ -10,8 +10,8 @@ hand-copied loops (`MainWindow._autodetect`, shared by the DLS and SLS routes, a
 disagreed with each other about their sentinels. A remediation round taught one loop the
 new rule and left the others as they were, so a trace or SLS file with a bad column still
 reported as "unrecognised format" — the very defect the round existed to fix, standing one
-file over. Hoisting it here is the rule-10 remedy: a shared mechanism instead of N
-hand-added predicates.
+file over. Hoisting it here gives one shared mechanism instead of N hand-added
+predicates.
 
 It cannot live in `gui/main_window.py`, because `main_window` imports `utilities_module`
 and a helper there would be unreachable from the trace route — which is precisely the seam
@@ -21,8 +21,7 @@ the previous attempt stopped at.
 argument, and no parser class is named here. `Detection` deliberately carries **no** parser
 name: an earlier version had `parser_name` / `malformed_parser` fields that every path wrote
 and nothing read, and a name in scope is a name someone eventually branches on. They are
-gone until a message actually needs one; `test_loader_diagnostics.py` still pins that the
-GUI does not branch on parser identity, so re-adding one cannot go unnoticed.
+gone until a message actually needs one, and the GUI does not branch on parser identity.
 
 **A commit failure is RECORDED, not raised.** Re-raising inside the loop would make the
 load hostage to parser ORDER: a foreign file that happens to trip an earlier parser's
@@ -32,23 +31,21 @@ remove structurally than to pin. So the loop keeps going, and a later winner dis
 recorded error — which means a mis-classified raise site cannot make one parser's failure
 pre-empt another parser's success.
 
-**What it does NOT buy, corrected after the standard pass over-stated it.** An earlier
-version of this paragraph claimed a mis-classified site "can never lose a file". It can:
-every loader skips the generic fallback when `malformed` is set (deliberately — see
-`_finish_load`), so a commit point set one call too early turns "falls through and loads as
-a plain two-column table" into "not loaded, with a misleading report". The classification is
-therefore gated behaviourally, not merely argued. The gate is a SCAN, not a roster:
-`tests/fixtures/real_corpus.py` walks every committed file under `test-data/Real/` through
-the three autodetect lists (the generic fallbacks stay out by design), `test_parser_error_taxonomy.py` fails if any is diagnosed as malformed by a
-parser that does not own it, `test_parsers.py` pins the accepted set by identity, and
-`test_autodetect_orchestration.py` pins that a foreign plain file comes back with
-`malformed is None`. (An earlier version of this paragraph claimed the sweep while the test
-was a ten-file hand list -- the gap through which a whole refused sub-family shipped.)
-Those are the reason a per-parser review is enough; this loop's deferral is not.
+**What it does NOT buy.** A mis-classified site can lose a file: every loader skips the
+generic fallback when `malformed` is set (deliberately — see `_finish_load`), so a commit
+point set one call too early turns "falls through and loads as a plain two-column table"
+into "not loaded, with a misleading report". The classification is therefore held
+behaviourally, over every committed file under `test-data/Real/` walked through the three
+autodetect lists (the generic fallbacks stay out by design), rather than argued: no file is
+diagnosed as malformed by a parser that does not own it, each parser's accepted set is fixed
+by identity, and a foreign plain file comes back with `malformed is None`. That behaviour,
+held over the whole corpus, is the reason a per-parser review is enough; this loop's
+deferral is not.
 """
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -68,6 +65,9 @@ class Detection:
 
     previews: list = field(default_factory=list)
     malformed: Optional[MalformedDataError] = None
+    #: The operating system's message when it refused to let the file be read (a lock
+    #: another program holds, a permission), so no parser was asked; None otherwise.
+    read_refused: Optional[str] = None
 
     def reason(self, basename: str) -> str:
         """The `'<file>: <why>'` line for the malformed-file report. '' when there is none.
@@ -75,6 +75,11 @@ class Detection:
         Formatted here so the two loaders that render it cannot drift apart in wording.
         """
         return f'{basename}: {self.malformed}' if self.malformed is not None else ''
+
+    def refusal(self, basename: str) -> str:
+        """The `'<file>: <OS message>'` line for the refused-read report, formatted here
+        for the same reason as `reason`. '' when the read was not refused."""
+        return f'{basename}: {self.read_refused}' if self.read_refused is not None else ''
 
 
 def autodetect(path: str, parser_classes: Sequence[type], *,
@@ -92,17 +97,32 @@ def autodetect(path: str, parser_classes: Sequence[type], *,
     skip_missing_file
         Whether a parser's `FileNotFoundError` is skipped like a refusal (True) or
         propagates (False, the default). The trace route passes True
-        (`app/loading.py::detect_trace`); the DLS and SLS loaders keep the default. The
-        flag's two arms are pinned by `tests/test_autodetect.py`; each route's choice is
-        its own call.
+        (`app/loading.py::detect_trace`); the DLS and SLS loaders keep the default. Each
+        route's choice is its own call.
 
     Returns
     -------
     Detection
         `previews` non-empty on a match. Otherwise `malformed` carries the FIRST
         post-commit failure seen, if any -- see the module docstring on why it is recorded
-        rather than raised, and why "first" rather than "last".
+        rather than raised, and why "first" rather than "last". `read_refused` carries the
+        operating system's message when it refused the read probe, and then no parser was
+        asked.
+
+    The read probe. Before any parser, one byte is read, because a parser turns an OS
+    refusal (a lock another program holds, a permission) into a plain `ParseError`, and the
+    file would otherwise be reported as a format nothing matched. A missing file is left to
+    the parsers, so `skip_missing_file` keeps its meaning; a directory is not probed, since
+    opening one raises `PermissionError` on Windows without any read being refused.
     """
+    if not os.path.isdir(path):
+        try:
+            with open(path, 'rb') as handle:
+                handle.read(1)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return Detection([], read_refused=str(exc))
     first: Optional[MalformedDataError] = None
     for parser_cls in parser_classes:
         try:

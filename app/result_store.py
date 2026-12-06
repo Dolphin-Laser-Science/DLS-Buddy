@@ -8,13 +8,16 @@ candidate memos, and what the DLS sub-tabs draw of a run (its tab stamp, a super
 run, a refused run's failure line). Every removal goes through one of its methods, so the
 tables cannot drift out of step at a site that names only some of them. The controller
 binds each table to an attribute of its own (`Controller.results`, `_dls_run_sig`, ...)
-once, and never rebinds it, so every method here changes a table in place. Qt-free
+once, and never rebinds it, so every method here changes a table in place. Also the names
+of three Cross-Sample candidate kinds and ids: the single-angle ladder's, a form-factor
+fit's pair, and the one that marks a user's own stored Correlogram fit. Qt-free
 (invariant 5).
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, Hashable, Iterable, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Dict, Hashable, Iterable, Mapping, NamedTuple, Optional, Tuple
+from core.workspace import STORED_RUN_SUFFIX
 
 
 class ShownRun(NamedTuple):
@@ -38,9 +41,10 @@ class ResultStore:
 
     - `form_factor_run_sig`: the SLS run signature a stored form-factor fit ran under;
     - `dls_run_sig`: the stamp of a stored Γ-vs-q² or D-vs-c run, or of a Correlogram
-      cumulant fit;
-    - `distribution_stamps`: the never-reused version number of a stored CONTIN, NNLS or
-      lognormal fit.
+      cumulant fit, or the committed values of each run a stored mode map holds points of,
+      as a digest per run;
+    - `distribution_stamps`: `(version, signature)` of a stored CONTIN, NNLS or lognormal
+      fit: a never-reused version number and the inputs the fit read.
 
     - `tab_stamps`: `(result, sig, extras)`, the run the DLS sub-tab that ran a stored
       result landed (`record_shown`): that result, the signature the tab took at dispatch
@@ -77,7 +81,7 @@ class ResultStore:
         self.results: Dict[tuple, Any] = {}
         self.form_factor_run_sig: Dict[tuple, tuple] = {}
         self.dls_run_sig: Dict[tuple, tuple] = {}
-        self.distribution_stamps: Dict[tuple, int] = {}
+        self.distribution_stamps: Dict[tuple, tuple] = {}
         self.tab_stamps: Dict[tuple, tuple] = {}
         self.sls_candidate_cache: Dict[tuple, Any] = {}
         self.dls_candidate_cache: Dict[tuple, Any] = {}
@@ -254,3 +258,36 @@ class ResultStore:
         for key in [k for k in self.run_failures if k[0] in kinds]:
             del self.run_failures[key]
         self.run_failures.update(failures)
+
+
+# The candidate `kind` of a single-angle ladder fit (the fixed-angle Debye plot over a
+# concentration series). Spelled once: the Mw and A2 builders, the picker's grouping table
+# in gui/cross_module.py and the tests all name the same token.
+_LADDER_KIND = 'sls_ladder'
+
+
+def _form_factor_kinds(model: str) -> Tuple[str, str]:
+    """The two candidate kinds a form-factor fit of `model` mints, one stored fit between
+    them: its solutions' (`sls_ff_<model>`) and its across-shape value's
+    (`sls_ff_<model>_consensus`), in that order. Spelled once: the candidate builders, the
+    pick words, the picks a Run may leave unlisted, a Run's end of the reload's doubt and
+    the cleared value's reading all name the same pair."""
+    return (f'sls_ff_{model}', f'sls_ff_{model}_consensus')
+
+
+#: The suffix naming a tier-1 Rh candidate that is the user's OWN stored Correlogram
+#: cumulant fit, as `gamma_q2@run` names a stored Gamma-vs-q^2 run.
+_STORED_FIT_SUFFIX = STORED_RUN_SUFFIX
+
+
+def _stored_fit_source_id(item_id: str) -> str:
+    """The identity of the tier-1 candidate read from the user's own Correlogram fit of
+    `item_id`, told apart from the candidate re-derived at the Settings order (whose id
+    is the bare item_id) because the two are different fits: a change of the Settings
+    order invalidates a pick of the second and never of the first, which ran at the
+    Correlogram tab's own order box."""
+    return f'{item_id}{_STORED_FIT_SUFFIX}'
+
+
+def _is_stored_fit_source_id(source_id) -> bool:
+    return isinstance(source_id, str) and source_id.endswith(_STORED_FIT_SUFFIX)

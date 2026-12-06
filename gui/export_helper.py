@@ -44,6 +44,7 @@ from typing import Callable, List, Optional, Sequence, Tuple, Union
 from PySide6 import QtCore, QtWidgets
 
 from core.naming import measurement_name
+from gui.widgets import committed_run_value
 from exporting.filenames import (  # noqa: F401
     ExportMember, batch_export_names, sample_token, sanitize_component,
     suggested_name)
@@ -55,7 +56,8 @@ def sample_name_fields(controller, sample_id: Optional[str]):
     sample-independent export.
 
     Uses the verbatim-cased committed fields; when they are unavailable or all
-    blank (e.g. a manual `override-0007` sample with nothing committed), the
+    blank (e.g. a sample made by Move to new sample from a selection spanning samples,
+    `s0007`, with no identity committed), the
     sanitized sample id itself becomes the token — still unique, and routed
     through the same reserved-stem/length guards.
     """
@@ -93,8 +95,7 @@ def measurement_export_names(controller, sample_id: Optional[str],
         lm = ws.get(iid)
         members.append(ExportMember(
             iid, measurement_name(lm) if lm is not None else '',
-            lm.committed_params.get('angle_deg') if lm is not None else None,
-            method))
+            committed_run_value(controller, iid, 'angle_deg'), method))
     return batch_export_names(sample_name_fields(controller, sample_id), analysis,
                               members, ext)
 

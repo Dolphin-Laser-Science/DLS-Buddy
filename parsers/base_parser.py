@@ -16,10 +16,16 @@ The parser layer is a two-layer system:
         extract whatever they can find and return a ParsedFilePreview.
 
     Layer 2 — user confirmation:
-        The calling code (eventually the GUI, currently a utility function)
-        presents the preview to the user, fills in missing fields, lets the
-        user correct pre-filled values, and then calls preview.build() to
-        produce the final DLSMeasurement / SLSMeasurement / IntensityTrace.
+        The loader (app/loading.py, loaded_inputs_from_preview) copies a DLS
+        or SLS preview's values into the workspace's parameters for the new
+        measurement. The user reviews them on the Data tab, fills in what the
+        file did not carry, corrects what it got wrong and commits them, and
+        the DLSMeasurement / SLSMeasurement the analysis runs on is built from
+        the committed parameters (core/workspace.py, LoadedMeasurement.build).
+        A preview's own build() constructs its object straight from the
+        preview: it is the path a count-rate trace takes to its
+        IntensityTrace, and the direct path for a caller that uses a parser
+        on its own, as the parsers' docstring examples do.
 
 This separation means:
   - Adding a new instrument format requires writing one new parser subclass.
@@ -46,7 +52,6 @@ Unit conversion helpers
     convert_viscosity       convert viscosity from mPa.s or Pa.s to Pa.s
     convert_count_rate      convert a count rate from kcps/Mcps/Hz to cps
     convert_trace_times     convert trace elapsed times from ms/min/h to s
-    KCPS_TO_CPS             counts per second in one kcps (a kHz photon rate is the same)
 
 Shared text-file read
     read_text_lines         a text file's lines, line endings stripped, trying the
@@ -103,7 +108,9 @@ import numpy as np
 # We import the final data model classes so that preview.build() can
 # construct them. The parsers themselves never import analysis modules.
 from core.data_models import (
+    KCPS_TO_CPS,
     KELVIN_AT_ZERO_CELSIUS,
+    MG_PER_ML_TO_G_PER_ML,
     DLSMeasurement,
     IntensityTrace,
     SLSMeasurement,
@@ -133,7 +140,7 @@ _DELAY_TIME_FACTORS = {
 
 _CONCENTRATION_FACTORS = {
     'g/ml':  1.0,
-    'mg/ml': 1.0e-3,
+    'mg/ml': MG_PER_ML_TO_G_PER_ML,
 }
 
 _VISCOSITY_FACTORS = {
@@ -144,9 +151,6 @@ _VISCOSITY_FACTORS = {
     'mpas':  1.0e-3,
     'cp':    1.0e-3,   # centipoise; 1 cP = 1 mPa.s exactly
 }
-
-# Counts per second in one kcps; a kHz photon count rate is the same quantity.
-KCPS_TO_CPS = 1.0e3
 
 _COUNT_RATE_FACTORS = {
     'cps':      1.0,
@@ -442,7 +446,7 @@ class MalformedDataError(ParseError):
     every earlier statement has established that no other parser can claim the file (e.g.
     Brookhaven's `C(t)` header row -- once that is seen, a bad data row is malformed data,
     not "not mine"). Each parser marks that line with a `--- format commit point ---`
-    comment. `tests/test_parser_error_taxonomy.py` holds the classification.
+    comment.
 
     Subclassing rather than a flag on ParseError so that `except ParseError` at the
     boundaries that genuinely want both -- `.build()`, the Settings-driven baseline
@@ -539,8 +543,8 @@ def require_finite_data(
     Rejecting here converts that into a ParseError at load, which is what the parser
     boundary is for.
 
-    Deliberately shared rather than repeated per parser: with nine parsers, N hand-added
-    predicates is the shape that lets the tenth silently opt out (rule 10). Callers are
+    Deliberately shared rather than repeated per parser: N hand-added predicates is the
+    shape that lets the next parser silently opt out. Callers are
     the preview dataclasses' ``__post_init__`` and the shared converters, which together
     cover every route a numeric column takes into a preview.
 
@@ -563,7 +567,7 @@ def require_finite_data(
     raise MalformedDataError(
         f"{source}{field_name} must contain only finite numbers, but "
         f"{where.size} of {arr.size} value(s) are nan or inf: {shown}. "
-        f"The file is malformed at those positions -- a blank or non-numeric cell, "
+        f"The file is malformed at those positions — a blank or non-numeric cell, "
         f"or a value too large to represent."
     )
 
@@ -632,16 +636,12 @@ def carried_run_duration(vendor_duration_s: Optional[float],
     The test is on the LIVE lags, not the declared delay range. A layout whose channels
     run past the end of the acquisition is ordinary: those channels collect nothing,
     arrive as `g2 - 1 = -1` exactly, and every DLS fitter drops them before it fits
-    (`analysis.dls._common.live_channels`), so no lag past T ever reaches the weight;
-    that property is pinned over the committed corpus by
-    `tests/test_parsers.py::test_every_committed_brookhaven_dat_fills_its_run_duration_or_says_why`
-    rather than restated as a count here.
+    (`analysis.dls._common.live_channels`), so no lag past T ever reaches the weight.
 
     `live` is the caller's liveness mask, computed in whichever layer holds the data --
     a raw channel count above zero, or `g2 - 1 > -1` where a format ships that directly.
-    The two spellings are the same predicate (`g2 - 1 = (raw - B)/B` with `B > 0`), and
-    their agreement is asserted on the committed corpus in `tests/test_parsers.py` rather
-    than argued here.
+    The two spellings are the same predicate: `g2 - 1 = (raw - B)/B` with `B > 0`, so
+    `g2 - 1 > -1` exactly when `raw > 0`.
 
     The predicate is the quantifier "every live lag lies inside T", so a correlogram with
     no live channel at all satisfies it vacuously and T is carried. Such a file has no fit
@@ -712,7 +712,7 @@ def apply_data_form(
         # there is no operation to size a guard to. A |g2-1| plausibility ceiling would be
         # a statement about the CANONICAL
         # correlogram, which every parser produces directly -- guarding it here would cover
-        # one of six producers, which is rule 10's asymmetry in reverse. Its home is
+        # one producer and leave the rest unguarded. Its home is
         # DLSFilePreview/DLSMeasurement, and it opens its own thread at N = 0.
         return raw_col2.copy()
 
@@ -742,7 +742,7 @@ def apply_data_form(
                 f"dead correlogram: every such channel converts to exactly -1.0."
             )
         # ONE computation, so there is no second predicate that could be mis-sized
-        # against the operation it protects (rule 12's "prefer removing the gap").
+        # against the operation it protects: the gap is removed rather than policed.
         # Both saturation tails land OUTSIDE the band, which is what makes the single
         # ratio sufficient: B=1e300 over scale=1e-300 saturates to inf, and B=1e-300
         # over scale=1e300 underflows to 0.0 -- each rejected by the bound it exceeds.
@@ -753,7 +753,7 @@ def apply_data_form(
                 f"data's own scale (median magnitude {scale:.6g}), beyond the "
                 f"{BASELINE_SCALE_TOLERANCE:.0e}x tolerance either side. B is the "
                 f"long-time limit of that column, so a baseline this far from it is "
-                f"wrong by construction -- check the value and the column's units."
+                f"wrong by construction — check the value and the column's units."
             )
         return (raw_col2 - baseline_B) / baseline_B
 
@@ -767,8 +767,7 @@ def apply_data_form(
         if not (0 < beta <= 1.0):
             raise ParseError(
                 f"beta must be in the range (0, 1], got {beta!r}. "
-                f"The coherence factor is an instrument property, typically "
-                f"between 0.01 and 1.0."
+                "The coherence factor is an instrument property."
             )
         # The two guards above bound BETA; the operation below is equally sensitive to the
         # COLUMN's magnitude, whose two tails fail differently and only one of which
@@ -835,7 +834,7 @@ class DLSFilePreview:
 
     # The numeric columns require_finite_data() guards at construction. Declared as a
     # roster rather than checked inline so a generic scan can assert every preview
-    # publishes one (rule 11) -- a preview that grows a third column and forgets to list
+    # publishes one -- a preview that grows a third column and forgets to list
     # it here turns the drift guard red instead of quietly opting out.
     _DATA_ARRAY_FIELDS = ('delay_times_s', 'correlogram', 'sample_times_s')
 
@@ -847,7 +846,7 @@ class DLSFilePreview:
     sample_label: Optional[str] = None
     polymer_name: Optional[str] = None                  # REQUIRED
     solvent_name: Optional[str] = None                  # REQUIRED
-    concentration_g_per_mL: Optional[float] = None      # REQUIRED
+    concentration_g_per_mL: Optional[float] = None      # optional in DLSMeasurement
     temperature_K: Optional[float] = None               # REQUIRED
 
     # --- optics / geometry ---
@@ -890,20 +889,15 @@ class DLSFilePreview:
     # clause via warnings.warn (keep-both).
     notes: Tuple[Note, ...] = ()
 
+    # The fields marked REQUIRED above, in the order a refusal lists them: the ones
+    # DLSMeasurement cannot be built without.
+    _REQUIRED_FIELDS = ('delay_times_s', 'correlogram', 'polymer_name', 'solvent_name',
+                        'temperature_K', 'angle_deg', 'wavelength_nm',
+                        'solvent_refractive_index')
+
     def missing_required_fields(self) -> List[str]:
         """Return a list of required field names that are still None."""
-        required = {
-            'delay_times_s': self.delay_times_s,
-            'correlogram': self.correlogram,
-            'polymer_name': self.polymer_name,
-            'solvent_name': self.solvent_name,
-            'concentration_g_per_mL': self.concentration_g_per_mL,
-            'temperature_K': self.temperature_K,
-            'angle_deg': self.angle_deg,
-            'wavelength_nm': self.wavelength_nm,
-            'solvent_refractive_index': self.solvent_refractive_index,
-        }
-        return [name for name, value in required.items() if value is None]
+        return [name for name in self._REQUIRED_FIELDS if getattr(self, name) is None]
 
     def is_ready(self) -> bool:
         """True if all required fields are present and .build() can succeed."""
@@ -951,22 +945,17 @@ class DLSFilePreview:
             duration_s=self.duration_s,
             # Deliberately none: the vendor's mean count rate is an OFFER
             # (`vendor_mean_count_rate_cps`) that reaches the engine only through the
-            # user's commit, in `LoadedMeasurement.build()`. Named so the omission is
+            # user's commit, in `LoadedMeasurement.build(sample)`. Named so the omission is
             # visible at the one other place a DLSMeasurement is constructed.
             mean_count_rate_cps=None,
         )
 
     def __repr__(self) -> str:
-        filled = sum(
-            1 for v in [
-                self.delay_times_s, self.correlogram, self.polymer_name,
-                self.solvent_name, self.concentration_g_per_mL, self.temperature_K,
-                self.angle_deg, self.wavelength_nm, self.solvent_refractive_index,
-            ] if v is not None
-        )
+        n_required = len(self._REQUIRED_FIELDS)
+        filled = n_required - len(self.missing_required_fields())
         return (
             f"DLSFilePreview(source={self.source_file!r}, "
-            f"required_fields_filled={filled}/9, "
+            f"required_fields_filled={filled}/{n_required}, "
             f"ready={self.is_ready()})"
         )
 
@@ -994,8 +983,7 @@ class TraceFilePreview:
     # --- load-time notices ---
     # See DLSFilePreview.notes. Carried here for the same reason the finiteness roster is:
     # the three preview types are one family with three loaders, and wiring two of three is
-    # the shape that leaves the third silently opted out (rule 10) -- which is exactly what
-    # the reverted round did with the autodetect loops one file over.
+    # the shape that leaves the third silently opted out.
     notes: Tuple[Note, ...] = ()
 
     # See DLSFilePreview._DATA_ARRAY_FIELDS for why this roster is declared, not inline.
@@ -1058,7 +1046,7 @@ class SLSFilePreview:
     sample_label: Optional[str] = None
     polymer_name: Optional[str] = None                  # REQUIRED
     solvent_name: Optional[str] = None                  # REQUIRED
-    concentration_g_per_mL: Optional[float] = None      # REQUIRED
+    concentration_g_per_mL: Optional[float] = None      # optional in SLSMeasurement
     temperature_K: Optional[float] = None               # REQUIRED
 
     # --- optics ---
@@ -1089,18 +1077,13 @@ class SLSFilePreview:
         for name in self._DATA_ARRAY_FIELDS:
             require_finite_data(getattr(self, name), name, self.source_file)
 
+    # The fields marked REQUIRED above, in the order a refusal lists them: the ones
+    # SLSMeasurement cannot be built without.
+    _REQUIRED_FIELDS = ('angles_deg', 'intensities', 'polymer_name', 'solvent_name',
+                        'temperature_K', 'wavelength_nm', 'solvent_refractive_index')
+
     def missing_required_fields(self) -> List[str]:
-        required = {
-            'angles_deg': self.angles_deg,
-            'intensities': self.intensities,
-            'polymer_name': self.polymer_name,
-            'solvent_name': self.solvent_name,
-            'concentration_g_per_mL': self.concentration_g_per_mL,
-            'temperature_K': self.temperature_K,
-            'wavelength_nm': self.wavelength_nm,
-            'solvent_refractive_index': self.solvent_refractive_index,
-        }
-        return [name for name, value in required.items() if value is None]
+        return [name for name in self._REQUIRED_FIELDS if getattr(self, name) is None]
 
     def is_ready(self) -> bool:
         return len(self.missing_required_fields()) == 0
@@ -1133,17 +1116,12 @@ class SLSFilePreview:
         )
 
     def __repr__(self) -> str:
-        filled = sum(
-            1 for v in [
-                self.angles_deg, self.intensities, self.polymer_name,
-                self.solvent_name, self.concentration_g_per_mL, self.temperature_K,
-                self.wavelength_nm, self.solvent_refractive_index,
-            ] if v is not None
-        )
+        n_required = len(self._REQUIRED_FIELDS)
+        filled = n_required - len(self.missing_required_fields())
         return (
             f"SLSFilePreview(source={self.source_file!r}, "
             f"c={self.concentration_g_per_mL!r} g/mL, "
-            f"required_fields_filled={filled}/8, "
+            f"required_fields_filled={filled}/{n_required}, "
             f"ready={self.is_ready()})"
         )
 
@@ -1153,8 +1131,9 @@ def collect_parse_notes(previews, file_path: str, into: list) -> None:
 
     The load flow shows `into` in a single passive ⓘ box (`gui.widgets.show_parse_notes`,
     which renders each note's clause and its remedy), so this is the point where the three
-    loaders (DLS, SLS, trace) share one behaviour instead of three copies -- the same
-    rule-10 reasoning as `require_finite_data`. The note itself travels, never its words:
+    loaders (DLS, SLS, trace) share one behaviour instead of three copies, for the same
+    reason as `require_finite_data`: a shared body no loader can silently opt out of. The
+    note itself travels, never its words:
     the clause is the registry's and the remedy the GUI's.
 
     De-duplication is not cosmetic. A note describes the FILE, and a multi-record parser

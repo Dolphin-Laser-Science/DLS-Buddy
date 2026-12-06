@@ -14,16 +14,19 @@ concentration.
 HOW TO LOAD IT -- the fraction is NOT in the files
 --------------------------------------------------
 No vendor format carries a molecular-weight fraction and no parser reads one: it is a
-parameter you enter on the Data tab, so this set cannot ship it. Load both files, then at
-the confirmation step set
+parameter you enter on the Data tab, so this set cannot ship it. Load both files in one
+press, then at the confirmation step set
 
   SLS F1 - PVP (100k).csv   ->  Mw fraction = F1
   SLS F2 - PVP (1M).csv   ->  Mw fraction = F2
 
-leaving polymer (PVP), solvent (water) and
-temperature identical for both -- those three are what group a sample, so both ladders
-land in one. Entering a different polymer name for the second file instead is the mistake
-this set exists to make visible: it produces two samples and nothing to filter.
+and give their sample the solute name (PVP), solvent (water) and
+temperature. Files loaded in one press stay in one sample, so both ladders land in one;
+loading them in two presses instead is the mistake this set exists to make visible: it
+produces two samples and nothing to filter until one is merged into the other.
+
+Then press Update before loading any other SLS file in water. A later press makes a
+sample of its own unless its files state the solute, solvent, temperature and wavelength.
 
 
 SLS CALIBRATION (SLS tab calibration panel)
@@ -32,8 +35,8 @@ SLS CALIBRATION (SLS tab calibration panel)
 
 WITHOUT it the run is uncalibrated, and the program is right to withhold: Mw and A2 come
 back on an arbitrary scale with `mw_reliable = False`, and only Rg survives (the unknown
-scale cancels out of a slope/intercept ratio). Measured 2026-09-03 with no calibration
-entered: Mw reads 3.15e14 and 3.17e15, i.e. the truth below divided by k_c. Enter the
+scale cancels out of a slope/intercept ratio). Measured 2026-11-07 with no calibration
+entered: Mw reads 3.16e14 and 3.19e15, i.e. the truth below divided by k_c. Enter the
 calibration and both fractions return the table.
 
 
@@ -46,7 +49,7 @@ GROUND TRUTH
   Concentrations   0, 0.3, 0.6, 1, 1.5 mg/mL
                    (the 0.0 is each fraction's OWN solvent blank -- two blanks at one
                    concentration, which is the collision this shape produces)
-  Solvent          water, n = 1.33, 0.89 cP
+  Solvent          water, n = 1.33481, 0.89061 cP
   Temperature      25.0 C (298.15 K)
   Wavelength       532 nm
   dn/dc            0.135 mL/g

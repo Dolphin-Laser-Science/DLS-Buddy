@@ -65,18 +65,19 @@ Change history
 
 from __future__ import annotations
 
+import csv
 import os
 import warnings
 from typing import List, Tuple
 
 import numpy as np
 
+from core.data_models import KCPS_TO_CPS
 from core.notes import Note, render
 from parsers.base_parser import (
     BaseDLSParser,
     BaseTraceParser,
     DLSFilePreview,
-    KCPS_TO_CPS,
     MalformedDataError,
     ParseError,
     TraceFilePreview,
@@ -166,13 +167,18 @@ def _extract_label(raw_line: str) -> str:
     """Extract the sample label from the first row of a Brookhaven CSV.
 
     Brookhaven appends one or more trailing comma fields to the label row
-    (e.g. 'Sample Name,,'). Strip those out and return the label text only.
+    (e.g. 'Sample Name,,'), and writes a name that holds a comma as one quoted
+    field (e.g. '"PS (900k, c3) in Toluene",'). The row is read
+    as CSV, so the quoted name stays whole and loses its quotes, and the first
+    non-empty field is returned stripped.
 
     Returns an empty string if the line is blank or only commas.
     """
-    # Split on comma, take the first non-empty segment
-    parts = [p.strip() for p in raw_line.split(_DELIMITER)]
-    non_empty = [p for p in parts if p]
+    try:
+        fields = next(csv.reader([raw_line], delimiter=_DELIMITER), [])
+    except csv.Error:
+        fields = raw_line.split(_DELIMITER)    # a row csv cannot read: split as plain text
+    non_empty = [f.strip() for f in fields if f.strip()]
     return non_empty[0] if non_empty else ''
 
 

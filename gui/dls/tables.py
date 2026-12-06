@@ -111,10 +111,9 @@ def _reset_vtable(table) -> None:
 
 
 _HIGHER_MOMENT_TOOLTIP = (
-    'Fitted parameter, not a measured moment: at best (nonlinear method, broad sample) its '
-    'uncertainty is comparable to its own value, and on the linear method or below '
-    'PDI ≈ 0.3 it is noise — a 0 is the fit\'s bound, not a measurement. Use it to compare '
-    'fits, not to characterize the sample; see the Theory-and-Equations-Guide §3.2.6.')
+    'Fitted parameter, not a measured moment. At best (Nonlinear method, broad sample) its '
+    'uncertainty is comparable to its own value. See the Theory Guide §3.2.6 and '
+    'Manual §8.2.2.')
 
 
 # Row-LABEL tooltips of the results table, keyed by the row's label so a reordering of

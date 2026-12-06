@@ -17,23 +17,22 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple
 
 import numpy as np
 
-from core.data_models import DLSMeasurement
+from core.data_models import (DLSMeasurement, finite_positive, polarization_state,
+                              require_rate_line, round_temperature_for_identity)
 from core.notes import Note, RefusedInputs
 from physics.constants import (scattering_vector_q_m, stokes_einstein_diffusion_coefficient,
                                stokes_einstein_rh)
 from analysis import uncertainty as unc
-# The exact-in-Gamma noise model (Biganzoli & Ferri 2018 Eq. (9)) and the axis-derived
-# sample time live with the synthetic generator and are IMPORTED here, not
-# re-implemented: the engine's residual weight and the generator's noise draw must be
-# one computation, so a planted draw is an oracle for the weight built from it -- exact
-# on every channel of the multi-tau builder's layout (the paper's;
-# `channel_sample_times` has the rule).
-from analysis.utilities import (  # noqa: F401
-    _biganzoli_sd, _channel_sample_times, _schatzel_sd)
+# The axis-derived sample time lives with the noise models in `channel_noise`, which
+# the synthetic generator imports too, and is IMPORTED here, not re-implemented: the
+# engine's residual weight and the generator's noise draw must be one computation, so
+# a planted draw is an oracle for the weight built from it -- exact on every channel
+# of the multi-tau builder's layout (the paper's; `channel_sample_times` has the rule).
+from analysis.dls.channel_noise import _channel_sample_times
 
 
 def _measurement_q_m(measurement: DLSMeasurement) -> float:
@@ -53,6 +52,52 @@ def _no_viscosity_note(about: Tuple[str, ...] = ('rh_nm',)) -> Note:
     return Note('no_viscosity', about)
 
 
+def _usable_input(value) -> bool:
+    """Whether `value` is a usable Stokes-Einstein input (a temperature, a viscosity or a
+    diffusion coefficient): finite and above zero (`core.data_models.finite_positive`, the
+    one test of a reported value), the values `physics.constants.stokes_einstein_rh`
+    accepts. Every guard on a radius and every note naming a missing input here read it, so
+    a radius is never withheld on one test and its cause named on another."""
+    return bool(finite_positive(value))
+
+
+def size_range_applies(measurement) -> bool:
+    """Whether a fit of `measurement` is judged against the technique's size range: False
+    exactly for a run whose analyzer geometry selects the depolarized state, 'VH' by
+    `core.data_models.polarization_state`, the one mapping. A VV run, a VU or untagged run
+    (the unpolarized class) and an object that carries no `analyzer_geometry` are judged.
+
+    The depolarized correlation function decays at q^2 D + 6 Theta, its rate carrying the
+    rotation with the translation (Berne & Pecora 2000, Eq. 7.3.18, p. 122), so the
+    Stokes-Einstein radius read from a VH rate is no size, and the size range says nothing
+    about it on either tail: neither the ceiling's flag nor the floor's flag is raised on
+    it (`cumulants.size_range_check`, `cumulants.CUMULANT_MIN_RH_NM`). That consequence is
+    derived here from that equation; no source states a size range for a VH rate. Nor is a
+    sub-floor VH rate flagged as a possible short-lag artifact: recognising one is the
+    user's, and dropping the leading channels it sits in removes it (`apply_tau_window`). A
+    VH fit keeps every other verdict, the lag window's first among them, and its Rh is
+    still the Stokes-Einstein value of its rate.
+
+    The one reading of that rule for the fits of one run (the cumulant's two arms, the
+    single, double and stretched exponentials) and the pooled size checks (Γ vs q², D vs
+    c, the mode family): each calls this, or `size_range_applies_to_state` where it holds
+    the run's state already. The distribution fits' peaks do not read it yet:
+    `distributions.find_distribution_peaks` still judges a VH run's peak against both
+    tails.
+
+    Inputs not prescribed by the source: the rule itself, derived from Eq. 7.3.18 as above;
+    and a run's polarization, read from its analyzer-geometry tag, which is the user's."""
+    return size_range_applies_to_state(
+        polarization_state(getattr(measurement, 'analyzer_geometry', None)))
+
+
+def size_range_applies_to_state(state: Optional[str]) -> bool:
+    """`size_range_applies` for a run whose polarization state is already read
+    (`core.data_models.polarization_state`: 'VV', 'VH' or None), as a mode point holds
+    its run's: False exactly for 'VH'."""
+    return state != 'VH'
+
+
 def _require_viscosity(measurement: DLSMeasurement) -> float:
     """Return the measurement viscosity (Pa.s), or raise if it is missing.
 
@@ -64,12 +109,80 @@ def _require_viscosity(measurement: DLSMeasurement) -> float:
     if measurement.viscosity_Pa_s is None:
         raise RefusedInputs(
             (_no_viscosity_note(),),
-            "This measurement has no viscosity, which is required to compute a "
-            "hydrodynamic radius (Rh). Set viscosity_Pa_s on the measurement, or "
+            "This run has no viscosity, which is required to compute a "
+            "hydrodynamic radius (Rh). Set viscosity_Pa_s on the run, or "
             "use the decay rate / diffusion coefficient outputs, which do not "
             "need viscosity."
         )
     return measurement.viscosity_Pa_s
+
+
+class PooledViscosity(NamedTuple):
+    """The Stokes-Einstein inputs of a pooled line (`pooled_stokes_einstein_inputs`): the
+    temperature and viscosity it turns its D into a radius with, the indices of the runs
+    it was handed that carry no usable viscosity (`without`), and the fields whose values
+    differ among the runs that do (`differs`, in the `pooled_runs_differ` row's field
+    words). A result carrying one reads `without` against the measurements that result was
+    handed, in their order."""
+    temperature_K: Optional[float]
+    viscosity_Pa_s: Optional[float]
+    without: Tuple[int, ...] = ()
+    differs: Tuple[str, ...] = ()
+
+
+def pooled_stokes_einstein_inputs(measurements) -> PooledViscosity:
+    """The temperature and viscosity a pooled line's Stokes-Einstein reads, from the runs in
+    the order they are handed: both from one run, since a viscosity is a property at its
+    temperature, the first carrying a usable temperature and a usable viscosity
+    (`_usable_input`: finite and above zero, the values Stokes-Einstein takes), else the
+    first carrying a usable viscosity. One rule for every pooled line: each hands
+    it only the runs whose rate enters its fit (Gamma vs q^2 and D vs c their usable
+    points, DDLS its entered runs, a mode family its picked points' runs), so a dropped run
+    never sets the scale; a run without a viscosity stays in the line, since its decay rate
+    and D need none, and is listed in `without`, which the pooled result carries as its
+    `pooled_viscosity`.
+
+    `differs` names the fields that differ among the runs carrying a usable viscosity:
+    'viscosity', compared exactly, and 'temperature', compared by the sample's identity
+    bucket (`round_temperature_for_identity`). With no such run the viscosity is None and
+    the temperature the first run's (None for no run), so a line reports no radius and its
+    `no_viscosity` precondition. A DLSMeasurement always carries a usable temperature and
+    a run's committed params may not: a line whose returned temperature is not usable
+    reports no radius either, and its `no_temperature` precondition. `measurements` holds
+    anything carrying `temperature_K`
+    and `viscosity_Pa_s`: a DLSMeasurement, or a run's committed params read the same
+    way."""
+    runs = list(measurements)
+    eta_carriers = [i for i, m in enumerate(runs) if _usable_input(m.viscosity_Pa_s)]
+    full = [i for i in eta_carriers if _usable_input(runs[i].temperature_K)]
+    carriers = full or eta_carriers
+    without = tuple(i for i in range(len(runs)) if i not in eta_carriers)
+    if not carriers:
+        return PooledViscosity(runs[0].temperature_K if runs else None, None, without)
+    first = runs[carriers[0]]
+    buckets = {None if runs[i].temperature_K is None
+               else round_temperature_for_identity(runs[i].temperature_K)
+               for i in eta_carriers}
+    differs = tuple(field for field, n in (
+        ('temperature', len(buckets)),
+        ('viscosity', len({float(runs[i].viscosity_Pa_s) for i in eta_carriers}))) if n > 1)
+    return PooledViscosity(first.temperature_K, first.viscosity_Pa_s, without, differs)
+
+
+def _runs_differ_notes(pooled: Optional[PooledViscosity], about: Tuple[str, ...],
+                       radius: float) -> Tuple[Note, ...]:
+    """The `pooled_runs_differ` record of each field `pooled.differs` names, with the value
+    the line used, about the line's radius `about`, whose value is `radius`: one home for
+    every pooled line's mint, as `_no_viscosity_note` is for the blank radius. () when
+    `pooled` is None, and when `radius` is not finite: Stokes-Einstein then used no value,
+    and "is used" would name something that did not happen."""
+    if pooled is None or not math.isfinite(radius):
+        return ()
+    return tuple(Note('pooled_runs_differ', about,
+                      {'field': field, 'value': value, 'unit': unit})
+                 for field, value, unit in (('temperature', pooled.temperature_K, 'K'),
+                                            ('viscosity', pooled.viscosity_Pa_s, 'Pa·s'))
+                 if field in pooled.differs)
 
 
 class _WeightNotFormed(ValueError):
@@ -98,8 +211,8 @@ _ISO_RETAINED_RANGE_DECAY_FACTOR = 50.0
 # comes from, and how far it is ISO's rather than ours, are in _decay_completeness_check.
 #
 # Written as its ISO relation, not as the literal 1.96, so the relationship is what the code
-# asserts (the CUMULANT_MAX_RH_NM == 1e4/2 precedent): [G2(tau) - A] goes as
-# |g1|^2 = exp(-2 Gamma tau), so "reach 1/50 of the initial amplitude" is 2 G dt >= ln(50).
+# asserts: [G2(tau) - A] goes as |g1|^2 = exp(-2 Gamma tau), so "reach 1/50 of the
+# initial amplitude" is 2 Gamma dtau >= ln(50).
 MIN_DECAY_COMPLETENESS = math.log(_ISO_RETAINED_RANGE_DECAY_FACTOR) / 2.0
 
 
@@ -107,33 +220,139 @@ MIN_DECAY_COMPLETENESS = math.log(_ISO_RETAINED_RANGE_DECAY_FACTOR) / 2.0
 # rate: the retained range must reach 1/50 of its initial amplitude. One constant behind
 # both, so the two arms cannot drift to different standards -- the rate form assumes an
 # exponential decay law, the data form assumes nothing, and it is one sentence either way.
-# Xu (2000) p. 241 gives an independent, stricter version; measured on the committed Pairs
-# census the two select the SAME cells, so nothing rests on choosing between them. See
+# Xu (2000) p. 241 gives an independent, stricter version; this program uses ISO's. See
 # `_lowest_observed_acf_ratio` and the Theory guide for both, and for Xu's other half --
 # a first lag too long to catch the fastest motion, deliberately out of scope here.
 MAX_RETAINED_ACF_RATIO = 1.0 / _ISO_RETAINED_RANGE_DECAY_FACTOR
 
 
-# The tolerances of the through-origin verdict two fits share -- Gamma vs q^2 across
-# angles, and one picked mode family: `is_diffusive` is R^2 >= DIFFUSIVE_R2_MIN AND
-# |intercept|/mean(Gamma) <= DIFFUSIVE_INTERCEPT_REL_MAX, so translational diffusion
-# (Gamma = D q^2, a line through the origin) means the same thing on both surfaces.
-# General statistical criteria per invariant 4 -- nothing instrument-, solvent- or
-# polymer-specific -- and overridable per call: each fit takes them as parameters and
-# echoes what it used onto its result.
-DIFFUSIVE_R2_MIN = 0.98
-DIFFUSIVE_INTERCEPT_REL_MAX = 0.1
+
+class RateLine(NamedTuple):
+    """One line of decay rates against q^2 (`fit_rate_line`). `d_m2_s` and `d_se` are the
+    slope `line` selects and its ±; `intercept_s_inv`, `intercept_se`, `r_squared` and
+    `intercept_relative` (the intercept over the mean rate) are the free-intercept line's
+    in either position. `preconditions` are the notes that fail a radius read from D,
+    `records` how the free line was obtained. `d_se_absent` and `intercept_se_absent` say
+    why each ± is None: the key of `core.notes.NO_PM_REASONS` the fit that withheld it
+    gave, '' where it is reported, where no fit was made (a free line not fitted), or where
+    the fit gave one that the rescale carried past the float range, which
+    `core.notes.no_pm_notes` names as a value that is not finite. `n` is the points the line
+    reported as D is fitted to, the count its ± rests on (`core.notes.se_basis`); 0 where no
+    fit was made."""
+    line: str
+    d_m2_s: float
+    d_se: Optional[float]
+    intercept_s_inv: float
+    intercept_se: Optional[float]
+    r_squared: float
+    intercept_relative: float
+    preconditions: Tuple[Note, ...]
+    records: Tuple[Note, ...]
+    d_se_absent: str = ''
+    intercept_se_absent: str = ''
+    n: int = 0
 
 
-def _not_diffusive_note(r_squared: float, intercept_relative: float) -> Note:
-    """The `not_diffusive` precondition note a through-origin line carries when its
-    `is_diffusive` verdict goes False on the criteria above: the fitted R^2 and relative
-    intercept the verdict read, about the verdict and the slope and size read from the
-    line (a Gamma not linear through the origin makes them apparent). One home for every
-    line that judges it. A line that was never fitted (fewer than two usable angles)
-    carries `too_few_points` instead, never this."""
-    return Note('not_diffusive', ('is_diffusive', 'd_m2_s', 'rh_nm', 'd_se', 'rh_se'),
-                {'r2': float(r_squared), 'rel': float(intercept_relative)})
+#: The values a result reports from the free line in both positions of the switch: its
+#: intercept, R² and the intercept over the mean rate, which a note about the values a
+#: line's points move names beside D and Rh (an average beside its sources).
+FREE_LINE_VALUES: Tuple[str, ...] = ('intercept_s_inv', 'r_squared', 'intercept_relative')
+#: The same with the intercept's ±: every field a note about the rates the line rests on
+#: names (a point verdict), and the free line's own record (`fit_rate_line`).
+FREE_LINE_FIELDS: Tuple[str, ...] = (*FREE_LINE_VALUES, 'intercept_se')
+
+
+def fit_rate_line(q2_m2, gamma_s_inv, line: str = 'origin',
+                  estimator: str = 'hc3') -> RateLine:
+    """The slope D of decay rates against q^2, and the free-intercept line beside it.
+
+    "The slope of this plot gives the coefficient of self-diffusion" (Berne & Pecora 2000,
+    Eq. 5.4.15, p. 60), and for translational diffusion the rates "should fall on a
+    straight line with slope D and zero intercept" (Russo 2021 Ch. 12, p. 472). `line` names the
+    slope reported as D: 'origin' fits Gamma = D q^2 (`unc.through_origin_fit`),
+    'free' fits Gamma = D q^2 + b, the form of the fit Russo 2021 prints on that page. The
+    free line is fitted in both positions, for its intercept, R^2 and intercept over the
+    mean rate: a linear fit over the whole q range that "leads to a significant deviation
+    from the zero intercept" indicates "the presence of additional relaxation processes"
+    (Schärtl 2007 p. 134). The program names no cause and holds no threshold on them.
+
+    The free line is `unc.linear_fit` on u = q^2 / max(q^2), carried back by the exact
+    rescale (derived here): the slope and its ± over max(q^2); the intercept, its ± and R^2
+    as fitted, since a linear rescale of the abscissa leaves the residuals unchanged. It
+    is the reparameterization the q^2 + q^4 form of `modes.fit_mode_family` fits on; on the
+    raw abscissa, about 1e14 m^-2, the solver truncates the intercept column. Every ± is
+    the standard error `estimator` gives as the fit returns it (`unc.se_or_none`), None
+    where the fit returns none or the rescale leaves it no finite number, and why the fit
+    returns none is that fit's own word for the coefficient (`RateLine.d_se_absent`,
+    `intercept_se_absent`), never re-derived here. A
+    free line whose coefficients are not finite, or that the solver fitted on less than its
+    full design, is not reported: NaN values, no ±, and a `free_line_not_fitted` record
+    naming which, never another slope in its place.
+
+    The selected D enters a radius only when it is finite and above zero, the one
+    predicate of both positions; a D that is not names its failure as a precondition
+    (`d_not_finite`, `d_nonpositive`), about D and the radius read from it.
+
+    Inputs not prescribed by the source: 'free' as the slope reported as D, which Russo
+    2021 p. 472 prints only as a worked example beside the line through the origin; the
+    abscissa u = q^2 / max(q^2) the free line is fitted on (derived here, an exact linear
+    rescale); the points unweighted, as the fit Russo prints them, no source read stating
+    a weight; and the ± estimator, the toolkit's HC3 unless the caller names OLS.
+
+    Raises ValueError for a `line` not in `RATE_LINES`."""
+    require_rate_line(line)
+    q2 = np.asarray(q2_m2, dtype=float)
+    gamma = np.asarray(gamma_s_inv, dtype=float)
+    nan = float('nan')
+    free_d, free_d_se = nan, None
+    intercept, intercept_se, r2, rel = nan, None, nan, nan
+    free_d_absent = intercept_absent = ''
+    free_n = 0
+    reason = None
+    s = float(np.max(q2))
+    if not math.isfinite(s):
+        reason = 'coefficients not finite'
+    elif not s > 0:
+        reason = 'rank-deficient design'
+    else:
+        lf = unc.linear_fit(q2 / s, gamma, estimator)
+        if not (math.isfinite(lf.slope) and math.isfinite(lf.intercept)):
+            reason = 'coefficients not finite'
+        elif lf.rank_deficient:
+            reason = 'rank-deficient design'
+        else:
+            # The exact rescale back to q^2: Gamma = alpha u + b with u = q^2 / s gives
+            # D = alpha / s, its ± over s; the intercept, its ± and R^2 are unchanged.
+            slope_se = unc.se_or_none(lf.slope_se)
+            free_d = float(lf.slope) / s
+            free_d_se = None if slope_se is None else unc.se_or_none(slope_se / s)
+            intercept = float(lf.intercept)
+            intercept_se = unc.se_or_none(lf.intercept_se)
+            free_d_absent, intercept_absent = lf.slope_se_absent, lf.intercept_se_absent
+            free_n = int(lf.n)
+            r2 = lf.r_squared
+            gbar = float(np.mean(gamma))
+            rel = intercept / gbar if (math.isfinite(gbar) and gbar != 0) else nan
+    records: Tuple[Note, ...] = ()
+    if reason is not None:
+        about = FREE_LINE_FIELDS
+        if line == 'free':
+            about += ('d_m2_s', 'd_se', 'rh_nm', 'rh_se')
+        records = (Note('free_line_not_fitted', about, {'reason': reason}),)
+    if line == 'origin':
+        origin = unc.through_origin_fit(q2, gamma, estimator)
+        d, d_se = float(origin.slope), unc.se_or_none(origin.slope_se)
+        d_absent, n = origin.slope_se_absent, int(origin.n)
+    else:
+        d, d_se, d_absent, n = free_d, free_d_se, free_d_absent, free_n
+    if not math.isfinite(d):
+        preconditions: Tuple[Note, ...] = (Note('d_not_finite', ('d_m2_s', 'rh_nm')),)
+    elif not d > 0:
+        preconditions = (Note('d_nonpositive', ('d_m2_s', 'rh_nm'), {'d': d, 'limit': 0.0}),)
+    else:
+        preconditions = ()
+    return RateLine(line, d, d_se, intercept, intercept_se, r2, rel, preconditions, records,
+                    d_absent, intercept_absent, n)
 
 
 def _lowest_observed_acf_ratio(g2m1) -> float:
@@ -141,23 +360,16 @@ def _lowest_observed_acf_ratio(g2m1) -> float:
 
     ISO 22412 A.1.2 asks for "at least ONE value smaller than [G2(tau_1) - A]/50" -- a
     minimum over the retained range, not the value at the end. That distinction is the whole
-    behaviour of this helper, and reading it as the last point instead was measured wrong:
-    a healthy correlogram's tail is noise scattered about zero, so whichever channel happens
-    to land last can sit back above the threshold long after the decay finished. On the
-    committed Pairs census the last-point reading flagged 35 of 168 KWW fits across 14 of 21
-    samples -- including 10 nm gold and Dextran(488k), which plainly decayed -- while the
-    minimum flags 8 of 168, all of them the one aggregating sample, at every angle, with no
-    healthy sample touched. The faithful reading is also the robust one.
-
-    It is likewise threshold-insensitive where the last-point reading was not: ISO's 1/50
-    and Xu's stricter 0.005 (Xu 2000 p. 241) select the SAME eight cells, so the criterion
-    does not rest on picking between two sources' numbers.
+    behaviour of this helper. A healthy correlogram's tail is noise scattered about zero, so
+    whichever channel happens to land last can sit back above the threshold long after the
+    decay finished; the minimum does not have that failure, so the faithful reading is also
+    the robust one. Xu (2000) p. 241 prints a stricter threshold, 0.005, for the same test.
 
     Model-free by construction, which is why the KWW arm uses it: it asks the correlogram
     rather than a fitted decay law, so no per-model algebra enters and a model that absorbs
     an undecayed mode into a SHAPE parameter cannot hide it (a stretched exponential does
-    exactly that -- on sample 20 the stretch exponent falls to 0.21-0.68 while tau_c stays
-    short, and every tau_c-based measure clears all eight).
+    exactly that: its stretch exponent falls while tau_c stays short, so a tau_c-based
+    measure reads the decay as complete).
 
     g2-1 is proportional to |g1|^2 by the Siegert relation, so this ratio is the normalized
     ACF's with beta cancelling. Dividing by the first retained point rather than assuming
@@ -168,16 +380,25 @@ def _lowest_observed_acf_ratio(g2m1) -> float:
     non-finite/non-positive first point. A NEGATIVE result is legal and means the signal
     reached the noise floor -- the check below reads it as a pass, which is correct.
 
-    KNOWN GAP. ISO states the reach on [G2(tau) - A]; this reads `g2 - 1`, which is meant to
-    be baseline-removed already. A residual drift offset larger than the threshold therefore
-    reads as an incomplete decay. Measured: no false flag on the 160 healthy committed runs
-    (typical margin ~100x), reproduced at ~2 % of beta on a constructed one. Subtracting a
-    tail-estimated baseline is NOT the fix -- on a genuinely undecayed correlogram the tail
-    is still signal, so it would erase the flag on the case this exists for. Nor is a
-    FLOATING baseline on the fit: measured on synthetic KWW, its fitted B is recovered only
-    where the correlogram has already decayed and drifts as the window shortens, which is
-    the regime this flag exists for. Only the SHAPE of the tail (flat noise against a
-    decay still descending) separates the two cases; no slope criterion is built.
+    KNOWN GAP, closed where a baseline was placed. ISO states the reach on [G2(tau) - A],
+    with A determined beforehand. This helper takes whatever it is handed: given
+    [g2-1 - A], it asks ISO's question; given g2-1 as measured, a residual offset above the
+    threshold reads the same as a mode that did not decay, and the note then states the
+    measured ratio and names no cause. Which input counts as a placed A is each arm's to
+    say (`cumulants._cumulant_flags` names it for the two cumulant arms).
+
+    A baseline the program estimates from the tail is never subtracted. On a correlogram
+    that did not decay, that tail is still signal, so subtracting it would erase a correct
+    flag: the ratio of [g2-1 - A] would read well below zero. Nor is a FLOATING baseline on
+    the fit the fix: its fitted B is recovered only where the correlogram has already
+    decayed and drifts as the window shortens, which is the regime this flag exists for.
+
+    A placed A has one property the caller should know. Where A is the mean over channels
+    this check also reads, as the Correlogram tab's baseline region's is, the lowest
+    [g2-1 - A] is at most zero, so the check reads decayed by construction. Placing the
+    region is the user's statement that the tail is baseline, and the check does not judge
+    it. Only the SHAPE of the tail (flat noise against a decay still descending) separates
+    the two cases; no slope criterion is built.
     """
     y = np.asarray(g2m1, dtype=float)
     y = y[np.isfinite(y)]
@@ -198,48 +419,53 @@ def _observed_decay_check(
     ratio: float,
     max_ratio: float = MAX_RETAINED_ACF_RATIO,
     about: Tuple[str, ...] = ('rh_nm',),
+    *,
+    placed: bool = False,
 ) -> Tuple[bool, Optional[Note]]:
     """(rh_reliable, the `decay_incomplete` note or None) for one fit's
-    `_lowest_observed_acf_ratio`; `about` names the carrying class's attributes.
+    `_lowest_observed_acf_ratio`; `about` names the carrying class's attributes, and
+    `placed` says the ratio was taken of [g2-1 - A] for a baseline A the caller placed, so
+    the note names that quantity rather than g2-1.
 
     Same shape and same disposition as `_decay_completeness_check` -- flags, never rejects
     -- so every arm reads one shape whichever question it had to ask. A NaN ratio is left
     unflagged for the same reason a NaN completeness is: `success` already carries a failed
     fit and there is nothing here to judge.
 
-    NOTE THE POLARITY, which is INVERTED from its sibling and was wrong here first.
-    In `_decay_completeness_check` a non-finite value means +inf relaxation times
-    covered, so passing it is right. Here the quantity is what is LEFT at the end, so
-    +inf means the signal GREW instead of decaying -- the most emphatic failure there
-    is. Only NaN is unanswerable; a copied `not math.isfinite(...)` cleared the worst
-    case in the file, and only the two-sided smoke test caught it.
+    NOTE THE POLARITY, which is INVERTED from its sibling. In `_decay_completeness_check`
+    a non-finite value means +inf relaxation times covered, so passing it is right. Here
+    the quantity is what is LEFT at the end, so +inf means the signal GREW instead of
+    decaying -- the most emphatic failure there is. Only NaN is unanswerable, so the pass
+    test is `isnan`, never the sibling's `not isfinite`, which would clear that case.
     """
     if math.isnan(ratio) or ratio <= max_ratio:
         return True, None
     return False, Note('decay_incomplete', about, {
-        'quantity': 'lowest g2-1 ratio', 'value': ratio, 'op': '>', 'limit': max_ratio})
+        'quantity': 'lowest (g2-1 − baseline) ratio' if placed else 'lowest g2-1 ratio',
+        'value': ratio, 'op': '>', 'limit': max_ratio})
 
 
 def _decay_completeness(gamma_s_inv: float, tau_span_s: float) -> float:
     """Gamma * delta_tau: how many relaxation times the measured lag range covers.
 
-    ONE computation, so the predicate below has nothing of its own left to mis-size
-    (rule 12). `tau_span_s` is the SPAN of the fitted window, `fit_tau_s[-1] - fit_tau_s[0]`,
-    not its last value: ISO's rule is stated relative to the first RETAINED point tau_1, and
-    on a user-narrowed window the decay actually observed is the one across the window. On a
-    real log lag axis tau_1 << tau_max, so the two readings agree to ~1e-3.
+    ONE computation, which `_decay_completeness_check` reads as it is, so the predicate has
+    no expression of its own to size differently from this one. `tau_span_s` is the SPAN of
+    the fitted window, `fit_tau_s[-1] - fit_tau_s[0]`, not its last value: ISO's rule is
+    stated relative to the first RETAINED point tau_1, and on a user-narrowed window the
+    decay actually observed is the one across the window. On a real log lag axis
+    tau_1 << tau_max, so the two readings agree to ~1e-3.
 
-    Two-sided, and both tails are honest verdicts rather than errors (rule 12's
-    two-sided clause):
+    Checked at both float tails, and both are honest verdicts rather than errors:
 
         1e300 * 1e300  ->  inf   a hugely complete decay; passes the check
         1e-300 * 1e-300 -> 0.0   no decay at all; fails it
 
     so the product is returned as it comes out, with no result guard to get backwards. The
-    square trap does not arise -- this is a product of two independent quantities, never
-    `x ** 2` -- but the same rule applies to the operands: a non-finite or non-positive
-    Gamma or span has no completeness to report and returns NaN, which the predicate reads
-    as "unanswerable, do not flag" the way `size_range_check` reads a non-finite Rh.
+    square trap (a Python-float `x ** 2` raising where `x * x` saturates) does not arise --
+    this is a product of two independent quantities -- but the operands are guarded: a
+    non-finite or non-positive Gamma or span has no completeness to report and returns NaN,
+    which the predicate reads as "unanswerable, do not flag" the way `size_range_check`
+    reads a non-finite Rh.
     """
     if not (math.isfinite(gamma_s_inv) and gamma_s_inv > 0):
         return float('nan')
@@ -294,8 +520,8 @@ def _decay_completeness_check(
 
     A pure predicate on an ALREADY-COMPUTED quantity, deliberately: the guard and the
     operation it protects are then the same number, so there is no second expression to size
-    against the first (rule 12's "one computation" remedy). Callers compute the completeness
-    once, record it on the mode, and pass it here.
+    against the first. Callers compute the completeness once, record it on the mode, and
+    pass it here.
 
     FLAGS rather than rejects, matching `cumulants.size_range_check`'s shape so every arm
     reads one shape -- and for the same reason: the fitted rate is real output of a real
@@ -303,14 +529,14 @@ def _decay_completeness_check(
     it withheld (invariant 4's flag-not-refuse rule: a computed value is always reported,
     carrying its flag).
 
-    CANONICAL-METHOD ANCHOR (CLAUDE.md). The criterion and its scale are ISO 22412:2017's,
-    not this program's: Annex A.1.2 (printed p. 20) fixes the retained fit range and asks
-    it to reach 1/50 of the initial amplitude (stating no consequence for failing to, which
-    is why FLAGGING rather than discarding deviates from nothing here), and
-    Sec. 10.2.1 a) (printed p. 13) states the qualitative half -- a valid result needs a
+    METHOD STATUS: the canonical criterion, applied per mode. The criterion and its scale
+    are ISO 22412:2017's, not this program's: Annex A.1.2 (printed p. 20) fixes the retained
+    fit range and asks it to reach 1/50 of the initial amplitude (stating no consequence for
+    failing to, which is why FLAGGING rather than discarding deviates from nothing here),
+    and Sec. 10.2.1 a) (printed p. 13) states the qualitative half -- a valid result needs a
     delay-time range that "covers the set of decay times". What the standard states for
     the correlogram's WHOLE retained range, against the single mean rate a cumulant
-    returns, this applies PER MODE. That extension is ours, and it is made because a
+    returns, this applies PER MODE. That extension is this program's, made because a
     two-mode fit's slow mode can be undecayed beside a perfectly measured fast one, which
     a single whole-correlogram verdict cannot express. Not a house invention; equally, not
     something ISO prints per mode.
@@ -347,10 +573,8 @@ def _result_flags(*notes) -> Tuple[bool, Tuple[Note, ...]]:
     no arm can drift to its own precedence rule. ALL applicable notes are kept, in the
     order given, undecayed-type causes first by convention: they are independent facts
     about different things (this rate is an extrapolation; no viscosity was available to
-    turn a rate into a radius), and neither implies the other. An earlier version let
-    the stronger note REPLACE the viscosity one; that silently withdrew "no viscosity"
-    from a measurement that had both, so a blank Rh stated a reason that was not why it
-    was blank.
+    turn a rate into a radius), and neither implies the other. Neither replaces the other
+    either: a blank Rh then always states the reason it is blank.
 
     Duplicates collapse: notes of one code and one set of values are one fact, kept once
     and about every attribute any copy named (a missing viscosity shared by two modes is
@@ -403,19 +627,26 @@ def _lifted(notes, attr: str) -> Tuple[Note, ...]:
 
 
 def d_from_gamma(gamma_s_inv: float, q_m_inv: float) -> float:
-    """Translational diffusion coefficient D = Gamma / q^2, or NaN when it is unanswerable.
+    """Translational diffusion coefficient D = Gamma / q^2, or NaN where no number exists.
 
-    The one place that division is written, because it needs TWO guards and every inline
-    copy of it had only one. `Gamma` must be finite and positive -- a failed fit gives NaN
-    (owner decision D2) -- and `q**2` must be finite and non-zero, which is a separate
-    question about the OPTICS, not the fit: an extreme wavelength or refractive index
-    makes q underflow, and `q**2` reaches exactly 0.0 while q itself is still non-zero.
+    The guarded form of that division, for a caller to use in place of an inline
+    `gamma / q ** 2`, because it needs TWO guards and an inline copy tends to have only one.
+    `Gamma` must be finite -- a failed fit reports Gamma = NaN, never a substitute value,
+    and D is then NaN too -- and `q**2` must be finite and positive, which is a separate
+    question about the OPTICS, not the fit: an extreme wavelength or refractive index makes
+    q underflow, and `q**2` reaches exactly 0.0 while q itself is still non-zero.
+
+    The quotient is SIGNED. A finite Gamma at or below zero, which the linear cumulant
+    returns when the log-amplitude rises with lag, gives the D the formula gives: negative,
+    or exactly 0.0 from a Gamma of exactly zero. This helper's contract is the quotient: the
+    caller flags the sign and tests D before computing with it, and `_decay_rate_to_rh_nm`
+    below forms no radius from such a D, since `stokes_einstein_rh` refuses it.
 
     Written inline, this expression tends to guard `gamma` and not `q` -- which raises a
     bare `ZeroDivisionError` at one tail and returns `D = +inf` with `success = True` at
     the other, a wrong number carrying a good flag. The guard names one operand while the
-    division names two (CLAUDE.md rule 12), and that is why this helper exists rather than
-    another inline predicate.
+    division names two, and that is why this helper exists rather than another inline
+    predicate.
 
     **The square is written `q * q`, never `q ** 2`, and that is not a style choice.** On
     a PYTHON float, `**` RAISES `OverflowError` where `*` saturates to `inf`:
@@ -423,54 +654,51 @@ def d_from_gamma(gamma_s_inv: float, q_m_inv: float) -> float:
         1e300 * 1e300  ->  inf          math.isfinite(inf) is False, so the guard fires
         1e300 ** 2     ->  OverflowError    raised INSIDE the guard, before it can run
 
-    So the first version of this guard closed the underflow tail it was written for and
-    opened a crash on the overflow tail, in the guard expression itself. (NumPy is not
-    affected -- `np.float64(1e300) ** 2` is `inf` -- so array guards elsewhere are fine;
-    this is a Python-scalar trap only.) A guard on a computed quantity is TWO-SIDED and
-    must be checked at 1e+300 as well as 1e-300; writing the square with `**` is what
+    (NumPy is not affected -- `np.float64(1e300) ** 2` is `inf` -- so array guards are
+    fine; this is a Python-scalar trap only.) A guard on a computed quantity is TWO-SIDED
+    and must be checked at 1e+300 as well as 1e-300; writing the square with `**` is what
     violating that looks like.
 
     **The last guard is on the RESULT, and neither input guard can replace it.** Two
-    positive finite inputs still make an unusable quotient at the ends of the range:
+    finite inputs still make an unusable quotient at the ends of the range, of either sign:
 
         d_from_gamma(2e3,    2e-153)  ->  q2 = 4e-306, finite and positive  ->  D = inf
-        d_from_gamma(2e-297, 2e+15)   ->  both finite and positive          ->  D = 0.0
+        d_from_gamma(2e-297, 2e+15)   ->  both finite, q2 positive          ->  D = 0.0
 
-    The first is exactly the `D = +inf` this helper's second paragraph says it exists to
-    prevent, riding out to `d_m2_s` on CumulantResult/ExponentialMode; the second reaches
-    `stokes_einstein_rh`, which REFUSES a non-positive D, so a withhold turns into a
-    `ValueError` out of the public `angular.gamma_to_rh_nm`. Guarding the two operands
-    answers "can this division be performed", which is not the question -- the question is
-    "is the answer a diffusion coefficient", and only the quotient can answer that
-    (CLAUDE.md rule 12).
+    The first is exactly the `D = +inf` of an inline copy, above, that this helper exists to
+    prevent, riding out to `d_m2_s` on CumulantResult/ExponentialMode; the second is a 0.0
+    the rate does not give, an underflow that reads as a rate of exactly zero. Both are
+    "no number", so both return NaN, as does their mirror from a negative Gamma (-inf, and
+    -0.0). A 0.0 from a Gamma of exactly zero is the exact quotient and is returned.
+    Guarding the two operands answers "can this division be performed", which is not the
+    question -- the question is "is the answer a number the formula gives", and only the
+    quotient can answer that.
     """
-    if not (math.isfinite(gamma_s_inv) and gamma_s_inv > 0):
+    if not math.isfinite(gamma_s_inv):
         return float('nan')
     q2 = q_m_inv * q_m_inv          # `*` saturates to inf; `**` would raise -- see above
     if not (math.isfinite(q2) and q2 > 0):
         return float('nan')
     d_m2_s = gamma_s_inv / q2
-    return d_m2_s if (math.isfinite(d_m2_s) and d_m2_s > 0) else float('nan')
+    # Overflow (+-inf) and underflow (a 0.0 from a non-zero Gamma) are both no number.
+    if not math.isfinite(d_m2_s) or (d_m2_s == 0.0 and gamma_s_inv != 0.0):
+        return float('nan')
+    return d_m2_s
 
 
 def _seed_or_floor(value: float, floor: float) -> float:
     """A finite starting value for a fit's `p0`: `value` if usable, else `floor`.
 
-    THE fix for a NaN-blind idiom that appeared eight times across the DLS fitters as
-    `max(seed.<field>, <floor>)`. That does not do what it looks like: `max(nan, x)`
-    returns **nan**, because the comparison is False and `max` keeps its first argument.
+    Use this, never `max(seed.<field>, <floor>)`, which does not do what it looks like:
+    `max(nan, x)` returns **nan**, because the comparison is False and `max` keeps its first
+    argument.
 
     It is load-bearing because the cumulant seed's fields are WITHHOLDABLE -- an
     unrepresentable log-intercept yields `beta = nan` while `gamma` and `Rh` stay perfectly
-    valid. The NaN then reaches the starting vector of the
-    single-exponential, double-exponential, KWW and nonlinear-cumulant fits, and
-    `curve_fit` failed on a correlogram the data supported. The degradation was invisible
-    because it happened to raise a `ValueError` those callers already catch, so a withheld
-    SEED read as a failed FIT.
-
-    One helper for the whole idiom rather than per-field guards: guarding the field a
-    finding names leaves its siblings untouched on the very same lines, which is a change
-    list written from the finding rather than from a scan (rules 10 and 11).
+    valid. A NaN in the starting vector makes `curve_fit` fail on a correlogram the data
+    supports, and it does so by raising the `ValueError` the fitters already catch, so a
+    withheld SEED would read as a failed FIT. One helper serves every seed field, so no
+    field is left unguarded beside a guarded one.
 
     A seed is a starting point, never a reported value: every caller returns the FITTED
     parameter on success and NaNs the physical results on failure, so a floor used here
@@ -490,24 +718,23 @@ def _decay_rate_to_rh_nm(
 
     D = Gamma / q^2 ;  Rh = kB T / (6 pi eta D).
 
-    The single conversion used by the cumulant and every exponential path, so it is the
-    highest-leverage gate of its family. Gamma must be FINITE as well as positive:
-    `gamma <= 0` rejects NaN but admits `+inf`, and an infinite Gamma gives an infinite D,
-    which Stokes-Einstein turns into a finite, plausible-looking Rh = 0.0 nm carrying no ±
-    to warn anyone (2026-07-31 spec-01). A non-finite q is caught for the same reason --
-    it makes D non-finite by the division rather than by the numerator.
+    The conversion the cumulant and exponential paths use, so it is the highest-leverage
+    gate of its family. Gamma must be FINITE as well as positive: a bare positivity test
+    admits `+inf`, and an infinite Gamma gives an infinite D, which Stokes-Einstein turns
+    into a finite, plausible-looking Rh = 0.0 nm carrying no ± to warn anyone. A non-finite
+    q is caught for the same reason -- it makes D non-finite by the division rather than by
+    the numerator.
 
-    Both guards come from `d_from_gamma`, which this delegates to. They were duplicated
-    here, and the duplicate then had to be corrected twice in a row (the q**2 underflow,
-    then the q**2 OVERFLOW that the first correction introduced). Two copies of a guard
-    is two chances to size it wrong; one delegation is none (rule 12).
+    D comes from `d_from_gamma`, which this delegates to, so the conversion and D share one
+    quotient and one pair of float-range guards rather than two copies that could be sized
+    differently.
 
-    The delegated guard covers `d == 0.0` as well as a non-finite D, which this line's own
-    `isfinite` did not: `stokes_einstein_rh` refuses a non-POSITIVE D, so an underflowed
-    quotient raised `ValueError` here instead of withholding, breaking the "answer or NaN,
-    never raise" contract at the public `angular.gamma_to_rh_nm`. Sizing this predicate to
-    the one downstream is what rule 12 asks for; the test that the two agree is the ladder
-    in tests/test_positivity_guard_family.py.
+    The predicate here is sized to `stokes_einstein_rh`, the operation it protects: that
+    function refuses a non-finite or non-POSITIVE D, and `d_from_gamma` returns the signed
+    D a rate at or below zero gives, so every D that is not finite and above zero is
+    withheld as NaN here, before the call. An unusable rate therefore returns NaN and never
+    raises -- the contract of the public `angular.gamma_to_rh_nm`. (`stokes_einstein_rh`
+    still refuses an unusable temperature or viscosity.)
     """
     d_m2_s = d_from_gamma(gamma_s_inv, q_m_inv)
     if not (math.isfinite(d_m2_s) and d_m2_s > 0):
@@ -625,16 +852,11 @@ def live_channels(g2m1) -> np.ndarray:
 
     An intensity autocorrelation cannot be negative, so `g2 <= 0` (stored as `g2 - 1 <=
     -1`) is not a small number: it is a channel that recorded nothing at all, with no
-    estimate and no variance. ONE predicate for every DLS fitter (owner-ruled 2026-09-08:
-    "there is no reason to fit anything to g2-1 = -1") -- the
-    cumulant arms, the single/double/KWW fits and the NNLS/CONTIN/lognormal preparation all
-    read this mask, so no fitter, tail statistic or goodness-of-fit sees a dead channel.
+    estimate and no variance. ONE predicate for every DLS fitter, since nothing is fitted
+    to g2-1 = -1, so no fitter, tail statistic or goodness-of-fit sees a dead channel.
     The physical reason the predicate is `g2 <= 0` and not "non-positive" is on
     `cumulants._dead_channel_note`, which every fitter attaches when the mask drops a
-    channel. Measured before the rule was applied to the family: on the committed dead-tail
-    correlogram (8 of 48 channels dead) NNLS reported a mean Rh of 865 nm against 83 nm on
-    the live channels, green and unannotated, and the single-exponential rms read 0.41 on a
-    perfect fit.
+    channel.
     """
     return np.asarray(g2m1, dtype=float) > -1.0
 
@@ -651,11 +873,12 @@ def _apply_tau_window_live(
 
     Returns `(tau, g2m1, alive)` -- the WINDOWED arrays (so a caller can still draw its
     curve across a dead tail) and the mask it fits on. The minimum-points guard is sized
-    to the operation (rule 12): it counts LIVE channels, since those are what the fit
-    receives, and refuses as a `RefusedInputs` carrying `window_too_few_channels` with the
-    live count, the message naming the dead-channel cause. The cumulant arms do not use
-    this wrapper -- they own a withheld-result shape for the same shortfall (owner decision
-    D2) -- but they read the same `live_channels` mask.
+    to the operation: it counts LIVE channels, since those are what the fit receives, and
+    refuses as a `RefusedInputs` carrying `window_too_few_channels` with the live count,
+    the message naming the dead-channel cause. The cumulant arms do not use this wrapper:
+    the nonlinear arm answers the same shortfall by RETURNING a result whose physical
+    outputs are NaN, with `success=False` and a note naming it, rather than raising. Both
+    arms read the same `live_channels` mask.
     """
     tau, g2m1 = apply_tau_window(tau, g2m1, tau_min_s, tau_max_s, min_points,
                                   skip_initial_channels=skip_initial_channels)
@@ -673,63 +896,22 @@ def _apply_tau_window_live(
 
 
 def channel_sample_times(delay_times_s: np.ndarray) -> np.ndarray:
-    """Per-channel sample time Delta_t_k, derived from a measurement's FULL delay axis.
+    """Per-channel sample time Delta_t_k (s), derived from a measurement's FULL delay axis.
 
-    The photon-correlation noise model (Schaetzel 1990 Eq. (49), printed p. 296, through
-    `_schatzel_sd`) needs the sample time each channel was accumulated over. A parser
-    whose file states the correlator's sampling structure records it on the measurement
-    (`DLSMeasurement.sample_times_s` -- the Brookhaven .dat, one sampling time per
-    section) and the engine prefers that; this is the FALLBACK for every other format,
-    which writes only the lag itself: on a multi-tau correlator the sample time is a
-    property of the channel's block, so Delta_t_k is READ OFF THE AXIS. On a staircase it
-    is each channel's FORWARD step to the one after it, the last channel borrowing the one
-    before it; elsewhere it is the nearest sample time that gives a whole lag index (below).
-    That is the generator's own rule (`analysis.utilities._channel_sample_times`), called
-    here rather than copied, so a synthetic draw and the weight later built from it agree
-    by construction.
-
-    WHY THE FORWARD SPACING -- the paper's layout, owner-ruled 2026-09-08 (this docstring
-    is the ruling's normative home). Schaetzel's Sec. 3.2 (printed p. 300) has block j
-    span the lags L*Delta_t_j ... (2L-1)*Delta_t_j, so block j-1 ends at
-    (2L-1)*Delta_t_(j-1) and block j begins one fine step later at L*Delta_t_j =
-    2L*Delta_t_(j-1): NO lag is shared between blocks in that layout (the library index's
-    extraction says so in as many words), the boundary channel is the COARSER block's
-    first, and its forward step is that block's sample time. So the forward rule
-    reproduces the printed layout -- and `multi_tau_lag_axis`, which builds it -- exactly
-    on every channel, while the backward spacing reads half on the first channel of every
-    block. A real correlator whose axis carries a lag at that position may have computed
-    it in either block, which the axis alone cannot reveal, so the paper's convention is
-    taken for every staircase axis rather than a guess per instrument. The ONE layout on
-    which the program KNOWS the finer block computed the boundary lag is the Prometheus
-    Panta's duplicated boundary (the lag reported twice, once per block;
-    `parsers.panta_xlsx` keeps the finer block's member and discards the coarser's, after
-    Magatti & Ferri 2001): there the kept channel's forward step is the coarser block's
-    sample time, a factor of 2 on one channel per block boundary -- a counted exception,
-    pinned by identity in the test suite, never silently absorbed.
-
-    OFF A STAIRCASE, THE NEAREST SAMPLE TIME WITH A WHOLE LAG INDEX -- owner-ruled
-    2026-09-14 (this docstring is the ruling's normative home). The nonlinear cumulant's
-    weight is Biganzoli & Ferri (2018) Eq. (9), written on tau_k = k Delta_t with k a
-    whole number (their Eq. (2), p. 29376), and `_biganzoli_sd` refuses a channel whose k
-    is not one. Wherever the forward spacing s_k already gives a whole k (within
-    `_BIGANZOLI_LAG_INDEX_RTOL`: the printed multi-tau layout, whose lags are whole
-    multiples of their block's sample time) it is kept; elsewhere the forward spacing gives
-    a fractional k, and Delta_t_k = tau_k / n_k instead, with n_k = tau_k / s_k rounded half
-    up and at least 1, so a lag shorter than its spacing takes its own lag as sample time.
-    "Elsewhere" includes most channels of every committed real axis (measured 2026-09-14):
-    an ALV staircase whose written lags carry rounding (Delta_t moves by at most 7.7e-5),
-    the BI-9000's user-set sections, a Malvern or Panta block whose lags sit offset from its
-    spacing's multiples, and a uniform log or linear grid (k = 1 / (r - 1) for a ratio r).
-    A ratio within `_SAMPLE_TIME_HALF_SNAP_RTOL` (1e-4 relative, the written precision
-    measured on the committed delay axes) of a half-integer counts as that half-integer, so
-    ties round up on every channel whether exact or carrying float noise; above k = 5000 the
-    relative window covers every ratio, so there the ratio simply rounds up, moving Delta_t by
-    at most 1 / k. No source evaluates Eq. (9) off the integers or
-    says what sample time an axis that states none should use: this is a flagged stand-in
-    that keeps the variance on its own premise, not a more accurate Delta_t. The canonical
-    input is the correlator's own sample time, which a parser records when its file states
-    it. A tau = 0 channel keeps the forward spacing, as would a channel whose
-    lag-to-spacing ratio is not finite, which only an infinite lag can give.
+    The stand-in for an axis that states no sample time. The per-channel noise models
+    (Schaetzel 1990 Eq. (49), printed p. 296, through `_schatzel_sd`; Biganzoli & Ferri
+    2018 Eq. (9), through `_biganzoli_sd`, which is the fits' sourced weight) need the
+    sample time each channel was accumulated over. A parser whose file states the
+    correlator's sampling structure records it on the measurement
+    (`DLSMeasurement.sample_times_s` -- the Brookhaven .dat, one sampling time per section)
+    and the engine prefers that; this is the FALLBACK for every other format, which writes
+    only the lag itself. On a staircase
+    Delta_t_k is each channel's FORWARD step to the one after it, the last channel
+    borrowing the one before it; elsewhere it is the nearest sample time that gives a whole
+    lag index (below). It delegates to `analysis.dls.channel_noise._channel_sample_times`,
+    the synthetic generator's own rule, called rather than copied, so a synthetic draw and
+    the weight later built from it agree by construction. This docstring is the rule's
+    normative home.
 
     RUN THIS ON THE FULL `DLSMeasurement.delay_times_s`, never on a windowed axis, and
     cut the result to the fitted channels with the same `apply_tau_window` call the
@@ -739,6 +921,46 @@ def channel_sample_times(delay_times_s: np.ndarray) -> np.ndarray:
     strictly increasing by construction (`core.data_models._require_increasing_lag_axis`),
     so no refusal is added here; a one-channel axis returns Delta_t = tau (k = 1), as the
     generator's rule does.
+
+    WHY THE FORWARD SPACING -- the paper's layout, followed as the source lays it out.
+    Schaetzel's Sec. 3.2 (printed p. 300) has block j span the lags
+    L*Delta_t_j ... (2L-1)*Delta_t_j, so block j-1 ends at (2L-1)*Delta_t_(j-1) and block j
+    begins one fine step later at L*Delta_t_j = 2L*Delta_t_(j-1): NO lag is shared between
+    blocks in that layout, the boundary channel is the COARSER block's first, and its
+    forward step is that block's sample time. So the forward rule reproduces the printed
+    layout -- and `multi_tau_lag_axis`, which builds it -- exactly on every channel, while
+    the backward spacing reads half on the first channel of every block. A real correlator
+    whose axis carries a lag at that position may have computed it in either block, which
+    the axis alone cannot reveal, so the paper's convention is taken for every staircase
+    axis rather than a guess per instrument. The ONE layout on which the program KNOWS the
+    finer block computed the boundary lag is the Prometheus Panta's duplicated boundary
+    (the lag reported twice, once per block; `parsers.panta_xlsx` keeps the finer block's
+    member and discards the coarser's, after Magatti & Ferri 2001): there the kept
+    channel's forward step is the coarser block's sample time, a factor of 2 on one channel
+    per block boundary -- a known exception of this rule, not silently absorbed.
+
+    OFF A STAIRCASE, THE NEAREST SAMPLE TIME WITH A WHOLE LAG INDEX -- the source's weight
+    is evaluated where it is written. The nonlinear cumulant's weight is Biganzoli & Ferri
+    (2018) Eq. (9), written on tau_k = k Delta_t with k a whole number (their Eq. (2),
+    p. 29376), and `_biganzoli_sd` refuses a channel whose k is not one. Wherever the
+    forward spacing s_k already gives a whole k (within `_BIGANZOLI_LAG_INDEX_RTOL`: the
+    printed multi-tau layout, whose lags are whole multiples of their block's sample time)
+    it is kept; elsewhere the forward spacing gives a fractional k, and
+    Delta_t_k = tau_k / n_k instead, with n_k = tau_k / s_k rounded half up and at least 1,
+    so a lag shorter than its spacing takes its own lag as sample time. "Elsewhere"
+    includes an ALV staircase whose written lags carry rounding, the BI-9000's user-set
+    sections, a Malvern or Panta block whose lags sit offset from its spacing's multiples,
+    and a uniform log or linear grid (k = 1 / (r - 1) for a ratio r). A ratio within
+    `_SAMPLE_TIME_HALF_SNAP_RTOL` (1e-4 relative, sized to the precision real delay axes are
+    written to) of a half-integer counts as that half-integer, so ties round up on every
+    channel whether exact or carrying float noise; above k = 5000 the relative window
+    covers every ratio, so there the ratio simply rounds up, moving Delta_t by at most
+    1 / k. No source evaluates Eq. (9) off the integers or says what sample time an axis
+    that states none should use: this is a convenience stand-in that keeps the variance on
+    its own premise, not a more accurate Delta_t, and the canonical input is the
+    correlator's own sample time, which a parser records when its file states it. A
+    tau = 0 channel keeps the forward spacing, as would a channel whose lag-to-spacing
+    ratio is not finite, which only an infinite lag can give.
     """
     return _channel_sample_times(np.asarray(delay_times_s, dtype=float))
 
@@ -755,7 +977,7 @@ def _pinned_offset(baseline: Optional[float]) -> float:
     baseline its caller supplied -- in the program the Correlogram tab's VISIBLE baseline
     region (seeded on load, editable), for an API caller its own number -- so a fit run
     without one reproduces the un-offset numbers exactly. That is
-    the opposite default from the distribution inversions, which must normalize by SOME
+    the opposite default from the distribution inversions, which must subtract SOME
     baseline to form |g1|^2 and so estimate one from the tail when none is given.
 
     A non-finite value is refused rather than propagated: subtracted from the data it
@@ -793,9 +1015,9 @@ def baseline_over_window(tau: np.ndarray, g2m1: np.ndarray,
     The sibling of `_estimate_baseline`, which takes the last `tail_fraction` of the
     points by INDEX. This one takes a window in SECONDS because that is what the user
     drags on the correlogram, and the two agree only on a monotone tau axis -- they
-    can differ by a point, which is why the widget's own copy of this arithmetic was a
-    second definition of a physics-affecting quantity rather than a display detail
-    (invariant 5: the engine owns the number, the widget owns the handles). The
+    can differ by a point, so the window's mean is a physics-affecting quantity computed
+    here, never in the widget (invariant 5: the engine owns the number, the widget owns
+    the handles). The
     endpoints are ordered here, so a window dragged right-to-left measures the same
     baseline as one dragged left-to-right.
     """
@@ -821,26 +1043,22 @@ def _estimate_beta(tau: np.ndarray, g2m1: np.ndarray,
     y = g2m1 - baseline
     # The fallback floor is computed from the same array as the fit, so it needs the same
     # finiteness test: `y.max()` is nan/+inf exactly when y is, and returning it would
-    # trade a crash for a poisoned beta (2026-07-31 spec-01, review finding).
+    # trade a crash for a poisoned beta.
     max_y = float(y.max()) if y.size else float('nan')
     intercept0 = max_y if math.isfinite(max_y) else 0.0
     mask = (y > 0.1 * intercept0) & (y > 0)
     if mask.sum() >= 3:
         t = tau[mask]
         coeffs = unc.polyfit_or_nan(t, np.log(y[mask]), 2, w=y[mask])
-        # The finiteness test has to be on the COEFFICIENTS, not left to the `except`.
-        # This site's degradation used to be driven by `np.polyfit` RAISING; routing it
-        # through a helper that returns NaN instead would have made the handler dead code
-        # and turned the floored intercept below into a NaN beta -- a fix silently
-        # deleting the caller's fallback (2026-07-31 spec-01).
+        # The finiteness test is on the COEFFICIENTS: `polyfit_or_nan` returns NaN rather
+        # than raising, so a fit that failed falls through to the floored intercept below
+        # instead of handing back a NaN beta.
         if np.all(np.isfinite(coeffs)):
             # Test the RESULT, not the failure mode. `except OverflowError` covers only
             # the exp OVERFLOW tail (intercept > ~709); the UNDERFLOW tail
-            # (intercept < ~-745) returns a finite 0.0, which sails past any except
-            # clause and past the floor below -- so the function returned beta = 0.0
-            # while its own docstring promised a positive finite value, and the
-            # distribution layer then raised about a beta the user never supplied.
-            # One predicate on the answer covers both tails.
+            # (intercept < ~-745) returns a finite 0.0, which no except clause catches
+            # and which would break the positive-finite promise above. One predicate on
+            # the answer covers both tails.
             try:
                 candidate = float(math.exp(np.polyval(coeffs, 0.0)))
             except OverflowError:
@@ -870,14 +1088,13 @@ def _build_rh_gamma_grid(
         return rh_grid_nm, np.array([])
     # D = kB T / (6π η Rh) ∝ 1/Rh, so compute D once (the physics function guards
     # scalars, so it can't take the array) at the smallest Rh and scale the rest
-    # exactly — vectorizing the former per-point Python loop without duplicating the
-    # Stokes-Einstein formula into the analysis layer.
+    # exactly — vectorized, with no second copy of the Stokes-Einstein formula in the
+    # analysis layer.
     d0 = stokes_einstein_diffusion_coefficient(
         rh_grid_nm[0] * 1e-9, temperature_K, viscosity_Pa_s)
     # `q_m_inv * q_m_inv`, never `** 2`: `**` binds tighter than `*`, so the square is
     # evaluated as a PYTHON float before any array arithmetic, and there it RAISES
-    # OverflowError at q ~ 1e155 rather than saturating (measured, out of the NNLS/CONTIN
-    # grid builder). Same trap as `d_from_gamma`'s note above, but on a FACTOR of a `*`
-    # rather than the divisor of a `/`.
+    # OverflowError at q ~ 1e155 rather than saturating. Same trap as `d_from_gamma`'s
+    # note above, but on a FACTOR of a `*` rather than the divisor of a `/`.
     gamma_grid = d0 * (rh_grid_nm[0] / rh_grid_nm) * (q_m_inv * q_m_inv)
     return rh_grid_nm, gamma_grid

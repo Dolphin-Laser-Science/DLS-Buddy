@@ -11,6 +11,7 @@ from typing import Dict, Optional
 from PySide6 import QtWidgets
 
 from gui.dls.region import _AnalysisRegion
+from gui.widgets import committed_run_value
 
 
 #: The residual panel's floor, in pixels of drawn axes. Below this the panel stops
@@ -165,8 +166,7 @@ class _SampleRunTab(_DeferredRepaint, QtWidgets.QWidget):
         return self.controller.sample_id_of(self.item_id)
 
     def _fraction(self) -> Optional[str]:
-        lm = self.controller.workspace.measurements.get(self.item_id)
-        return lm.committed_params.get('mw_fraction') if lm is not None else None
+        return committed_run_value(self.controller, self.item_id, 'mw_fraction')
 
     def _ckey(self, sid: str) -> tuple:
         """Fit-store key: a fit is strictly per (sample, focused fraction)."""
@@ -175,6 +175,10 @@ class _SampleRunTab(_DeferredRepaint, QtWidgets.QWidget):
     def _state_key(self, sid: str):
         """The key `sid`'s ticked set and region choice are held under."""
         return self._ckey(sid)
+
+    #: Where the sample id sits in a `_state_key`: first in a (sample, fraction) key, or
+    #: None where the key is the sample id itself (DDLS).
+    _STATE_KEY_SAMPLE_POS: Optional[int] = 0
 
     def selected_item_ids(self) -> list:
         """The ticked measurements for the current sample (sidebar-mirror contract)."""

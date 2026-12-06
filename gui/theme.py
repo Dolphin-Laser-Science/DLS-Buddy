@@ -55,16 +55,16 @@ from PySide6 import QtCore, QtGui, QtWidgets
 # Result status:
 #   error         — error / unreliable-result flags (a genuine data-quality problem)
 #   qualifier     — a neutral, expected result-type qualifier (e.g. "apparent (single
-#                   concentration)", "± statistical only"): a calm steel/slate accent,
+#                   concentration)", "± (fit, 5 points)"): a calm steel/slate accent,
 #                   distinct from the alarm-red `error`, so a fact-of-life caveat does not
 #                   read as a failure. Kept visible, just off the red channel.
 
 # Edit state:
 #   edited_bg     — CHANGED-but-uncommitted cell background: a calm, theme-aware tint
 #                   (derived from the `pending` amber family), NOT a full-saturation fill,
-#                   which reads as alarm and fails contrast in dark mode (style guide §2
-#                   R2.4). Paired with a non-colour cue (italic cell text) so the "edited"
-#                   meaning never rests on colour alone (§10 R10.1).
+#                   which reads as alarm and fails contrast in dark mode. Paired with a
+#                   non-colour cue (italic cell text) so the "edited" meaning never rests
+#                   on colour alone.
 #   edited_fg     — readable text colour ON the edited_bg tint, per theme.
 #   pending       — "pending update" amber
 
@@ -75,12 +75,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 #   badge         — the "?" help-badge outline + glyph
 
 # Solvent-library provenance:
-#   lib_primary   — a primary-tier auto-filled value (the Data-tab teal dot + the Solvent
-#                   Explorer primary badge). Teal, chosen to avoid every taken meaning
-#                   (yellow=dirty, amber=pending, red=error, steel=qualifier,
+#   lib_primary   — a value the library supplies from its measured list (the Data-tab teal
+#                   dot + the Solvent Explorer primary badge). Teal, chosen to avoid every
+#                   taken meaning (yellow=dirty, amber=pending, red=error, steel=qualifier,
 #                   green/azure=markers).
-#   lib_estimate  — an estimate-tier value (Solvent Explorer badge only — estimate solvents
-#                   are never auto-filled into a measurement). Violet.
+#   lib_estimate  — a value the library supplies from its estimated list (the Data-tab
+#                   violet dot + the Solvent Explorer estimate badge). Violet.
 LIGHT_TOKENS = {
     'header':        '#1a1a1a',
     'muted':         '#4d4d4d',
@@ -148,6 +148,14 @@ def token(widget: Optional[QtWidgets.QWidget], role: str) -> str:
 def color(widget: Optional[QtWidgets.QWidget], role: str) -> QtGui.QColor:
     """`token` as a QColor (for QPainter / setForeground sites)."""
     return QtGui.QColor(token(widget, role))
+
+
+def edited_style(widget: Optional[QtWidgets.QWidget]) -> str:
+    """The stylesheet marking an input whose value is edited and not yet applied: the
+    `edited_bg` / `edited_fg` tokens under the widget's current theme, read at each call
+    so a theme switch is followed, and italic, the colour-independent cue."""
+    return (f'background:{token(widget, "edited_bg")};'
+            f'color:{token(widget, "edited_fg")};font-style:italic;')
 
 
 # ---------------------------------------------------------------------------
@@ -237,11 +245,11 @@ def themed_label(text: str = '', role: str = 'muted', *, bold: bool = False,
 # Two-tier warning flag renderer (the ONE place glyph + color are chosen)
 # ---------------------------------------------------------------------------
 def set_flag(label: ThemedLabel, text: str, *, problem: bool = True) -> None:
-    """Set a flag `label`, choosing its visual tier by severity (style guide §5, R5.1).
+    """Set a flag `label`, choosing its visual tier by severity.
 
-    ``problem=True`` → a genuine data-quality issue (uncalibrated, non-diffusive Γ-q²,
+    ``problem=True`` → a genuine data-quality issue (uncalibrated, a size past its range,
     a run skipped, an unphysical value …): bold red ``error``, message led with ⚠.
-    ``problem=False`` → a neutral, expected qualifier (apparent / ± statistical / an
+    ``problem=False`` → a neutral, expected qualifier (apparent / a ±'s basis / an
     informational inventory): a calm non-bold ``qualifier`` accent, message led with ⓘ.
     Both stay visible (apparent is never hidden); only the alarm level
     differs. Empty text falls back to the default (red/bold) so no stale qualifier

@@ -18,6 +18,7 @@ from gui.plot_overlays import show_plot_placeholder
 from gui.widgets import NAME_COL_MAX_W, make_plot_pane
 from gui.theme import ThemedLabel, set_flag
 from gui.worker import busy_notice, runner
+from core.data_models import MG_PER_ML_TO_G_PER_ML
 from core.formatting import format_fixed_sig
 
 from gui.sls.common import _EMPTY
@@ -31,22 +32,17 @@ from gui.sls.common import _EMPTY
 # agnostic and carries no user-facing prose, and a literal table is resolvable by the
 # help-inventory scan in a way a composed string is not.
 _INELIGIBLE_REASON = {
-    'no_count_rate': ('No mean count rate committed. Set one on the Data tab -- a '
-                      'linked count-rate trace, or the instrument file\'s own '
-                      'value, can fill it.'),
-    'bad_count_rate': ('The committed mean count rate is not a positive number, so '
+    'no_count_rate': 'No mean count rate committed. Set one on the Data tab.',
+    'bad_count_rate': ('The mean count rate is not a positive number, so '
                        'it cannot be a scattered intensity.'),
-    'replicate_average': ('An averaged correlogram is not a repeat measurement: its '
-                          'count rate is its runs\' mean, not a measurement of its own, '
-                          'so it cannot enter a static point. Tick its source runs '
-                          'instead.'),
-    'no_concentration': ('No concentration committed. Set one on the Data tab; a '
-                         'static measurement needs one.'),
-    'no_angle': ('No scattering angle. This sample\'s runs span several angles, so '
-                 'the angle this trace was recorded at cannot be inferred: '
-                 'double-click the Angle cell and enter it.'),
+    'replicate_average': ('An averaged correlogram is not a repeat measurement '
+                          '(Theory Guide §4.1). Tick its source runs instead.'),
+    'no_concentration': ('No concentration. Set a run\'s on the Data tab, a trace\'s '
+                         'in its c cell.'),
+    'no_angle': ('No scattering angle (Manual §9.2). Double-click the Angle cell and '
+                 'enter it.'),
     'no_template_run': ('This sample has no DLS run for the trace to take its '
-                        'identity (polymer, solvent, temperature, optics) from.'),
+                        'identity (solute, solvent, temperature, optics) from.'),
     'bad_angle': ('The angle entered is not a scattering angle: it must lie between '
                   '0° and 180°.'),
     'bad_concentration': ('The concentration entered is negative or not a number. '
@@ -78,13 +74,13 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
     workspaceChanged = QtCore.Signal()   # measurements were created
 
     # Short headers on purpose: spelled out, six columns overflowed the control
-    # panel and pushed Status off the edge. Units follow ui_style_guide S9's
-    # table convention (the degree sign, not the word). 'Run' is the name every
+    # panel and pushed Status off the edge. Units follow the table convention
+    # (the degree sign, not the word). 'Run' is the name every
     # other surface shows (`core.naming`): without it six replicates at one angle
-    # are six identical rows, and the run a count-rate-disagreement note names
-    # cannot be found to untick. It is width-capped and left-elided (a file stem's
+    # are six identical rows, and the one a user means to leave out cannot be found
+    # to untick. It is width-capped and left-elided (a file stem's
     # TAIL tells runs apart) so the seventh column cannot push Status off again.
-    _COLS = ('Use', 'Measurement', 'Angle (°)', 'Count rate (cps)', 'Source',
+    _COLS = ('Use', 'Run', 'Angle (°)', 'Count rate (cps)', 'Source',
              'c (mg/mL)', 'Status')
     _NAME_COL = 1
     _NAME_MAX_W = NAME_COL_MAX_W      # the shared cap; see gui/widgets.py
@@ -122,20 +118,16 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
         left.addWidget(section_header(
             'Derived Intensity',
             'Build an SLS intensity series from this sample\'s DLS runs '
-            '(User-Manual §9.2).',
+            '(Manual §9.2).',
             bullets=[
                 'Each run\'s mean count rate (set on the Data tab, read-only here) '
                 'is its intensity at its angle.',
-                'Runs sharing an angle and concentration are averaged; one '
-                'measurement per concentration.',
-                'Derived points are ordinary SLS measurements: analyze them on the '
-                '<b>Analysis</b> sub-tab.',
-                'Intensities are in cps: enter the calibrant intensity and any '
-                'solvent blank in cps too.',
-                'A derived point is a snapshot; <b>Derive</b> again to refresh it.',
-                'A trace with no run (a blank recorded without a correlogram) is '
-                'listed un-ticked; tick it to use its mean, and double-click its Angle '
-                'or c cell to edit.',
+                'DLS runs sharing an angle and concentration are averaged; each '
+                'concentration becomes one SLS run.',
+                'Derived runs are this sample\'s SLS runs and use its dn/dc: analyze '
+                'them on the <b>Analysis</b> sub-tab.',
+                'Intensities are in cps.',
+                'A derived run is a snapshot; <b>Derive</b> again to refresh it.',
             ]))
 
         self.header = QtWidgets.QLabel()
@@ -166,8 +158,7 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
         tick_row = QtWidgets.QHBoxLayout()
         self.all_button = QtWidgets.QPushButton('Select all')
         self.all_button.setToolTip(
-            'Tick every usable DLS run. Unattached traces stay as they are -- '
-            'tick a trace yourself to use it.')
+            'Tick every usable DLS run. Unattached traces stay as they are.')
         self.none_button = QtWidgets.QPushButton('Select none')
         self.all_button.clicked.connect(lambda: self._set_all(True))
         self.none_button.clicked.connect(lambda: self._set_all(False))
@@ -176,36 +167,21 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
         tick_row.addStretch(1)
         left.addLayout(tick_row)
 
-        form = QtWidgets.QFormLayout()
-        self.dn_dc_edit = QtWidgets.QLineEdit()
-        self.dn_dc_edit.setPlaceholderText('optional')
-        self.dn_dc_edit.setToolTip(
-            'Refractive-index increment for the derived measurements, in mL/g. '
-            'Never proposed or guessed -- enter it yourself. Left blank, the '
-            'derived points carry no dn/dc and every result computed from them '
-            'is disclosed as being on an arbitrary optical scale.')
-        form.addRow('dn/dc (mL/g):', self.dn_dc_edit)
-        left.addLayout(form)
-
         self.derive_button = QtWidgets.QPushButton('Derive')
         self.derive_button.setToolTip(
-            'The intensities are count rates in cps, so the calibrant intensity '
-            'and any solvent blank used with them must be in cps too; the program '
-            'cannot detect a mismatch, and a kcps calibrant scales Mw by 1000. Nor '
-            'can it check that the attenuation and laser power matched across runs, '
-            'or that the detector stayed linear (Theory-and-Equations-Guide §4.1).')
+            'The intensities are count rates in cps (Theory Guide §4.1; Manual §9.2).')
         self.derive_button.clicked.connect(self._on_derive)
 
         self.status = QtWidgets.QLabel('')
         self.status.setWordWrap(True)
         self.flag_label = ThemedLabel('', role='error', bold=True)
         self.flag_label.setWordWrap(True)
-        # The derived series' preconditions show here (the count-rate spread, flagless, is
-        # the instance); every note, records included (the runs averaged, the unit),
-        # travels in the derived point's stored record to the export Comments.
+        # The derived series' notes show here; every note, records included (the runs
+        # averaged at an angle with their count-rate spread, the unit), travels in the
+        # derived point's stored record to the export Comments.
         self.notes_block = NotesBlock(what='concentrations')
-        # Derive, the status, the notes and the flag pinned under the column (§3 column
-        # template, R8.6).
+        # Derive, the status, the notes and the flag pinned under the column, so they
+        # never scroll out of view.
         pin_under_column(splitter, self.derive_button, self.status, self.notes_block,
                          self.flag_label)
 
@@ -288,7 +264,7 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
         except ValueError:
             value = None
         if key == 'concentration_g_per_mL' and value is not None:
-            value = value / 1000.0                  # the cell is in mg/mL
+            value = value * MG_PER_ML_TO_G_PER_ML   # the cell is in mg/mL
         params[key] = value
         # Rebuild after the editor has closed, not from inside its commit.
         QtCore.QTimer.singleShot(0, self._refresh)
@@ -380,14 +356,14 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
                 # The name cell is the exception: it carries the identity card
                 # every name in the program carries, its own full text first.
                 if col == self._NAME_COL and lm is not None:
-                    card = measurement_hover_card(lm)
+                    card = measurement_hover_card(lm, run_name=self.controller.current_run_name)
                     item.setToolTip(f'{card}\n\n{reason}' if reason else card)
                 elif reason:
                     item.setToolTip(reason)
                 elif editable:
                     item.setToolTip(
                         'Double-click to edit: a trace carries no angle or '
-                        'concentration of its own (c is in mg/mL; 0 = a blank).')
+                        'concentration of its own (c = 0 is a blank).')
                 self.table.setItem(row, col, item)
 
     def _draw(self) -> None:
@@ -413,8 +389,8 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
 
     # ---------------------------------------------------------- action ---
     def _on_derive(self) -> None:
-        # Creating measurements mutates the workspace and regroups, so it is
-        # refused while a fit is in flight -- the same guard every commit path uses.
+        # Creating measurements mutates the workspace, so it is refused while a fit
+        # is in flight -- the same guard every commit path uses.
         if runner().is_busy:
             busy_notice(self)
             return
@@ -422,18 +398,9 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
         if not item_ids:
             self.status.setText('Tick at least one run to derive from.')
             return
-        text = self.dn_dc_edit.text().strip()
-        dn_dc = None
-        if text:
-            try:
-                dn_dc = float(text)
-            except ValueError:
-                QtWidgets.QMessageBox.warning(
-                    self, 'dn/dc', 'dn/dc must be a number, or blank.')
-                return
         try:
             out = self.controller.derive_static_points(
-                item_ids, dn_dc_mL_per_g=dn_dc,
+                item_ids,
                 trace_params={i: self._trace_params.get(i, {}) for i in item_ids
                               if i in self.controller.workspace.traces},
                 template_sample_id=self.sample_id)
@@ -443,13 +410,15 @@ class _DerivedIntensityTab(QtWidgets.QWidget):
             return
         self.flag_label.clear()
         self._series = out['series']
-        status = ('Created {0} SLS measurement(s) from {1} run(s). Calibrate and '
+        status = ('Created {0} SLS run(s) from {1} ticked row(s). Calibrate and '
                   'analyze them on the Analysis sub-tab.'.format(
                       len(out['item_ids']), len(item_ids)))
-        # The controller's own sentence for the earlier derived points this derive
-        # replaced, its last note: an event of this press, so it rides the status line.
-        if out.get('superseded') and out['notes']:
-            status += ' ' + out['notes'][-1]
+        # The controller's own sentence for this press, an event of it, so it rides the
+        # status line, from a line of its own (a blank switch opens with its bullet): the
+        # earlier derived points it replaced, or a solvent blank it gave or moved. A
+        # series' own notes stay in the notes block.
+        if out.get('notice'):
+            status += '\n' + out['notice']
         self.status.setText(status)
         self.notes_block.show_notes(
             [(_EMPTY if s.concentration_g_per_mL is None

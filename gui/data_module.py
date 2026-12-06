@@ -2,221 +2,434 @@
 gui/data_module.py
 ==================
 
-The Data tab: confirm and manage the physical parameters of the selected
-measurement. This is the home of the parser "confirmation step" (parse -> blanks
--> user fills -> commit) and the place where shared per-sample parameters are
-entered once and propagated across the sample: `_on_cell_changed` hands each edit
-to `controller.edit_param`, and `_apply_edits_to_selection` carries the edits
-across the highlighted measurements through `controller.apply_pending_edits`.
+The Data tab: confirm and manage the physical parameters of the loaded runs. This is the
+home of the parser "confirmation step" (parse -> blanks -> user fills -> commit).
 
-It owns the editable parameter table, the Update (commit) / Undo (revert to
-committed) buttons, the changed-since-commit highlighting, and a pending-update
-indicator. It runs NO analysis -- the analysis modules (DLS, SLS) read the
-committed parameters. All edits go through the controller (invariant: widgets
-never touch the engine or the data model directly).
+It shows the focused run's SAMPLE: a panel of the sample's identity, its display name and
+the properties of its solute and solvent, each stored once on the sample, over two runs
+grids, the sample's DLS runs and its SLS series, one row per run and one column per field
+the run stores. The panel's rows and the grids' columns are built from the owner rosters
+(`core.sample.IDENTITY_FIELDS`, `SAMPLE_PROPERTY_FIELDS`, `RUN_FIELDS`), filtered to the
+fields each measurement kind reads (`core.workspace.DLS_PARAM_KEYS`, `SLS_PARAM_KEYS`),
+and the field table (`gui.field_labels.FIELD_SPECS`), read when the tab is built, so a new
+field is one roster entry and one table row, never a hand-listed row or column.
 
-It exposes a `committed` signal so the shell can re-group and refresh the sidebar
-after a commit (committing can change a measurement's sample identity).
+Every value, tag, pending flag and offer is read through the controller's views
+(`Controller.sample_view`, `Controller.measurement_view`, `Controller.library_supply`), and
+the library's facts at the panel's nominal temperature through
+`Controller.sample_library_value`: the tab evaluates the solvent library nowhere itself. A
+panel edit is written to every sample selected in the sidebar whose runs read the field
+(`Controller.set_sample_property`), a grid cell edit to its run (`Controller.set_param`),
+and a value typed into one cell of a selection of cells in one column to every selected
+cell's run, a typed label numbered in sidebar order. Each value carries the mark of where
+it came from (`gui.widgets.MARK_FOR_ORIGIN`); a value the user typed carries none.
+
+The solvent decides who supplies the solvent refractive index and the viscosity
+(`core.sample.library_supplies`). For a solvent the library carries, either list, both are
+greyed, read-only and marked: the panel's viscosity shows the library's value at the
+sample's nominal temperature, each run's index the value at the run's own temperature and
+the sample's wavelength, and an "η used" column appears beside the runs whose own
+temperature gives another viscosity. Outside the record's validated range the value is the
+library's form extrapolated: the cell says "(extrapolated)" and its tooltip names the
+range. Where the library has no number (no temperature or wavelength yet) the cell says
+what is missing. A value stored earlier is kept, unused, and shows again when the solvent
+is renamed to one the library does not carry; naming one's own solvent through Other… is
+the way to enter one's own values, which are then used as given.
+
+It owns the Update (commit), Discard (drop every pending edit) and Clear all (blank the
+selected samples' properties) buttons, pinned below the scrolled body so they are always in
+view, the pending tint and the pending indicator. It runs NO analysis. It exposes a
+`committed` signal so the shell can refresh the sidebar after a commit (committing can
+change a sample's identity and merge samples), and `run_focus_requested` when a grid row
+is chosen, which the shell answers as a sidebar click on that run.
+
+The tab's public read and action methods (`cell_state`, `edit_panel`, `edit_cell`,
+`edit_column`, `press_update` and the rest) drive the same handlers a user's gestures
+drive, so a script can work the tab without reaching into its widgets.
 """
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import dataclasses
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+import core.sample as _sample
+import core.workspace as _ws
 from core import units as U
 from core.data_models import implausible_metadata_reasons
-from core.naming import measurement_display_name, measurement_hover_card
-from core.workspace import DLS_PARAM_KEYS, SLS_PARAM_KEYS, blank_labels
 from core.formatting import format_fixed_sig, format_value_at_uncertainty
-from gui.field_labels import CHAIN_TYPE_LABELS, PARAM_LABELS
-from gui.help import section_header
+from core.naming import measurement_display_name, measurement_hover_card, source_file_name
+from core.sample import LIBRARY_FIELDS, FieldView, LibraryValue
+from core.workspace import VENDOR_SOLVENT_RECORD_KEYS, blank_labels
+from gui import field_labels as _fl
+from gui.field_labels import CHAIN_TYPE_LABELS, FieldSpec
+from gui.help import HelpBadge, section_header
 from gui.solvent_picker import OTHER_DATA, index_of_solvent, populate_solvent_combo
-from gui.theme import ThemedLabel, set_flag, color as theme_color, token as theme_token
-from gui.widgets import (SourcePicker, confirm_regroup_losses,
-                         sidebar_measurement_order)
+from gui.theme import (ThemedLabel, set_flag, color as theme_color, edited_style,
+                       token as theme_token)
+from core.sample import COUNT_RATE_SOURCE_WORDS
+from gui.widgets import (MARK_FOR_ORIGIN, MARK_SENTENCE,
+                         MARK_SIZE, PENDING_UPDATE, TOLERANCE_PM_HINT, SourcePicker,
+                         confirm_sample_ask, mark_icon,
+                         mark_legend_entry,
+                         mark_tooltip, run_view_or_none, sidebar_measurement_order)
 from gui.worker import busy_notice, runner
 
 
-# Internal field name -> user-facing label. Unit labels live in the dedicated Unit
-# column, so no name carries a unit suffix. The map is shared (the DLS skipped-run
-# warnings humanize field names from it too) — its single source of truth is
-# gui/field_labels.py.
-_PARAM_LABELS = PARAM_LABELS
-_STRING_KEYS = {'label', 'polymer_name', 'solvent_name', 'mw_fraction'}
-# Polarization/analyzer geometry: a dropdown, not a typed value. The blank label
-# means "unspecified" (None) -- ordinary polarized DLS, ignored by the depolarized
-# analysis. Only VV + VH correlograms pair into D_r; VU is record-only.
-_GEOMETRY_KEY = 'analyzer_geometry'
+# ---------------------------------------------------------------------------
+# The rows and columns, from the rosters and the field table
+# ---------------------------------------------------------------------------
+
+def _kind_reads(kind: str) -> Tuple[str, ...]:
+    """The fields a measurement of `kind` ('dls' or 'sls') is analysed with, read from
+    `core.workspace` when called. KeyError for another kind."""
+    return {'dls': _ws.DLS_PARAM_KEYS, 'sls': _ws.SLS_PARAM_KEYS}[kind]
+
+
+def panel_fields(kinds: Iterable[str]) -> Tuple[str, ...]:
+    """The sample panel's rows, in order, for a sample holding runs of `kinds`: the
+    identity (`core.sample.IDENTITY_FIELDS`), then the sample's own label fields (the
+    display name), then each property (`core.sample.SAMPLE_PROPERTY_FIELDS`) a measurement
+    kind present reads; every property for a sample with no runs. Read from the rosters
+    when called."""
+    kinds = tuple(kinds)
+    read = set().union(*(_kind_reads(k) for k in kinds)) if kinds else None
+    identity = tuple(_sample.IDENTITY_FIELDS)
+    properties = tuple(_sample.SAMPLE_PROPERTY_FIELDS)
+    own = tuple(f for f in _sample.SAMPLE_FIELDS if f not in identity and f not in properties)
+    return identity + own + tuple(f for f in properties if read is None or f in read)
+
+
+def grid_fields(kind: str) -> Tuple[str, ...]:
+    """The runs grid's field columns, in order, for runs of `kind`: the run's fields
+    (`core.sample.RUN_FIELDS`) the kind reads. Read from the rosters when called."""
+    read = set(_kind_reads(kind))
+    return tuple(f for f in _sample.RUN_FIELDS[kind] if f in read)
+
+
+def _spec(key: str) -> FieldSpec:
+    """The field table's row for `key` (`gui.field_labels.FIELD_SPECS`, read when
+    called); a field the table lacks is shown under its own name, as plain text."""
+    return _fl.FIELD_SPECS.get(key) or FieldSpec(key)
+
+
+#: The runs grid's columns that are not fields: the run's file name, the viscosity each DLS
+#: run's fit receives from the library, and a run's file value of a sample field
+#: ('<field>:file').
+FILE_COLUMN = 'file'
+ETA_USED_COLUMN = 'eta_used'
+FILE_VALUE_SUFFIX = ':file'
+
+# Where a grid cell keeps its mark's name, whether it is greyed, and its dropdown choices.
+_MARK_ROLE = QtCore.Qt.ItemDataRole.UserRole + 1
+_GREYED_ROLE = QtCore.Qt.ItemDataRole.UserRole + 2
+_CHOICES_ROLE = QtCore.Qt.ItemDataRole.UserRole + 3
+
+# The focused run's row in a grid carries this glyph in its row header, the others none.
+_FOCUS_GLYPH = '▸'
+
+# Polarization: unspecified (None) is ordinary polarized DLS, which the depolarized analysis
+# ignores; only VV + VH correlograms pair into D_r, VU is record-only. Chain type: the
+# sample's architecture label for the Cross-Sample branching factors g and h.
 _GEOMETRY_BLANK = '—'
-_GEOMETRY_OPTIONS = (_GEOMETRY_BLANK, 'VV', 'VH', 'VU')
-# Chain type: a sample-level architecture label (Linear reference / Branched target)
-# for the Cross-Sample branching contraction factors g and h. A fixed-vocabulary combo
-# like geometry, but SHARED across the sample's measurements like the solvent name
-# (entered once, propagated) -- so it is committed via set_shared_param and rides the
-# normal Update / dirty-highlight / Reset machinery.
-_CHAIN_TYPE_KEY = 'chain_type'
-_CHAIN_TYPE_BLANK = '—'
-_CHAIN_TYPE_TO_DISPLAY = CHAIN_TYPE_LABELS  # stored -> display
-_CHAIN_TYPE_OPTIONS = (_CHAIN_TYPE_BLANK, *CHAIN_TYPE_LABELS.values())
-_CHAIN_TYPE_TO_STORED = {shown: stored for stored, shown in CHAIN_TYPE_LABELS.items()}
-# Solvent blank: which c = 0 series THIS SLS series is referenced against. A dropdown
-# over the sample's blanks (stored as the blank's item_id, never a filename) whose
-# first entry is the automatic pairing -- the blank from this series' own source file,
-# else the sample reference (Workspace.solvent_reference_for). Per-measurement like
-# geometry; the row is hidden on a blank itself (and is an SLS key only). How the pairing was
-# made is computed on demand (Controller.solvent_blank_status) and shown in the combo's tooltip.
-_BLANK_KEY = 'solvent_blank_item_id'
+_COMBO_CHOICES = {
+    'analyzer_geometry': ((_GEOMETRY_BLANK, None), ('VV', 'VV'), ('VH', 'VH'), ('VU', 'VU')),
+    'chain_type': ((_GEOMETRY_BLANK, None),
+                   *((shown, stored) for stored, shown in CHAIN_TYPE_LABELS.items())),
+}
+# The solvent-blank dropdown's first entry: the automatic pairing
+# (`Workspace.solvent_reference_for`, its rules `core.workspace.resolve_series_blank`'s): for
+# an average of series the blank its series use, else the blank from this series' own source
+# file, else the sample's reference, either redirected to an averaged blank made from it.
 _BLANK_AUTO = 'auto'
-# The typed stand-in for a solvent blank that was never measured: the solvent's intensity
-# AT 90 DEGREES, in the loaded file's own units. Greyed out whenever the sample holds a
-# measured blank (which always wins), so the field can never look like it is in use when
-# it is not. A sample-shared SLS key, entered once, like dn/dc.
-_BLANK_I90_KEY = 'solvent_blank_intensity_90deg'
-# Solvent name: a CLOSED dropdown over all library solvents (gui/solvent_picker.py)
-# plus an "Other…" entry that reveals a text box for a solvent the library does not
-# carry. Picking one re-derives n and (for DLS) viscosity from the library, as does a library
-# name typed through Other… (matched ignoring case and surrounding spaces); any other typed
-# name auto-fills nothing.
-_SOLVENT_KEY = 'solvent_name'
-# Every row whose value cell is a combo widget (tinted, not the hidden item).
-_COMBO_KEYS = (_GEOMETRY_KEY, _CHAIN_TYPE_KEY, _SOLVENT_KEY, _BLANK_KEY)
-# The two auto-fillable, provenance-tagged fields, and their sidecar source keys
-# (mirrors app.controller._SOLVENT_SOURCE_KEYS). A teal "library" dot is painted on
-# these cells' DecorationRole; a direct edit claims the field as user-owned.
-_SOLVENT_VALUE_KEYS = ('solvent_refractive_index', 'viscosity_Pa_s')
-_SOLVENT_SOURCE_KEYS = {
-    'solvent_refractive_index': 'solvent_refractive_index_source',
-    'viscosity_Pa_s': 'viscosity_Pa_s_source',
+# The way out of the library's values, said in the library note wherever the library has no
+# value or extrapolates; the ? badge says it always.
+_OWN_VALUES_HINT = ('To use your own values, name your solvent through Other… with a '
+                    'name the library does not carry (for example “water, 5 mM NaCl”).')
+# What a cell the library supplies shows in place of a value it has none for, by its
+# reason (`core.sample.library_value`).
+_REFUSED_CELL_TEXT = {
+    'no value': 'no library value here',
+    'need a temperature': 'needs a temperature',
+    'need both temperature and wavelength': 'needs a temperature and wavelength',
 }
-# The mean count rate and the sidecar recording where it came from (mirrors
-# app.controller._MEAN_CR_KEY / _MEAN_CR_SOURCE_KEY): 'trace:*', 'vendor', 'generator'
-# (a synthetic draw's own rate), 'replicate:mean' (a replicate average's) or 'user'.
-_MEAN_CR_KEY = 'mean_count_rate_cps'
-_MEAN_CR_SOURCE_KEY = 'mean_count_rate_cps_source'
-# Numeric params the user may enter in a choice of units (canonical value stored).
-# Maps the param key -> the units-module quantity name.
-_QUANTITY = {
-    'concentration_g_per_mL': 'concentration',
-    'temperature_K': 'temperature',
-    'viscosity_Pa_s': 'viscosity',
-    # A unit picker rather than a fixed cps cell: the vendor scalar in an ALV file
-    # is printed in kHz, and forcing a hand conversion is exactly the unit-slip
-    # class the plausibility note exists to catch.
-    'mean_count_rate_cps': 'intensity',
+# The qualifier a library value extrapolated outside its record's validated range carries
+# in its cell, beside its tooltip's note naming the range (words, never colour alone).
+_EXTRAPOLATED_MARK = '(extrapolated)'
+# A run's blank temperature cell shows its sample's nominal one, greyed: what its fit uses.
+_NOMINAL_TIP = ("From the sample's nominal temperature; type a value for this run to "
+                "override.")
+# The panel's library viscosity is the value at the nominal temperature.
+_LIBRARY_VISCOSITY_TIP = "Evaluated at each run's temperature when a fit is built."
+# The grids' column headers that read otherwise than the panel row of the same field, and
+# the columns that are not fields. Checked before `_ROW_TOOLTIPS`.
+_COLUMN_TOOLTIPS = {
+    FILE_COLUMN: "The run's file name, without its extension.",
+    ETA_USED_COLUMN: (
+        "The viscosity each run's fit receives: the solvent library's value at the run's "
+        "own temperature, shown while one differs from the panel's value at the nominal "
+        "temperature (Theory Guide §1.3)."),
+    'temperature_K': (
+        "Each run's measured temperature, the one Stokes–Einstein's kT and the fits use "
+        "(Theory Guide §1.3; Manual §6.1.1)."),
 }
+_FILE_VALUE_TIP = ("What each run's file stated for this sample property, which no fit "
+                   "uses. Shown while a file's value differs from the panel's "
+                   "(Manual §6.1.2).")
+# A display unit, on the panel's unit pickers and the grids' header unit menus.
+_UNIT_TIP = ("Every value of this quantity in the tab's cells is shown, and typed, in this "
+             'unit; changing it changes no stored value.')
+_COLUMNS_MENU_TIP = ('The optional columns, hidden while no run of the sample holds a '
+                     'value; a column holding one is always shown.')
+_SOLVENT_TIP = (
+    "Part of the sample's identity. A solvent the library carries supplies the refractive "
+    "index and the viscosity at each run's own temperature and wavelength "
+    "(Theory Guide §1.1; Manual §6.3).")
+_CHAIN_TYPE_TIP = (
+    'Chain architecture of this sample, used by the Cross-Sample branching contraction '
+    'factors (Theory Guide §5.3–5.4).')
 
-# Every cell that carries a provenance dot: param key -> the method that returns
-# (dot token or None, tooltip). Data rather than a chain of branches, because the
-# trace family will add more of these and a per-field `elif` inside the paint loop
-# is how two of them end up disagreeing about the no-dot case.
-_PROVENANCE_FIELDS = {
-    'solvent_refractive_index': '_solvent_dot',
-    'viscosity_Pa_s': '_solvent_dot',
-    'mean_count_rate_cps': '_count_rate_dot',
-}
-# Numeric params with a single fixed unit (already human-scale): shown, not chosen.
-_FIXED_UNIT = {
-    'angle_deg': '°',
-    'wavelength_nm': 'nm',
-    'dn_dc_mL_per_g': 'mL/g',
-}
-
-# Passive tooltips on specific parameter-row LABELS (calculation nuance, honouring the
-# global "Show tooltips" gate at render). Kept terse; how-to lives in the group ? badge.
+# Passive tooltips on the panel's row labels and the grids' column headers (calculation
+# nuance, honouring the global "Show tooltips" gate at render). How-to lives in the ? badge.
 _ROW_TOOLTIPS = {
-    'label': (
-        'A short name of your own, shown wherever the measurement appears and added to '
-        'its sample and angle rather than replacing them, so “3” is enough. Left blank, '
-        'the file name is used without its extension; the label changes no grouping '
+    'polymer_name': (
+        "Part of the sample's identity, with the solvent, the nominal temperature and the "
+        "wavelength (Manual §6.3). An edit that gives the sample another sample's identity, "
+        'all four parts set, merges the two at Update.'),
+    'temperature_K': (
+        "Part of the sample's identity, and the temperature that a run with none of its "
+        'own uses (Manual §6.1.1).'),
+    'name': (
+        "Shown in place of the name the sample's identity gives; it changes no grouping "
         'and no analysis.'),
+    'viscosity_Pa_s': (
+        'The viscosity η₀ of the medium, which sets the hydrodynamic radius through '
+        'Stokes–Einstein (Theory Guide §1.3; Manual §6.1.1).'),
+    'solvent_refractive_index': (
+        "The solvent's refractive index at the sample's wavelength and this run's "
+        'temperature, which sets q (Theory Guide §1.2; Manual §6.3).'),
+    'angle_deg': (
+        'The scattering angle θ, which with the wavelength and the solvent index sets q '
+        '(Theory Guide §1.2).'),
+    'mw_fraction': (
+        'A partition tag: runs of one sample whose fractions differ are never fitted or '
+        'averaged together.'),
+    'analyzer_geometry': (
+        'Polarization geometry of this correlogram (Theory Guide §1.6.1). The DDLS '
+        'sub-tab pairs a VV with a VH at each angle to extract rotational diffusion.'),
+    'label': (
+        'A short name of your own, shown wherever the run appears (Manual §6.1.2). It '
+        'changes no grouping and no analysis.'),
     'solvent_blank_item_id': (
-        'The c = 0 solvent measurement subtracted from this series to form its excess '
-        'Rayleigh ratio (Theory-and-Equations-Guide §1.7). “auto” takes the blank from '
-        'this series\' own file, else the sample\'s reference blank (the first loaded); '
-        'the dropdown\'s tooltip names the blank in use and why.'),
+        'The c = 0 solvent run subtracted from this series to form its excess '
+        'Rayleigh ratio (Theory Guide §1.7; Manual §6.1.5).'),
     'mean_count_rate_cps': (
-        'Average photon count rate of this run, in the unit beside it. The nonlinear '
-        'cumulant and distribution fits read it in their default residual weight '
-        '(Theory-and-Equations-Guide §3.2.9), and Derived Intensity builds static '
-        'points from it.'),
+        'The Nonlinear cumulant and the distribution fits read it in their default '
+        'residual weight (Theory Guide §3.2.9; Manual §6.1.4).'),
     'solvent_blank_intensity_90deg': (
-        'The pure solvent\'s reading at 90°, in the loaded intensity column\'s units, '
-        'before dark-count subtraction; used only when the sample has no measured '
-        'c = 0 blank, and empty or zero subtracts no solvent. It is scaled by 1/sin θ '
-        'at each angle, not subtracted uniformly, and every result on it is flagged '
-        'unreliable, Rg included (Theory-and-Equations-Guide §1.7.2).'),
+        "The pure solvent's reading at 90°, in the loaded intensity column's units, "
+        'before dark-count subtraction. It stands in for a solvent blank that was never '
+        'measured (Manual §6.6). Every result computed on it is flagged unreliable, Rg '
+        'included (Theory Guide §1.7.2).'),
     'dn_dc_mL_per_g': (
-        'Refractive-index increment of this solute in this solvent; the program never '
-        'computes or looks one up (a file that records one fills it), since the optical '
-        'constant goes as its square and an error enters Mw squared. Blank puts only Mw and the absolute A₂ on a flagged '
-        'arbitrary scale; zero is refused, a negative value accepted '
-        '(Theory-and-Equations-Guide §1.5).'),
+        'Refractive-index increment of this solute in this solvent (Theory Guide §1.5). '
+        'A blank cell puts Mw and the absolute A₂ on a flagged arbitrary scale '
+        '(Manual §6.5).'),
     'solute_refractive_index': (
-        'Refractive index of the particle or solute itself, not the solvent\'s and not '
-        'dn/dc; optional, never proposed. It sets the contrast m = solute / solvent '
-        'index for the DLS RDG and Mie weightings and the SLS Mie fit, and is the core '
-        'index of the core–shell fit (Theory-and-Equations-Guide §3.7, §4.10 and §4.11).'),
+        "Refractive index of the particle or solute itself, not the solvent's and not "
+        'dn/dc. It sets the contrast m = solute / solvent index for the DLS RDG and Mie '
+        'weightings and the SLS Mie fit (Theory Guide §4.10; Manual §9.1.2).'),
     'shell_refractive_index': (
-        'Refractive index of the shell of a core–shell (coated) particle; optional, never '
-        'proposed. Only the SLS core–shell fit reads it, pairing it with the solute '
-        '(core) index into the contrasts m1 = core / solvent and m2 = shell / solvent '
-        '(Theory-and-Equations-Guide §4.11).'),
+        'Refractive index of the shell of a core–shell (coated) particle. Only the SLS '
+        'core–shell fit reads it (Theory Guide §4.11).'),
+    'concentration_g_per_mL': (
+        "On an SLS series, 0 marks the solvent blank. An empty cell puts the series' Mw "
+        'on an arbitrary scale (Theory Guide §4.3; Manual §9.1.2).'),
+    'wavelength_nm': (
+        "Part of the sample's identity, used by every run of the sample (Manual §7.1)."),
 }
 
 
 def _fmt_num(x: float) -> str:
     """Clean numeric display: no float-noise tail (0.00089, not 0.000890000…1)."""
     return f'{x:.10g}'
-# A changed-but-uncommitted cell is flagged with a calm, theme-aware tint from the
-# `edited_bg`/`edited_fg` tokens (never a raw `Qt.GlobalColor.yellow`, which freezes on a
-# theme switch and fails contrast in dark mode — style guide §1 R1.4, §2 R2.4). The tint
-# is resolved at paint time in `_refresh_dirty`; the meaning is ALSO carried by a
-# non-colour cue (italic cell text) so it survives colour-blindness (§10 R10.1).
 
 
-class _EnterAdvanceDelegate(QtWidgets.QStyledItemDelegate):
-    """Value-cell editor delegate that fires `enter_pressed` when the user commits a
-    cell with Return/Enter, so the table can advance focus to the next field.
-    The open editor is a child QLineEdit that consumes the
-    key, so a table-level keyPressEvent wouldn't see it — hooking the editor's
-    `returnPressed` is the reliable signal."""
+def _empty(value: Any) -> bool:
+    """Whether a stored value is an empty cell: nothing stored, or a blank string."""
+    return value is None or (isinstance(value, str) and not value.strip())
 
-    enter_pressed = QtCore.Signal()
 
-    def createEditor(self, parent, option, index):
-        editor = super().createEditor(parent, option, index)
-        if isinstance(editor, QtWidgets.QLineEdit):
-            editor.returnPressed.connect(self.enter_pressed)
-        return editor
+@dataclass(frozen=True)
+class CellState:
+    """What one cell of the tab shows: its text, the mark of where its value came from (a
+    `gui.widgets.MARK_SENTENCE` key, None for a value the user typed or an empty cell),
+    its tooltip, whether its edit is pending (tinted), whether the user may edit it, and
+    whether it is greyed (a value the user does not own here, or one not in use)."""
+    text: str
+    mark: Optional[str]
+    tooltip: str
+    pending: bool
+    editable: bool
+    greyed: bool
+
+
+@dataclass(frozen=True)
+class CellPaint:
+    """How one cell is painted, read off its widget: the background and text colours as
+    '#rrggbb' (None where the theme's own colour applies), and whether its text is
+    italic, the cue of a pending edit that does not ride on colour."""
+    background: Optional[str]
+    foreground: Optional[str]
+    italic: bool
+
+
+@dataclass(frozen=True)
+class _Cell:
+    """What one cell is to show, computed from the views before it is applied."""
+    text: str = ''
+    mark: Optional[str] = None
+    tooltip: str = ''
+    pending: bool = False
+    editable: bool = True
+    greyed: bool = False
+    choices: Tuple[Tuple[str, Any], ...] = ()
+    placeholder: str = ''
+
+
+class _ChoiceDelegate(QtWidgets.QStyledItemDelegate):
+    """Edits a grid cell whose value is one of a fixed list (polarization, a series'
+    solvent blank) with a dropdown over the cell; any other cell with the default editor.
+    The choices ride the cell (`_CHOICES_ROLE`), so the grid's own text is what is edited
+    and an edit reaches the grid's `itemChanged` like any other.
+
+    Qt emits no `itemChanged` for a cell set to the text it already holds, so text the
+    user typed that equals the cell's own (a column edit typed into a cell that already
+    shows the value, a run pinned to the nominal temperature its cell shows greyed) is
+    handed on by `typed_unchanged`; a cell clicked into and left untyped is not."""
+
+    typed_unchanged = QtCore.Signal(QtCore.QModelIndex)
+
+    def createEditor(self, parent, option, index):            # noqa: N802 -- Qt override
+        choices = index.data(_CHOICES_ROLE)
+        if not choices:
+            return super().createEditor(parent, option, index)
+        combo = QtWidgets.QComboBox(parent)
+        combo.addItems([shown for shown, _stored in choices])
+        combo.activated.connect(lambda _i, c=combo: self._finish(c))
+        return combo
+
+    def setEditorData(self, editor, index):                   # noqa: N802 -- Qt override
+        if isinstance(editor, QtWidgets.QComboBox):
+            found = editor.findText(index.data(QtCore.Qt.ItemDataRole.DisplayRole) or '')
+            editor.setCurrentIndex(max(found, 0))
+            return
+        super().setEditorData(editor, index)
+
+    def setModelData(self, editor, model, index):             # noqa: N802 -- Qt override
+        if isinstance(editor, QtWidgets.QComboBox):
+            model.setData(index, editor.currentText(), QtCore.Qt.ItemDataRole.EditRole)
+            return
+        before = index.data(QtCore.Qt.ItemDataRole.EditRole)
+        super().setModelData(editor, model, index)
+        if (isinstance(editor, QtWidgets.QLineEdit) and editor.isModified()
+                and index.data(QtCore.Qt.ItemDataRole.EditRole) == before):
+            self.typed_unchanged.emit(index)
+
+    def _finish(self, editor) -> None:
+        self.commitData.emit(editor)
+        self.closeEditor.emit(editor)
+
+
+class _GridHeader(QtWidgets.QHeaderView):
+    """A runs grid's column header. A press on a section, or a drag across sections,
+    selects whole columns, the gesture a column edit starts from; `selecting` is True
+    while the header's own press or drag runs, so the tab tells that selection from a
+    cell's (`DataModule._on_grid_selection`). In a grid of one run a column is one cell, so
+    nothing in the selection itself says which made it. The flag is set and cleared around
+    each event, so no event that never arrives can leave it set."""
+
+    def __init__(self, parent: QtWidgets.QWidget) -> None:
+        super().__init__(QtCore.Qt.Orientation.Horizontal, parent)
+        self.selecting = False
+        # As QTableView sets up its own header.
+        self.setSectionsClickable(True)
+        self.setHighlightSections(True)
+
+    def mousePressEvent(self, event) -> None:                 # noqa: N802 -- Qt override
+        self.selecting = True
+        try:
+            super().mousePressEvent(event)
+        finally:
+            self.selecting = False
+
+    def mouseMoveEvent(self, event) -> None:                  # noqa: N802 -- Qt override
+        self.selecting = True
+        try:
+            super().mouseMoveEvent(event)
+        finally:
+            self.selecting = False
+
+
+class _PanelRow:
+    """The widgets of one sample-panel row: label, mark, editor (with the Other… box for
+    the solvent), unit and From… picker."""
+
+    def __init__(self, field: str) -> None:
+        self.field = field
+        self.label: Optional[QtWidgets.QLabel] = None
+        self.mark: Optional[QtWidgets.QLabel] = None
+        self.editor: Optional[QtWidgets.QWidget] = None
+        self.other: Optional[QtWidgets.QLineEdit] = None
+        self.unit: Optional[QtWidgets.QWidget] = None
+        self.picker: Optional[SourcePicker] = None
+
+
+class _Grid:
+    """One runs grid and its title row: the measurement kind, its columns' keys and its
+    rows' runs, and the Columns ▾ menu's entry per optional field."""
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind
+        self.title_row: Optional[QtWidgets.QWidget] = None
+        self.table: Optional[QtWidgets.QTableWidget] = None
+        self.columns_button: Optional[QtWidgets.QToolButton] = None
+        self.actions: Dict[str, QtGui.QAction] = {}
+        self.columns: Tuple[str, ...] = ()
+        self.runs: Tuple[str, ...] = ()
 
 
 class DataModule(QtWidgets.QWidget):
-    """Parameter confirmation surface for the selected measurement."""
+    """Parameter confirmation surface for the focused run's sample."""
 
-    committed = QtCore.Signal()   # emitted after a commit (grouping may change)
+    committed = QtCore.Signal()            # emitted after a commit (grouping may change)
+    run_focus_requested = QtCore.Signal(str)   # a grid row chosen: focus that run
 
     def __init__(self, controller, parent=None) -> None:
         super().__init__(parent)
         self.controller = controller
         self.item_id: Optional[str] = None
-        # Every measurement highlighted in the sidebar (the focused one is item_id).
-        # On commit, edits to the focused measurement are applied to all of these.
+        self._sample_id: Optional[str] = None
+        # Every measurement highlighted in the sidebar (the focused one is item_id): a
+        # panel edit reaches each of their samples.
         self._selected_ids: Tuple[str, ...] = ()
-        self.keys: Tuple[str, ...] = ()
         self._suppress = False
-        # The solvent row's (closed combo, Other text box) pair, and whether the user
-        # has chosen Other but not yet typed a name. Rebuilt per measurement in
-        # _build_solvent_cell; None while no solvent row exists (an SLS/DLS key set
-        # always has one, but set_measurement(None) clears the table).
-        self._solvent_widgets: Optional[Tuple[QtWidgets.QComboBox,
-                                              QtWidgets.QLineEdit]] = None
+        self._panel_keys: Tuple[str, ...] = ()
+        self._panel_rows: Dict[str, _PanelRow] = {}
+        # Whether the user chose Other… for the solvent and has not typed a name yet.
         self._solvent_other_mode = False
-        # Current display unit per quantity (canonical value is always what's
-        # stored). Defaults to the human-scale unit; the user's choice persists
-        # across measurement switches within the session.
-        self._units = {q: U.default_unit(q) for q in _QUANTITY.values()}
+        # The display unit per quantity (the stored value is always canonical), shared by
+        # the panel and both grids, kept across samples within the session.
+        self._units: Dict[str, str] = {}
+        # An optional column the user showed from Columns ▾, by (kind, field).
+        self._optional_shown: Dict[Tuple[str, str], bool] = {}
+        self._estimate_list = False
+        self._grids: Dict[str, _Grid] = {}
         self._build_ui()
         self.set_measurement(None)
 
@@ -227,466 +440,1085 @@ class DataModule(QtWidgets.QWidget):
         self.header = QtWidgets.QLabel()
         self.header.setWordWrap(True)
         layout.addWidget(self.header)
+        self.selection_line = ThemedLabel('', role='hint', size=11, hide_when_empty=True)
+        self.selection_line.setWordWrap(True)
+        layout.addWidget(self.selection_line)
 
-        layout.addWidget(section_header(
+        self.body_scroll = QtWidgets.QScrollArea()
+        self.body_scroll.setWidgetResizable(True)
+        self.body_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        body = QtWidgets.QWidget()
+        col = QtWidgets.QVBoxLayout(body)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(section_header(
             'Physical Parameters — edit, then Update to apply',
-            'Which parameters each analysis needs:',
+            'The sample, entered once for all its runs:',
             bullets=[
-                '<b>All:</b> solute and solvent name, temperature, wavelength, '
-                'refractive index.',
-                '<b>DLS:</b> + viscosity and scattering angle. <b>SLS:</b> + '
-                'concentration, a calibration and dn/dc, which can stay blank '
-                '(User-Manual §6.5).',
-                'Identity and optics are shared across the sample; concentration and '
-                'angle are per measurement.',
-                'With several measurements highlighted, one typed <b>Label</b> is '
-                'numbered in sidebar order (<b>batch 1</b>, <b>batch 2</b> …, '
-                'zero-padded past nine); other edits apply to all.',
-                '<b>Mean count rate</b> (DLS): applied at load when the file carries '
-                'one; <b>From…</b> offers the other sources, for this run only.',
-                '<b>Enter</b> in a value jumps to the next field.',
-                'Each row, the solvent library and a missing blank: User-Manual §6.1–6.6.',
+                'Every analysis needs solute, solvent, temperature, wavelength and solvent '
+                'index. DLS needs a viscosity for a size. Solute and shell indices are '
+                'optional.',
+                'An edit here reaches every sample selected in the sidebar.',
+                'A library <b>Solvent</b> supplies the index and viscosity, grayed. To type '
+                'your own, name the solvent through <b>Other…</b>.',
+                '<b>From…</b> beside a row fills it with a value a loaded file recorded.',
+                '<b>Chain type</b>: a <b>Linear</b> reference defines the linear Rg–Mw and '
+                'Rh–Mw laws, a <b>Branched</b> target gets g (from Rg) and/or h (from Rh), '
+                'and <b>—</b> is untagged.',
+                'Each field, the library and the marks: Manual §6.',
             ]))
-        self.table = QtWidgets.QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(['Parameter', 'Value', 'Unit'])
-        self.table.verticalHeader().setVisible(False)
-        hdr = self.table.horizontalHeader()
-        # All three columns are user-draggable. The Value column is
-        # no longer forced to Stretch — Stretch made it fill the whole window (the
-        # "huge empty space"), and a stretched column cannot be dragged. Interactive
-        # with a sensible default lets the user size it; trailing space is harmless.
-        hdr.setStretchLastSection(False)
-        hdr.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        hdr.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Interactive)
-        self.table.setColumnWidth(0, 200)
-        self.table.setColumnWidth(1, 260)
-        self.table.setColumnWidth(2, 90)
-        # Single click into a Value cell starts editing — only the
-        # Value column is editable, so navigating Parameter/Unit cells is harmless.
-        self.table.setEditTriggers(
-            QtWidgets.QAbstractItemView.EditTrigger.AllEditTriggers)
-        # Enter in a Value cell commits and jumps to the next field. The
-        # delegate (on the Value column only) reports the Return; we advance deferred so
-        # the editor finishes committing through _on_cell_changed first.
-        self._enter_delegate = _EnterAdvanceDelegate(self.table)
-        self.table.setItemDelegateForColumn(1, self._enter_delegate)
-        self._enter_delegate.enter_pressed.connect(
-            lambda: QtCore.QTimer.singleShot(0, self._advance_to_next_field))
-        self.table.itemChanged.connect(self._on_cell_changed)
-        layout.addWidget(self.table, 1)
-        # (The shared-vs-per-measurement note now lives in the section's "?" help,
-        # so it is no longer repeated as an always-visible line.)
+        self.panel = QtWidgets.QWidget()
+        self._panel_layout = QtWidgets.QGridLayout(self.panel)
+        self._panel_layout.setContentsMargins(0, 0, 0, 0)
+        self._panel_layout.setHorizontalSpacing(6)
+        col.addWidget(self.panel)
 
-        # Provenance legend (the ONE place the dot's meaning + the never-overwrite
-        # rule live as always-visible text; the per-cell tooltips carry only cell
-        # facts). A plain QLabel renders the inline teal-dot HTML; it is re-rendered
-        # on a theme switch by changeEvent (a stylesheet color would freeze).
-        self.legend = QtWidgets.QLabel()
-        self.legend.setWordWrap(True)
-        lf = self.legend.font()
-        lf.setPointSize(max(1, lf.pointSize() - 1))       # smaller, no stylesheet
-        self.legend.setFont(lf)
-        layout.addWidget(self.legend)
-        self._render_legend()
-        # Non-blocking out-of-window note (engine declined to auto-fill / cleared a
-        # stale library value): the user is never blocked — manual entry always works.
-        self.autofill_note = ThemedLabel('', role='hint', size=11)
-        self.autofill_note.setWordWrap(True)
-        layout.addWidget(self.autofill_note)
-        # Passive plausibility note (a likely unit slip in the committed T / n): a
-        # neutral steel ⓘ qualifier, not an alarm — the value is user-owned and used
-        # as entered (invariant 3). Shares its band with the load-time warning via
-        # core.data_models.implausible_metadata_reasons so the two never drift.
+        for kind, title in (('dls', 'DLS runs'), ('sls', 'SLS series')):
+            grid = self._build_grid(kind, title)
+            self._grids[kind] = grid
+            col.addWidget(grid.title_row)
+            col.addWidget(grid.table)
+            if kind == 'dls':
+                col.addWidget(self._build_count_rate_row())
+        self.dls_grid = self._grids['dls'].table
+        self.sls_grid = self._grids['sls'].table
+
+        # The marks shown on the current sample, each icon with its word; data-dependent
+        # chrome, hidden while no measurement is shown.
+        self.legend = QtWidgets.QWidget()
+        legend_row = QtWidgets.QHBoxLayout(self.legend)
+        legend_row.setContentsMargins(0, 0, 0, 0)
+        self._legend_items: Dict[str, Tuple[QtWidgets.QLabel, QtWidgets.QLabel]] = {}
+        for mark in MARK_SENTENCE:
+            icon, word = mark_legend_entry(mark)
+            legend_row.addWidget(icon)
+            legend_row.addWidget(word)
+            self._legend_items[mark] = (icon, word)
+        self._legend_plain = ThemedLabel('plain = typed by you', size=11)
+        legend_row.addWidget(self._legend_plain)
+        legend_row.addStretch(1)
+        col.addWidget(self.legend)
+
+        # Non-blocking note on who supplies the solvent's index and viscosity
+        # (`Controller.library_supply`): the library's reason where it has no value, the
+        # range where it extrapolates, its estimated list, or a solvent it does not carry
+        # whose values are missing. A standing fact, refreshed with the other notes.
+        self.library_note = ThemedLabel('', role='hint', size=11)
+        self.library_note.setWordWrap(True)
+        col.addWidget(self.library_note)
+        self.file_value_note = ThemedLabel('', role='hint', size=11)
+        self.file_value_note.setWordWrap(True)
+        col.addWidget(self.file_value_note)
+        # Passive plausibility note (a likely unit slip in the focused run's T / n): a
+        # neutral ⓘ qualifier, not an alarm -- the value is user-owned and used as entered.
+        # Shares its band with the load-time warning (implausible_metadata_reasons).
         self.plausibility_note = ThemedLabel('', size=11)
         self.plausibility_note.setWordWrap(True)
-        layout.addWidget(self.plausibility_note)
-        # Committed mean count rate vs the linked trace's own mean. Its own label
-        # rather than a share of plausibility_note's: a unit slip in T/n is a
-        # different, safety-relevant fact that must not be crowded out by this one.
-        # Refreshed from _refresh_pending (not from an edit event), because it is a
-        # standing fact about the measurement, not something that happened.
+        col.addWidget(self.plausibility_note)
+        # The focused run's mean count rate against its linked trace's own mean: its own
+        # label, so a unit slip in T / n is never crowded out by this one.
         self.trace_divergence_note = ThemedLabel('', size=11)
         self.trace_divergence_note.setWordWrap(True)
-        layout.addWidget(self.trace_divergence_note)
-        # The mean count rate is the one parameter more than one place can propose,
-        # so it gets the shared offer affordance rather than a bespoke control. It
-        # sits beside the divergence note because the two answer the same question
-        # ("where did this number come from, and does it agree?"), and beneath the
-        # table because it fills a cell rather than being one.
-        cr_row = QtWidgets.QHBoxLayout()
-        cr_row.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(self.trace_divergence_note)
+        col.addStretch(1)
+        self.body_scroll.setWidget(body)
+        layout.addWidget(self.body_scroll, 1)
+
+        # The commit cluster, outside the scrolled body so it is in view by construction.
+        row = QtWidgets.QHBoxLayout()
+        self.update_button = QtWidgets.QPushButton('Update')
+        self.update_button.setToolTip(
+            'If an identity edit gives two samples the same identity, all four parts '
+            'set, they merge (Manual §6.2).')
+        self.update_button.clicked.connect(self._on_update)
+        self.discard_button = QtWidgets.QPushButton('Discard')
+        self.discard_button.setToolTip(
+            'Discard every edit not yet applied with Update, on every run and sample and '
+            'in the calibration, back to the last applied values.')
+        self.discard_button.clicked.connect(self._on_discard)
+        self.clear_all_button = QtWidgets.QPushButton('Clear all')
+        self.clear_all_button.setToolTip(
+            'Clear the properties of the selected samples, keeping their identity, name '
+            "and every run's own values (Manual §6.2).")
+        self.clear_all_button.clicked.connect(self._on_clear_all)
+        row.addWidget(self.update_button)
+        row.addWidget(self.discard_button)
+        row.addWidget(self.clear_all_button)
+        self.pending = ThemedLabel('', role='pending')
+        row.addWidget(self.pending, 1)
+        layout.addLayout(row)
+
+    def _build_grid(self, kind: str, title: str) -> _Grid:
+        """One runs grid under its title row, the row carrying the Columns ▾ menu."""
+        grid = _Grid(kind)
+        grid.title_row = QtWidgets.QWidget()
+        title_layout = QtWidgets.QHBoxLayout(grid.title_row)
+        title_layout.setContentsMargins(0, 6, 0, 0)
+        title_layout.addWidget(ThemedLabel(title, role='header', bold=True))
+        title_layout.addWidget(HelpBadge(
+            'One row per run of the sample:',
+            bullets=[
+                'Select cells in one column and type once to edit them all.',
+                'A <b>Label</b> typed over several is numbered (<b>batch 1</b>, '
+                '<b>batch 2</b> …).',
+                'Click a row to focus that run on every tab.',
+                'Click a header marked ▾ to choose its unit.',
+                '<b>Mean count rate</b>: <b>From…</b> under the DLS grid fills the '
+                'focused run\'s from its file or linked trace.',
+                '<b>Polarization (DDLS)</b>: <b>VV</b> is polarized, <b>VH</b> depolarized, '
+                '<b>VU</b> without an analyzer, and <b>—</b> unspecified, for ordinary DLS.',
+                'Each column: Manual §6.1.2.',
+            ]))
+        grid.columns_button = QtWidgets.QToolButton()
+        grid.columns_button.setText('Columns ▾')
+        grid.columns_button.setToolTip(_COLUMNS_MENU_TIP)
+        grid.columns_button.setPopupMode(
+            QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        grid.columns_button.setMenu(QtWidgets.QMenu(grid.columns_button))
+        title_layout.addWidget(grid.columns_button)
+        title_layout.addStretch(1)
+
+        table = QtWidgets.QTableWidget(0, 0)
+        table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectItems)
+        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked
+                              | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed
+                              | QtWidgets.QAbstractItemView.EditTrigger.AnyKeyPressed)
+        table.setSortingEnabled(False)
+        delegate = _ChoiceDelegate(table)
+        delegate.typed_unchanged.connect(
+            lambda index, g=grid: self._on_grid_item_changed(
+                g, g.table.item(index.row(), index.column())))
+        table.setItemDelegate(delegate)
+        # The body scrolls, not the grid: it takes its content height (`_fit_height`).
+        table.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        table.verticalHeader().setVisible(True)
+        header = _GridHeader(table)
+        table.setHorizontalHeader(header)
+        header.setStretchLastSection(False)
+        header.sectionClicked.connect(lambda logical, g=grid: self._on_header_clicked(g, logical))
+        table.itemChanged.connect(lambda item, g=grid: self._on_grid_item_changed(g, item))
+        table.itemSelectionChanged.connect(lambda g=grid: self._on_grid_selection(g))
+        grid.table = table
+        return grid
+
+    def _build_count_rate_row(self) -> QtWidgets.QWidget:
+        """The focused DLS run's mean count rate source and its From… picker."""
+        holder = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
         self.count_rate_source_label = ThemedLabel('', size=11)
         self.count_rate_picker = SourcePicker(
             'From…', title='Mean count rate',
             prompt='Fill the mean count rate from:')
         self.count_rate_picker.picked.connect(self._on_count_rate_source_picked)
-        cr_row.addWidget(self.count_rate_source_label)
-        cr_row.addWidget(self.count_rate_picker)
-        cr_row.addStretch(1)
-        self._count_rate_row = cr_row
-        layout.addLayout(cr_row)
-        row = QtWidgets.QHBoxLayout()
-        self.update_button = QtWidgets.QPushButton('Update')
-        self.update_button.setToolTip(
-            'Update the edited parameters to the sample. If the change regroups '
-            'samples, stored results follow; you are asked first if a merge '
-            'would drop a hand-entered or picked value.')
-        self.update_button.clicked.connect(self._on_update)
-        self.undo_button = QtWidgets.QPushButton('Undo')
-        self.undo_button.setToolTip(
-            'Step back to the previously applied parameters. With un-applied edits '
-            'showing, the first Undo discards those edits.')
-        self.undo_button.clicked.connect(self._on_undo)
-        self.reset_button = QtWidgets.QPushButton('Reset')
-        self.reset_button.setToolTip(
-            'Clear every entered parameter of the highlighted measurements (a sample '
-            'heading highlights all of them), keeping the scattering angle; nothing is '
-            'applied until Update, and Undo restores them.')
-        self.reset_button.clicked.connect(self._on_reset)
-        row.addWidget(self.update_button)
-        row.addWidget(self.undo_button)
-        row.addWidget(self.reset_button)
-        self.pending = ThemedLabel('', role='pending')
-        row.addWidget(self.pending, 1)
-        layout.addLayout(row)
+        row.addWidget(self.count_rate_source_label)
+        row.addWidget(self.count_rate_picker)
+        row.addStretch(1)
+        self._count_rate_row = holder
+        return holder
 
     # ---------------------------------------------------------- selection ---
     def set_selected_ids(self, item_ids) -> None:
-        """Record which measurements are highlighted in the sidebar.
-        The shell calls this on every selection change; the focused measurement is
-        still set via set_measurement."""
+        """Record which measurements are highlighted in the sidebar. The shell calls this
+        on every selection change; the focused one is set by `set_measurement`. A panel
+        edit reaches each of their samples."""
         self._selected_ids = tuple(item_ids)
+        self._refresh_selection_line()
 
     def set_measurement(self, item_id: Optional[str]) -> None:
-        """Point the table at a measurement (or clear it when None)."""
-        self.item_id = item_id
-        if item_id is None:
-            self.keys = ()
-            self._suppress = True
-            self.table.setRowCount(0)
-            self._suppress = False
-            # Don't repeat "load data" here (the load buttons + status bar already
-            # say it) — just point at the next step.
-            self.header.setText(
-                'No measurement selected — pick one in the Workspace list.')
-            # The identity card goes with the measurement: a header that says nothing is
-            # selected must not name a run on hover (it outlived a removal).
-            self.header.setToolTip('')
-            self._set_enabled(False)
-            self.pending.setText('')
-            self.autofill_note.setText('')
-            self.plausibility_note.setText('')
-            self.trace_divergence_note.setText('')
-            # The provenance legend is data-dependent chrome (R8.2): hide it on an empty
-            # table so an unpopulated tab doesn't explain a dot that isn't there.
-            self.legend.hide()
+        """Show `item_id`'s sample with `item_id` focused, or nothing for None. A run of
+        the sample already shown moves the focus mark, the header, the count-rate row and
+        the focused run's notes and keeps the grids' cell selection; the grids are rebuilt
+        only when the sample, its runs or its columns differ."""
+        sid = None if item_id is None else self.controller.sample_id_of(item_id)
+        if sid is None:
+            self._show_nothing()
+            set_flag(self.plausibility_note, '', problem=False)
+            set_flag(self.trace_divergence_note, '', problem=False)
             return
-
-        lm = self.controller.workspace.measurements[item_id]
-        self.keys = DLS_PARAM_KEYS if lm.kind == 'dls' else SLS_PARAM_KEYS
-        self.legend.show()
-        self._build_rows()
-        self._populate()
-        # Named by the one builder, not by the internal id. The tab's own table
-        # shows every parameter, so the header's hover card is the identity card
-        # every other surface shows -- the id among its lines.
-        self.header.setText(
-            f'<b>{measurement_display_name(lm)}</b> &mdash; '
-            f'{lm.kind.upper()} measurement ({self._raw_summary(lm)})')
-        self.header.setToolTip(measurement_hover_card(lm))
+        self.item_id = item_id
+        runs = self._sample_runs(sid)
+        kinds = tuple(k for k in self._grids if runs[k])
+        keys = panel_fields(kinds)
+        if sid != self._sample_id or keys != self._panel_keys:
+            self._solvent_other_mode = False
+        if keys != self._panel_keys:
+            # Hiding a focused row's box finishes its unfinished typing, which would then
+            # land on the sample now shown; `_show_solvent` guards the same hazard.
+            self._suppress = True
+            try:
+                self._build_panel(keys)
+            finally:
+                self._suppress = False
+        self._sample_id = sid
+        for kind, grid in self._grids.items():
+            columns = self._grid_columns(kind)
+            if runs[kind] != grid.runs or columns != grid.columns:
+                self._build_grid_rows(grid, runs[kind], columns)
         self._set_enabled(True)
-        # A prior measurement's out-of-window hint must not linger on the next one
-        # (autofill only re-runs on a solvent/T/λ edit, never on plain selection).
-        self.autofill_note.setText('')
-        self._refresh_pending()
+        self.legend.show()
+        self._refresh()
 
-    @staticmethod
-    def _raw_summary(lm) -> str:
-        if lm.kind == 'dls':
-            return f'{len(lm.raw.get("delay_times_s", []))} delay points'
-        return f'{len(lm.raw.get("angles_deg", []))} angles'
+    def _show_nothing(self) -> None:
+        self.item_id = None
+        self._sample_id = None
+        self._build_panel(())
+        for grid in self._grids.values():
+            self._build_grid_rows(grid, (), ())
+            grid.title_row.hide()
+            grid.table.hide()
+        self._count_rate_row.hide()
+        # Don't repeat "load data" here (the load buttons and status bar say it); point at
+        # the next step. The identity card goes with the measurement.
+        self.header.setText('No run selected — pick one in the Workspace list.')
+        self.header.setToolTip('')
+        self.selection_line.setText('')
+        self._set_enabled(False)
+        self.pending.setText('')
+        self.library_note.setText('')
+        self.file_value_note.setText('')
+        self.legend.hide()
 
-    # ------------------------------------------------------------- editing ---
-    def _build_rows(self) -> None:
-        self._suppress = True
-        self.table.setRowCount(len(self.keys))
-        for r, key in enumerate(self.keys):
-            name = QtWidgets.QTableWidgetItem(_PARAM_LABELS.get(key, key))
-            name.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
-            name.setData(QtCore.Qt.ItemDataRole.UserRole, key)
-            if key in _ROW_TOOLTIPS:
-                name.setToolTip(_ROW_TOOLTIPS[key])
-            self.table.setItem(r, 0, name)
-            # An empty, non-editable value item always exists (so _refresh_dirty can
-            # address it); for the geometry / solvent rows a combo widget is laid over
-            # it (the underlying item is non-editable — the combo owns the value).
-            value_item = QtWidgets.QTableWidgetItem('')
-            if key in _COMBO_KEYS:
-                value_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
-            self.table.setItem(r, 1, value_item)
-            if key == _GEOMETRY_KEY:
-                self._build_geometry_cell(r)
-            elif key == _CHAIN_TYPE_KEY:
-                self._build_chain_type_cell(r)
-            elif key == _SOLVENT_KEY:
-                self._build_solvent_cell(r)
-            elif key == _BLANK_KEY:
-                self._build_blank_cell(r)
-            else:
-                # Drop any cell widget left over from a previous measurement whose
-                # key tuple put a combo at this row (setItem does NOT remove a cell
-                # widget — it's a separate overlay layer). Without this, switching a
-                # measurement type can leave a stale geometry/solvent combo here.
-                self.table.removeCellWidget(r, 1)
-            self._build_unit_cell(r, key)
-        self._suppress = False
+    def _sample_runs(self, sample_id: str) -> Dict[str, Tuple[str, ...]]:
+        """The sample's runs per kind, in sidebar order (`sidebar_measurement_order`)."""
+        out: Dict[str, List[str]] = {kind: [] for kind in self._grids}
+        for iid in sidebar_measurement_order(self.controller):
+            if self.controller.sample_id_of(iid) == sample_id:
+                kind = self.controller.workspace.measurements[iid].kind
+                out.setdefault(kind, []).append(iid)
+        return {kind: tuple(ids) for kind, ids in out.items()}
 
-    def _build_geometry_cell(self, row: int) -> None:
-        """Value column for the polarization row: a VV/VH/VU/— dropdown."""
-        combo = QtWidgets.QComboBox()
-        combo.addItems(_GEOMETRY_OPTIONS)
-        combo.setToolTip(
-            'Polarization geometry of this correlogram, as (incident, analyzer): '
-            'VV = polarized, VH = depolarized, VU = no analyzer, — = unspecified, '
-            'as for ordinary polarized DLS (Theory-and-Equations-Guide §1.6.1). The '
-            'DDLS sub-tab pairs a VV with a VH at each angle to extract rotational '
-            'diffusion.')
-        combo.currentTextChanged.connect(self._on_geometry_changed)
-        self.table.setCellWidget(row, 1, combo)
+    def _selected_samples(self) -> List[str]:
+        """The focused run's sample, then each other sample a highlighted run belongs to."""
+        out: List[str] = []
+        for iid in (self.item_id, *self._selected_ids):
+            sid = None if iid is None else self.controller.sample_id_of(iid)
+            if sid is not None and sid not in out:
+                out.append(sid)
+        return out
 
-    def _build_chain_type_cell(self, row: int) -> None:
-        """Value column for the chain-type row: a Linear / Branched / — dropdown. A
-        sample-level architecture tag; propagated sample-wide (set_shared_param)."""
-        combo = QtWidgets.QComboBox()
-        combo.addItems(_CHAIN_TYPE_OPTIONS)
-        combo.setToolTip(
-            'Chain architecture of this sample, for the Cross-Sample branching '
-            'contraction factors: Linear = a reference that defines the linear Rg–Mw '
-            'and Rh–Mw laws; Branched = a target that gets g (from Rg) and/or h (from '
-            'Rh); — = untagged. Shared across the sample’s measurements '
-            '(Theory-and-Equations-Guide §5.3–5.4).')
-        combo.currentTextChanged.connect(self._on_chain_type_changed)
-        self.table.setCellWidget(row, 1, combo)
+    def _panel_targets(self, field: str) -> List[str]:
+        """The samples a panel edit of `field` is written to: each selected sample whose
+        panel shows the field, which a sample's runs decide (`panel_fields`)."""
+        out = []
+        for sid in self._selected_samples():
+            runs = self._sample_runs(sid)
+            if field in panel_fields(k for k in self._grids if runs[k]):
+                out.append(sid)
+        return out
 
-    def _build_solvent_cell(self, row: int) -> None:
-        """Value column for the solvent row: a CLOSED dropdown over all 19 library
-        solvents (grouped into measured/estimated sections by gui.solvent_picker), plus
-        an ``Other…`` entry that reveals a text box beside it.
+    # -------------------------------------------------------------- panel ---
+    def _build_panel(self, keys: Tuple[str, ...]) -> None:
+        """Lay the panel's rows out in two field columns, so it stays short."""
+        while self._panel_layout.count():
+            widget = self._panel_layout.takeAt(0).widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        self._panel_rows = {}
+        self._panel_keys = tuple(keys)
+        half = (len(keys) + 1) // 2
+        for i, key in enumerate(keys):
+            block, r = (0, i) if i < half else (1, i - half)
+            base = 6 * block
+            row = self._build_panel_row(key)
+            self._panel_rows[key] = row
+            self._panel_layout.addWidget(row.label, r, base)
+            self._panel_layout.addWidget(row.mark, r, base + 1)
+            self._panel_layout.addWidget(row.editor, r, base + 2)
+            self._panel_layout.addWidget(row.unit, r, base + 3)
+            self._panel_layout.addWidget(row.picker, r, base + 4)
+        for c in (2, 8):
+            self._panel_layout.setColumnStretch(c, 1)
+        self._panel_layout.setColumnMinimumWidth(5, 18)
+        self.panel.setVisible(bool(keys))
 
-        Closed rather than editable, because that is what lets the rest of the program
-        store a solvent name verbatim: a picked value is canonical by construction, so
-        nothing downstream has to guess whether a typed "H2O" meant water. Free text is
-        still available — it is just an explicit choice now, and a name entered that way
-        is its own sample and gets no library n/η (the user supplies both by hand).
+    def _build_panel_row(self, key: str) -> _PanelRow:
+        spec = _spec(key)
+        row = _PanelRow(key)
+        row.label = QtWidgets.QLabel(spec.sample_label or spec.label)
+        row.label.setToolTip(_ROW_TOOLTIPS.get(key, ''))
+        row.mark = QtWidgets.QLabel()
+        row.mark.setFixedSize(MARK_SIZE, MARK_SIZE)
+        if spec.editor == 'solvent':
+            row.editor = self._build_solvent_editor(row)
+            row.label.setToolTip(_SOLVENT_TIP)
+        elif spec.editor == 'combo':
+            combo = QtWidgets.QComboBox()
+            for shown, stored in _COMBO_CHOICES.get(key, ()):
+                combo.addItem(shown, stored)
+            combo.activated.connect(lambda index, k=key: self._on_panel_combo(k, index))
+            if key == 'chain_type':
+                combo.setToolTip(_CHAIN_TYPE_TIP)
+                row.label.setToolTip(_CHAIN_TYPE_TIP)
+            row.editor = combo
+        else:
+            edit = QtWidgets.QLineEdit()
+            edit.editingFinished.connect(lambda k=key: self._on_panel_edited(k))
+            # Enter moves to the next field that takes focus, past the labels and marks.
+            edit.returnPressed.connect(lambda e=edit: e.focusNextChild())
+            row.editor = edit
+        if spec.quantity:
+            combo = QtWidgets.QComboBox()
+            combo.addItems(U.unit_options(spec.quantity))
+            combo.setCurrentText(self._unit(spec.quantity))
+            combo.setToolTip(_UNIT_TIP)
+            combo.currentTextChanged.connect(
+                lambda u, q=spec.quantity: self._on_unit_combo(q, u))
+            row.unit = combo
+        else:
+            row.unit = ThemedLabel(spec.unit or '', role='muted')
+        row.picker = SourcePicker('From…', title=f'{spec.label} recorded by a file',
+                                  prompt='Fill the sample\'s value from what a file recorded:')
+        row.picker.picked.connect(lambda source, k=key: self._on_panel_offer_picked(k, source))
+        row.picker.hide()
+        return row
 
-        The combo and the text box live in one container widget so the table cell can
-        hold both; ``_solvent_widgets`` gives the refresh path a handle on the pair.
-        """
+    def _build_solvent_editor(self, row: _PanelRow) -> QtWidgets.QWidget:
+        """The solvent: a CLOSED dropdown over the library's solvents, grouped into its
+        measured and estimated lists (`gui.solvent_picker`), plus an Other… entry that
+        reveals a text box for a solvent the library does not carry.
+
+        Closed rather than editable, because that is what lets the program store a
+        solvent name verbatim: a picked value is canonical by construction. A name entered
+        through Other… that the library does not carry is its own sample and gets no
+        library index or viscosity, which is the way to enter one's own values."""
         combo = QtWidgets.QComboBox()
         populate_solvent_combo(combo, include_blank=True, include_other=True)
-        combo.setToolTip(
-            'Solvent of this sample, part of its identity. A solvent under Measured '
-            'properties fills the refractive index (and, for DLS, the viscosity) from '
-            'the temperature and wavelength; one under Estimated properties, or a name '
-            'typed through Other… that the library does not carry, fills nothing '
-            '(User-Manual §6.3).')
+        combo.setToolTip(_SOLVENT_TIP)
         combo.activated.connect(self._on_solvent_picked)
-
         other = QtWidgets.QLineEdit()
         other.setPlaceholderText('Solvent name')
         other.setToolTip(
-            'Name of a solvent the library does not carry, stored exactly as typed. '
-            'Measurements match into one sample by it, ignoring only capitalization '
-            'and surrounding spaces, so H2O and water are two samples.')
+            'The solvent name is stored exactly as typed (Manual §6.3). A solvent the '
+            'library does not carry leaves the refractive index and viscosity to you.')
         other.hide()
         other.editingFinished.connect(self._on_solvent_typed)
-        # Enter in the solvent field advances to the next field, matching every other
-        # text value (the section help promises it). Deferred so _on_solvent_typed
-        # commits + repopulates first (returnPressed fires before editingFinished).
-        other.returnPressed.connect(
-            lambda: QtCore.QTimer.singleShot(0, self._advance_from_solvent))
-
         holder = QtWidgets.QWidget()
         box = QtWidgets.QHBoxLayout(holder)
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(4)
         box.addWidget(combo, 1)
         box.addWidget(other, 1)
-        # Enter-to-advance walks cell widgets and focuses them; the proxy sends that
-        # focus to the combo rather than the bare container.
         holder.setFocusProxy(combo)
-        self._solvent_widgets = (combo, other)
-        self._solvent_other_mode = False
-        self.table.setCellWidget(row, 1, holder)
+        row.other = other
+        self._solvent_combo = combo
+        return holder
 
-    def _build_unit_cell(self, row: int, key: str) -> None:
-        """Unit column: a unit-picker combo for convertible quantities, a static
-        unit label for fixed-unit numbers, blank for names/dimensionless."""
-        if key in _QUANTITY:
-            quantity = _QUANTITY[key]
-            combo = QtWidgets.QComboBox()
-            combo.addItems(U.unit_options(quantity))
-            combo.setCurrentText(self._units[quantity])     # before connecting
-            combo.currentTextChanged.connect(
-                lambda u, q=quantity: self._on_unit_changed(q, u))
-            self.table.setCellWidget(row, 2, combo)
+    # -------------------------------------------------------------- grids ---
+    def _grid_columns(self, kind: str) -> Tuple[str, ...]:
+        """Every column a grid of `kind` carries, shown or not: the file name, the fields
+        (`grid_fields`), the viscosity used where the kind reads one, and a file-value
+        column per sample property the kind reads."""
+        reads = _kind_reads(kind)
+        columns = (FILE_COLUMN,) + grid_fields(kind)
+        if 'viscosity_Pa_s' in reads:
+            columns += (ETA_USED_COLUMN,)
+        columns += tuple(f + FILE_VALUE_SUFFIX for f in _sample.SAMPLE_PROPERTY_FIELDS
+                         if f in reads)
+        return columns
+
+    def _build_grid_rows(self, grid: _Grid, runs: Tuple[str, ...],
+                         columns: Tuple[str, ...]) -> None:
+        table = grid.table
+        was = self._suppress
+        self._suppress = True
+        try:
+            table.clear()
+            table.setColumnCount(len(columns))
+            table.setRowCount(len(runs))
+            # The text here sizes the columns; every refresh re-sets it and the header's
+            # tooltip (`_refresh_headers`), which follow the sample shown.
+            for c, key in enumerate(columns):
+                table.setHorizontalHeaderItem(
+                    c, QtWidgets.QTableWidgetItem(self._header_text(key)))
+            for r in range(len(runs)):
+                table.setVerticalHeaderItem(r, QtWidgets.QTableWidgetItem(''))
+                for c in range(len(columns)):
+                    table.setItem(r, c, QtWidgets.QTableWidgetItem(''))
+        finally:
+            self._suppress = was
+        grid.columns, grid.runs = tuple(columns), tuple(runs)
+        table.resizeColumnsToContents()          # the headers' widths; values grow them
+        self._build_columns_menu(grid)
+        shown = bool(runs)
+        grid.title_row.setVisible(shown)
+        table.setVisible(shown)
+
+    def _build_columns_menu(self, grid: _Grid) -> None:
+        menu = grid.columns_button.menu()
+        menu.clear()
+        grid.actions = {}
+        for key in grid.columns:
+            if not _spec(key).optional_column:
+                continue
+            action = menu.addAction(_spec(key).label)
+            action.setCheckable(True)
+            action.toggled.connect(
+                lambda on, k=grid.kind, f=key: self._on_optional_toggled(k, f, on))
+            grid.actions[key] = action
+        grid.columns_button.setVisible(bool(grid.actions))
+
+    def _column_quantity(self, key: str) -> Optional[str]:
+        """The quantity whose display unit a column's header picks, None for a fixed one."""
+        if key == ETA_USED_COLUMN:
+            return _spec('viscosity_Pa_s').quantity
+        if key == FILE_COLUMN:
+            return None
+        if key.endswith(FILE_VALUE_SUFFIX):
+            return _spec(key[:-len(FILE_VALUE_SUFFIX)]).quantity
+        return _spec(key).quantity
+
+    def _header_text(self, key: str) -> str:
+        """A column's header: its label with its unit, a picked unit marked ▾; a file-value
+        column's label says "file" before the unit of the field it shows."""
+        if key == FILE_COLUMN:
+            return 'File'
+        if key == ETA_USED_COLUMN:
+            return f'η used ({self._unit(self._column_quantity(key))} ▾)'
+        field = key[:-len(FILE_VALUE_SUFFIX)] if key.endswith(FILE_VALUE_SUFFIX) else key
+        spec = _spec(field)
+        if spec.quantity:
+            unit = f'{self._unit(spec.quantity)} ▾'
         else:
-            # Remove any stale unit-picker combo left over from a prior measurement
-            # whose key tuple placed a _QUANTITY combo at this row index (e.g. a DLS
-            # viscosity combo leaking onto an SLS "Mw fraction" row — both land at
-            # row 8). setItem does not clear a cell widget, so do it explicitly.
-            self.table.removeCellWidget(row, 2)
-            unit = _FIXED_UNIT.get(key, '')
-            item = QtWidgets.QTableWidgetItem(unit)
-            item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
-            # Muted secondary text from a theme token, NOT a raw Qt.GlobalColor.gray
-            # (which freezes on a theme switch — see the module header + style guide §1
-            # R1.1/R1.2). Re-resolved on a PaletteChange by _refresh_unit_colors.
-            item.setForeground(theme_color(self, 'muted'))
-            self.table.setItem(row, 2, item)
+            unit = spec.unit or ''
+        qualifiers = ', '.join(q for q in ('file' if field != key else '', unit) if q)
+        return f'{spec.label} ({qualifiers})' if qualifiers else spec.label
 
-    def _display_text(self, key: str, v, working: Optional[dict] = None) -> str:
-        """The value as shown in the current unit (canonical -> display).
+    @staticmethod
+    def _fit_height(table: QtWidgets.QTableWidget) -> None:
+        """Size the grid to its content, so the body scrolls rather than the grid."""
+        header = table.horizontalHeader()
+        height = (2 * table.frameWidth()
+                  + max(header.height(), header.sizeHint().height())
+                  + table.verticalHeader().length()
+                  + table.horizontalScrollBar().sizeHint().height())
+        table.setFixedHeight(height)
 
-        A library-filled solvent cell (n / viscosity) is shown at the precision the
-        library's per-condition σ supports, KEEPING the confident trailing zeros that
-        rounding implies (1.3300, not 1.33); every other cell uses the plain clean
-        format. Needs ``working`` to read the provenance tag + re-derive σ; without it
-        the σ-aware branch is skipped (plain format)."""
+    # ------------------------------------------------------------ refresh ---
+    def _refresh(self) -> None:
+        """Repaint everything the tab shows from the controller's views: the header, the
+        panel, both grids and their columns, the legend, the notes and the pending state."""
+        if self.item_id is None:
+            return
+        # A commit can merge the shown sample into another, and a load or a removal change
+        # its runs: then the tab is pointed at the focused run afresh.
+        sid = self.controller.sample_id_of(self.item_id)
+        if sid != self._sample_id or self._sample_runs(sid) != {
+                kind: grid.runs for kind, grid in self._grids.items()}:
+            self.set_measurement(self.item_id)
+            return
+        sample = self.controller.sample_view(self._sample_id)
+        runs = {iid: self.controller.measurement_view(iid)
+                for grid in self._grids.values() for iid in grid.runs}
+        supplies = {iid: self.controller.library_supply(iid) for iid in runs}
+        # The library's list for the sample's solvent, which tells its two marks apart.
+        self._estimate_list = (
+            self.controller.library_supply(self.item_id).library_tier == 'estimate')
+        was = self._suppress
+        self._suppress = True
+        try:
+            self._refresh_header()
+            panel_text = self._refresh_panel(sample)
+            for grid in self._grids.values():
+                self._refresh_grid(grid, sample, runs, supplies, panel_text)
+        finally:
+            self._suppress = was
+        self._refresh_legend()
+        self._refresh_pending()
+
+    def _refresh_header(self) -> None:
+        lm = self.controller.workspace.measurements[self.item_id]
+        sample = self.controller.sample_view(self._sample_id)
+        counts = []
+        for grid, one, many in ((self._grids['dls'], 'DLS run', 'DLS runs'),
+                                (self._grids['sls'], 'SLS series', 'SLS series')):
+            if grid.runs:
+                counts.append(f'{len(grid.runs)} {one if len(grid.runs) == 1 else many}')
+        self.header.setText(
+            f'<b>{sample.display_name}</b> &mdash; {", ".join(counts)} &middot; '
+            f'{measurement_display_name(lm)}')
+        self.header.setToolTip(
+            measurement_hover_card(lm, run_name=self.controller.current_run_name))
+        self._refresh_selection_line()
+
+    def _refresh_selection_line(self) -> None:
+        sids = self._selected_samples() if self.item_id is not None else []
+        if len(sids) < 2:
+            self.selection_line.setText('')
+            return
+        names = [self.controller.sample_view(s).display_name for s in sids]
+        shown = ', '.join(names[:3]) + (', …' if len(names) > 3 else '')
+        self.selection_line.setText(
+            f'Sample edits reach the {len(names)} selected samples: {shown}')
+
+    def _unit(self, quantity: str) -> str:
+        """The display unit of `quantity`, its human-scale default until one is chosen."""
+        if quantity not in self._units:
+            self._units[quantity] = U.default_unit(quantity)
+        return self._units[quantity]
+
+    # ---- the cells ----
+    def _display_text(self, key: str, v, sigma: Optional[float] = None,
+                      origin: Optional[str] = None) -> str:
+        """`v`, a canonical value of field `key`, as shown in the current unit.
+
+        With `sigma`, the library's display uncertainty of a value it supplies, the value is
+        rounded at the place the uncertainty supports, KEEPING the trailing zeros that
+        place implies (1.3300, not 1.33); the value a fit receives is the unrounded one. A
+        mean count rate the program set (`origin` neither None nor 'user') is a computed
+        quantity with no ±, shown at the Settings no-uncertainty significant figures; a
+        value the user typed is echoed as entered. A dropdown field shows its choice's
+        label."""
         if v is None:
             return ''
-        if (working is not None and key in _SOLVENT_VALUE_KEYS
-                and working.get(_SOLVENT_SOURCE_KEYS[key]) == 'library:primary'
-                and isinstance(v, (int, float))):
-            sigma = self._solvent_sigma(key, working)
-            if sigma is not None:
-                if key in _QUANTITY:                    # viscosity: convert value + σ
-                    # Converting the σ through from_canonical is valid only for a
-                    # PURE-SCALE quantity (viscosity/concentration). The two library
-                    # value keys are both scale-only; an affine quantity (temperature)
-                    # must never join _SOLVENT_VALUE_KEYS or its offset would corrupt
-                    # the chosen decimal place.
-                    q = _QUANTITY[key]; unit = self._units[q]
-                    return format_value_at_uncertainty(
-                        U.from_canonical(q, float(v), unit),
-                        U.from_canonical(q, float(sigma), unit))
-                return format_value_at_uncertainty(float(v), sigma)   # n: dimensionless
-        # A mean count rate the PROGRAM derived is a computed quantity with no ±, so
-        # it follows the house rule for those: the Settings no-uncertainty
-        # significant figures, not the raw 10-digit float. A value the user typed is
-        # echoed exactly as entered, like every other hand-entered cell.
-        if (key == _MEAN_CR_KEY and working is not None
-                and isinstance(v, (int, float))
-                and (working.get(_MEAN_CR_SOURCE_KEY) or '') not in ('', 'user')):
-            q = _QUANTITY[key]
-            return format_fixed_sig(
-                U.from_canonical(q, float(v), self._units[q]),
-                self.controller.settings.no_uncertainty_sig_figs)
-        if key in _QUANTITY:
-            return _fmt_num(U.from_canonical(_QUANTITY[key], float(v),
-                                             self._units[_QUANTITY[key]]))
-        if key in _FIXED_UNIT:
-            return _fmt_num(float(v))
-        # A leftover numeric (the dimensionless refractive index, now library-filled)
-        # gets clean formatting too — otherwise str() shows 16-digit float noise.
+        spec = _spec(key)
+        if sigma is not None and isinstance(v, (int, float)):
+            if spec.quantity:
+                # Converting the σ through from_canonical holds for a PURE-SCALE quantity
+                # only, which every field the library supplies is (`LIBRARY_FIELDS`: the
+                # viscosity, and the solvent index, which has no unit).
+                q = spec.quantity
+                unit = self._unit(q)
+                return format_value_at_uncertainty(
+                    U.from_canonical(q, float(v), unit),
+                    U.from_canonical(q, float(sigma), unit))
+            return format_value_at_uncertainty(float(v), sigma)
+        if spec.quantity and isinstance(v, (int, float)):
+            shown = U.from_canonical(spec.quantity, float(v), self._unit(spec.quantity))
+            if key == _sample.COUNT_RATE_FIELD and origin not in (None, 'user'):
+                return format_fixed_sig(shown, self.controller.settings.no_uncertainty_sig_figs)
+            return _fmt_num(shown)
         if isinstance(v, float):
             return _fmt_num(v)
+        for shown, stored in _COMBO_CHOICES.get(key, ()):
+            if stored == v:
+                return shown
         return str(v)
 
-    def _solvent_sigma(self, key: str, working: dict) -> Optional[float]:
-        """The canonical absolute per-condition σ for a library-filled n or viscosity
-        cell (dimensionless for n, Pa·s for viscosity), or None if it can't be
-        evaluated. Uses the SAME controller accessors the autofill rounded with
-        (``solvent_value_n``/``solvent_value_eta`` — which turn the relative η σ into an
-        absolute Pa·s ±), so the displayed precision matches the stored rounding exactly
-        (this is the solvent library's per-condition display uncertainty). The σ chooses
-        the decimal place and travels no further — it never enters the analysis."""
-        name = working.get(_SOLVENT_KEY)
-        # A cleared solvent name can linger with a stale 'library:primary' tag (the
-        # autofill early-returns without clearing it), so guard the falsy/non-string
-        # case here rather than letting it reach the library (name.strip() would raise
-        # AttributeError, which the except below does not catch) — return None so the
-        # cell falls back to the plain format.
-        if not isinstance(name, str) or not name.strip():
-            return None
-        temp_K = working.get('temperature_K')
-        lam = working.get('wavelength_nm')
-        try:
-            if key == 'solvent_refractive_index':
-                return self.controller.solvent_value_n(
-                    name, float(lam), float(temp_K) - 273.15)[1]
-            if key == 'viscosity_Pa_s':
-                return self.controller.solvent_value_eta(
-                    name, float(temp_K) - 273.15)[1]
-        except (TypeError, ValueError, AttributeError):
-            return None
-        return None
+    def _condition_text(self, condition) -> str:
+        """The condition a tag states, for a reader: solvent, temperature in the current
+        unit, wavelength; '' for none."""
+        if not condition:
+            return ''
+        parts = list(condition) + [None] * 3
+        out = []
+        if parts[0]:
+            out.append(str(parts[0]))
+        if parts[1] is not None:
+            unit = self._unit('temperature')
+            out.append(f'{_fmt_num(U.from_canonical("temperature", float(parts[1]), unit))} '
+                       f'{unit}')
+        if parts[2] is not None:
+            out.append(f'{float(parts[2]):g} nm')
+        return f'Condition: {", ".join(out)}.' if out else ''
 
-    def _populate(self) -> None:
-        self._suppress = True
-        working = self.controller.workspace.measurements[self.item_id].working_params
-        for r, key in enumerate(self.keys):
-            if key == _GEOMETRY_KEY:
-                combo = self.table.cellWidget(r, 1)
-                v = working.get(key)
-                combo.setCurrentText(v if v in _GEOMETRY_OPTIONS else _GEOMETRY_BLANK)
-                continue
-            if key == _CHAIN_TYPE_KEY:
-                combo = self.table.cellWidget(r, 1)
-                combo.setCurrentText(
-                    _CHAIN_TYPE_TO_DISPLAY.get(working.get(key), _CHAIN_TYPE_BLANK))
-                continue
-            if key == _SOLVENT_KEY:
-                self._show_solvent(working.get(key))
-                continue
-            if key == _BLANK_KEY:
-                self._populate_blank_cell(r, working)
-                continue
-            self.table.item(r, 1).setText(
-                self._display_text(key, working.get(key), working))
-            if key == _BLANK_I90_KEY:
-                self._populate_blank_i90_cell(r, working)
-        self._suppress = False
-        self._refresh_dirty()
-        self._refresh_provenance()
+    def _origin_mark(self, view: FieldView, offers: Sequence[Any]) -> Optional[str]:
+        """The mark of a stored value: 'held' for an empty field something offers a value
+        for, else its working tag's origin's (`MARK_FOR_ORIGIN`), the solvent library's
+        estimated list told apart; none for a typed, an untagged or an empty value."""
+        tag = view.working_tag
+        if tag is not None and tag.origin == 'library':
+            return 'library_estimate' if self._estimate_list else 'library'
+        if _empty(view.working):
+            return 'held' if offers else None
+        return None if tag is None else MARK_FOR_ORIGIN.get(tag.origin)
 
-    def _on_unit_changed(self, quantity: str, unit: str) -> None:
-        """User picked a different input unit: remember it and re-display the
-        affected value(s) in the new unit (the stored canonical value is unchanged,
-        so this never marks anything dirty)."""
-        if self._suppress:
-            return
-        self._units[quantity] = unit
-        if self.item_id is not None:
-            self._populate()
+    def _value_cell(self, key: str, view: FieldView, offers: Sequence[Any] = (),
+                    offer_lines: Sequence[str] = ()) -> _Cell:
+        """A stored value's cell: its text, its mark and a tooltip naming its origin, the
+        condition its tag states and, for a held field, what is offered."""
+        tag = view.working_tag
+        mark = self._origin_mark(view, offers)
+        origin = None if tag is None else tag.origin
+        condition = '' if tag is None else self._condition_text(tag.condition)
+        tip = mark_tooltip(mark, condition, offer_lines if mark == 'held' else ())
+        return _Cell(text=self._display_text(key, view.working, origin=origin), mark=mark,
+                     tooltip=tip if mark else '', pending=view.pending)
 
-    def _on_cell_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
-        if self._suppress or item.column() != 1 or self.item_id is None:
-            return
-        key = self.table.item(item.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
-        text = item.text().strip()
-        if key in _STRING_KEYS:
-            value = text or None
-        elif text == '':
-            value = None
+    def _library_cell(self, key: str, view: FieldView, found: LibraryValue,
+                      solvent: Optional[str], lead: str = '', panel: bool = False) -> _Cell:
+        """A value the solvent library supplies: greyed and read-only, its value rounded at
+        its display uncertainty, "(extrapolated)" outside the record's range, or why it has
+        none; the tooltip names the library's list (the mark's sentence), the condition and
+        the library's facts there."""
+        mark = self._origin_mark(view, ())
+        if view.working is None:
+            text = _REFUSED_CELL_TEXT.get(found.reason, '')
         else:
-            try:
-                entered = float(text)
-            except ValueError:
-                # Not a number: revert the cell to the stored value, no change.
-                self._revert_cell(item.row(), key)
-                return
-            # Interpret the typed number in the row's selected unit, store canonical.
-            if key in _QUANTITY:
-                value = U.to_canonical(_QUANTITY[key], entered,
-                                       self._units[_QUANTITY[key]])
+            text = self._display_text(key, view.working, found.sigma)
+            if found.extrapolation:
+                text = f'{text} {_EXTRAPOLATED_MARK}'
+        facts = self._lib_tooltip(key, found, solvent, panel=panel)
+        condition = self._condition_text(view.working_tag.condition)
+        tip = mark_tooltip(mark, ' '.join(t for t in (lead, condition, facts) if t))
+        return _Cell(text=text, mark=mark, tooltip=tip, pending=view.pending,
+                     editable=False, greyed=True)
+
+    def _refresh_panel(self, sample) -> Dict[str, str]:
+        """Fill the panel from the sample's view; returns each row's text."""
+        solvent = sample.fields['solvent_name'].working
+        texts = {}
+        for key, row in self._panel_rows.items():
+            view = sample.fields.get(key) or FieldView(None, None, None, None, False)
+            cell = self._panel_cell(key, view, solvent, sample)
+            self._apply_panel_row(row, cell, view)
+            texts[key] = cell.text
+        return texts
+
+    def _panel_cell(self, key: str, view: FieldView, solvent, sample) -> _Cell:
+        tag = view.working_tag
+        found = (self.controller.sample_library_value(sample.sample_id, key)
+                 if tag is not None and tag.origin == 'library' else None)
+        if found is not None:
+            cell = self._library_cell(key, view, found, solvent, lead=_LIBRARY_VISCOSITY_TIP,
+                                      panel=True)
+            stated = self._stated_line(key, view.offers)
+            if stated:
+                cell = dataclasses.replace(cell, tooltip=f'{cell.tooltip}\n{stated}')
+            return cell
+        offers = view.offers
+        lines = [self._offer_line(key, o) for o in offers]
+        cell = self._value_cell(key, view, offers, lines)
+        if key == 'name' and _empty(view.working):
+            cell = dataclasses.replace(cell, placeholder=sample.display_name)
+        if key == 'solvent_blank_intensity_90deg':
+            inert = self.controller.sample_has_measured_blank(self._sample_id)
+            tip = self._typed_blank_tip(inert, view.working)
+            cell = dataclasses.replace(
+                cell, editable=not inert, greyed=inert,
+                tooltip='\n'.join(t for t in (cell.tooltip, tip) if t))
+        return cell
+
+    def _offer_parts(self, key: str, offer) -> Tuple[str, str]:
+        """An offer as (its value with its unit, the display name of its run)."""
+        spec = _spec(key)
+        unit = self._unit(spec.quantity) if spec.quantity else (spec.unit or '')
+        value = f'{self._display_text(key, offer.value)} {unit}'.strip()
+        return value, measurement_display_name(
+            self.controller.workspace.measurements[offer.item_id])
+
+    def _stated_line(self, key: str, offers: Sequence[Any]) -> str:
+        """What the sample's files stated for a field the library supplies, which no fit
+        uses: up to three distinct values as shown, then how many more; '' for none."""
+        shown: List[str] = []
+        for offer in offers:
+            value, _run = self._offer_parts(key, offer)
+            if value not in shown:
+                shown.append(value)
+        if not shown:
+            return ''
+        more = f' and {len(shown) - 3} more' if len(shown) > 3 else ''
+        return f"Its files state {', '.join(shown[:3])}{more}, which no fit uses."
+
+    def _offer_line(self, key: str, offer) -> str:
+        """One offer as a tooltip line: the value with its unit, and its run."""
+        value, run = self._offer_parts(key, offer)
+        return f'{value} from {run}'
+
+    def _typed_blank_tip(self, inert: bool, stored) -> str:
+        """The typed 90° blank's state: not in use while the sample holds a measured blank,
+        which always wins (`Workspace.solvent_reference_for`), else the controller's
+        validation of it. A value typed earlier is kept, inert, because removing the
+        sample's last measured blank makes it the blank in use again."""
+        if inert:
+            tip = ('This sample has a measured c = 0 solvent blank, which always wins, '
+                   'so this field is not in use.')
+            if stored:
+                tip += (' The value shown is kept but inert; it would become the blank '
+                        "again only if the sample's last measured blank were removed.")
+            return tip
+        problem = self.controller.validate_typed_blank(self._sample_id)
+        return problem or 'No measured blank in this sample: this value will be used.'
+
+    def _apply_panel_row(self, row: _PanelRow, cell: _Cell, view: FieldView) -> None:
+        editor = row.editor
+        if row.field == 'solvent_name':
+            self._show_solvent(view.working)
+            target = self._solvent_combo
+        elif isinstance(editor, QtWidgets.QComboBox):
+            found = editor.findData(view.working)
+            editor.setCurrentIndex(found if found >= 0 else 0)
+            target = editor
+        else:
+            editor.setText(cell.text)
+            editor.setModified(False)
+            editor.setReadOnly(not cell.editable)
+            editor.setPlaceholderText(cell.placeholder)
+            editor.setToolTip(cell.tooltip)
+            target = editor
+        target.setProperty('pending', cell.pending)
+        target.setProperty('greyed', cell.greyed)
+        if cell.pending:
+            target.setStyleSheet(edited_style(self))
+        elif cell.greyed:
+            target.setStyleSheet(f'color:{theme_token(self, "muted")};')
+        else:
+            target.setStyleSheet('')
+        row.mark.setProperty('mark', cell.mark)
+        row.mark.setToolTip(cell.tooltip)
+        if cell.mark:
+            row.mark.setPixmap(mark_icon(self, cell.mark).pixmap(MARK_SIZE, MARK_SIZE))
+        row.mark.setVisible(bool(cell.mark))
+        if isinstance(row.unit, QtWidgets.QComboBox):
+            row.unit.setCurrentText(self._unit(_spec(row.field).quantity))
+        offers = [] if (view.working_tag is not None
+                        and view.working_tag.origin == 'library') else list(view.offers)
+        entries = []
+        for offer in offers:
+            value, run = self._offer_parts(row.field, offer)
+            entries.append({'source': offer.item_id, 'value': value, 'label': f'from {run}'})
+        row.picker.set_offers(entries)
+        row.picker.setVisible(bool(offers))
+
+    def _refresh_grid(self, grid: _Grid, sample, runs, supplies,
+                      panel_text: Dict[str, str]) -> None:
+        if not grid.runs:
+            return
+        table = grid.table
+        nominal = sample.fields['temperature_K']
+        solvent = sample.fields['solvent_name'].working
+        offers = {f: sample.fields[f].offers for f in _sample.SAMPLE_PROPERTY_FIELDS
+                  if f in sample.fields}
+        for r, iid in enumerate(grid.runs):
+            run, supply = runs[iid], supplies[iid]
+            head = table.verticalHeaderItem(r)
+            head.setText(_FOCUS_GLYPH if iid == self.item_id else '')
+            for c, key in enumerate(grid.columns):
+                cell = self._grid_cell(key, iid, run, supply, nominal, solvent, offers)
+                self._apply_item(table.item(r, c), cell)
+        self._refresh_columns(grid, sample, runs, supplies, panel_text)
+        self._refresh_headers(grid)
+        for c in range(len(grid.columns)):
+            # Grow a column to fit what it now shows; a width the user widened is kept.
+            wanted = max(table.sizeHintForColumn(c),
+                         table.horizontalHeader().sectionSizeHint(c))
+            if wanted > table.columnWidth(c):
+                table.setColumnWidth(c, wanted)
+        self._sync_current_row(grid)
+        self._fit_height(table)
+
+    def _refresh_headers(self, grid: _Grid) -> None:
+        """Each column header's text and passive tooltip, re-set on every refresh so both
+        follow the sample shown. While the sample's blanks can be compared, the Solvent
+        blank column adds how far they differ: the controller's figure
+        (`solvent_blank_disagreement`, the largest factor, larger over smaller, between the
+        sample's first-loaded blank and each later one) by the house rule for a value with
+        no uncertainty (`format_fixed_sig` at the Settings precision), a value and never a
+        verdict. A factor because the figure is symmetric: it says neither blank is the
+        higher. Where the controller has no figure (one blank, or none comparable) nothing
+        is added, since no figure is not agreement."""
+        differ = None
+        if any(_spec(key).editor == 'blank' for key in grid.columns):
+            ratio = self.controller.solvent_blank_disagreement(self._sample_id)
+            if ratio is not None:
+                differ = format_fixed_sig(ratio,
+                                          self.controller.settings.no_uncertainty_sig_figs)
+        for c, key in enumerate(grid.columns):
+            text = self._header_text(key)
+            if key.endswith(FILE_VALUE_SUFFIX):
+                tip = _FILE_VALUE_TIP
+            elif key in _COLUMN_TOOLTIPS:
+                tip = _COLUMN_TOOLTIPS[key]
             else:
-                value = entered          # fixed-unit numbers are already canonical
-        # dn/dc = 0 is refused by SLSMeasurement (it collapses the Kc/ΔR ordinate), and
-        # catching it here rather than at Run saves a commit-then-fail round trip. The
-        # RULE lives on the model, which still enforces it for every other entry path;
-        # this is only the early, friendlier surface for the one route a user types on.
+                tip = _ROW_TOOLTIPS.get(key, '')
+            if differ is not None and _spec(key).editor == 'blank':
+                # The figure compares each later blank with the first loaded (the sample's
+                # reference), never two later ones, so the header names the first.
+                text = f'{text} (blanks within a factor of {differ} of the first)'
+                tip = (f'{tip}\n\nWhich blank a series uses moves its excess Rayleigh ratio, '
+                       'Mw, A₂ and Rg.')
+            head = grid.table.horizontalHeaderItem(c)
+            head.setText(text)
+            head.setToolTip(tip)
+
+    def _grid_cell(self, key: str, iid: str, run, supply, nominal: FieldView, solvent,
+                   offers) -> _Cell:
+        """One grid cell of run `iid`: a pseudo-column's or a field's."""
+        if key == FILE_COLUMN:
+            lm = self.controller.workspace.measurements[iid]
+            return _Cell(text=os.path.splitext(source_file_name(lm))[0], editable=False,
+                         tooltip=measurement_hover_card(
+                             lm, run_name=self.controller.current_run_name))
+        if key == ETA_USED_COLUMN:
+            used = supply.fields['viscosity_Pa_s']
+            found = supply.values['viscosity_Pa_s']
+            if used.working_tag is None or used.working_tag.origin != 'library':
+                return _Cell(editable=False)
+            return self._library_cell('viscosity_Pa_s', used, found, solvent)
+        if key.endswith(FILE_VALUE_SUFFIX):
+            field = key[:-len(FILE_VALUE_SUFFIX)]
+            mine = [o for o in offers.get(field, ()) if o.item_id == iid]
+            if not mine:
+                return _Cell(editable=False)
+            # What the run's file stated: the file's value, marked as such.
+            return _Cell(text=self._display_text(field, mine[0].value), mark='file',
+                         tooltip=mark_tooltip('file'), editable=False)
+        view = run.fields.get(key) or FieldView(None, None, None, None, False)
+        tag = view.working_tag
+        if key in VENDOR_SOLVENT_RECORD_KEYS:
+            line = self._recorded_index_line(view, run.records)
+            if tag is not None and tag.origin == 'library':
+                cell = self._library_cell(key, view, supply.values[key], solvent)
+            else:
+                cell = self._value_cell(key, view)
+            if line:
+                cell = dataclasses.replace(
+                    cell, tooltip='\n'.join(t for t in (cell.tooltip, line) if t))
+            return cell
+        if tag is not None and tag.origin == 'library':
+            return self._library_cell(key, view, supply.values[key], solvent)
+        if key == 'temperature_K' and view.working is None and nominal.working is not None:
+            return _Cell(text=self._display_text(key, nominal.working), tooltip=_NOMINAL_TIP,
+                         pending=view.pending, greyed=True)
+        if key == _sample.COUNT_RATE_FIELD:
+            # Each offer by its value and what it is, in the words the From… list shows.
+            choices = run.count_rate_offers
+            unit = self._unit(_spec(key).quantity)
+            lines = [f'{self._display_text(key, o["value"], origin=o["source"])} {unit} '
+                     f'({o["label"]})' for o in choices]
+            cell = self._value_cell(key, view, choices, lines)
+            facts = self._count_rate_facts(view, run.records)
+            if facts:
+                cell = dataclasses.replace(
+                    cell, tooltip='\n'.join(t for t in (cell.tooltip, facts) if t))
+            return cell
+        if _spec(key).editor == 'blank':
+            return self._populate_blank_cell(iid, run, view)
+        cell = self._value_cell(key, view)
+        if key in _COMBO_CHOICES:
+            cell = dataclasses.replace(cell, choices=_COMBO_CHOICES[key])
+        return cell
+
+    def _count_rate_facts(self, view: FieldView, records: Mapping[str, Any]) -> str:
+        """What a run's records and tag add beside its mean count rate: for a replicate
+        average, how many runs it averaged and how far apart their rates lie; for a linked
+        trace's value, which of its means it is; and the rate the instrument file itself
+        recorded, where the cell holds another, since comparing the two is what catches a
+        clipped trace section or a trace paired with the wrong angle. '' when they add
+        nothing."""
+        tag = view.working_tag
+        origin = '' if tag is None else tag.origin
+        family = origin.split(':')[0]
+        if family == 'replicate':
+            n = len(records.get('replicate_count_rates_cps') or ())
+            spread = records.get('replicate_count_rate_spread')
+            apart = ('' if spread is None else
+                     f', which lie {format_fixed_sig(100.0 * float(spread), 2)} % apart')
+            return f"The mean of the {n} averaged runs' committed count rates{apart}."
+        parts = []
+        if family == 'trace':
+            method = 'outlier-clipped mean' if origin.endswith('sigma_clipped') else 'mean'
+            parts.append(f"The linked count-rate trace's {method}.")
+        vendor = records.get('vendor_mean_count_rate_cps')
+        if vendor is not None and family != 'vendor':
+            unit = self._unit(_spec(_sample.COUNT_RATE_FIELD).quantity)
+            shown = self._display_text(_sample.COUNT_RATE_FIELD, vendor, origin='vendor')
+            parts.append(f'The file itself recorded {shown} {unit}.')
+        return ' '.join(parts)
+
+    def _recorded_index_line(self, view: FieldView, records: Mapping[str, Any]) -> str:
+        """The solvent index the run's instrument file itself recorded
+        (`core.workspace.VENDOR_SOLVENT_RECORD_KEYS`), where the cell shows another (the
+        library's, or a value typed since), which no fit uses; '' where the file recorded
+        none or the cell is the file's own."""
+        recorded = records.get(VENDOR_SOLVENT_RECORD_KEYS['solvent_refractive_index'])
+        tag = view.working_tag
+        if recorded is None or (tag is not None and tag.origin == 'file'):
+            return ''
+        return (f"The file itself recorded {self._display_text('solvent_refractive_index', recorded)}"
+                ', which no fit uses.')
+
+    def _populate_blank_cell(self, iid: str, run, view: FieldView) -> _Cell:
+        """A series' solvent-blank cell: a dropdown over its sample's blanks, the first
+        entry the automatic pairing, each blank by the same folder/file name its tooltip
+        and the export use. Empty and read-only on a blank itself (it references nothing)
+        and where the sample has no blank (nothing to choose)."""
+        conc = run.fields['concentration_g_per_mL'].working
+        blanks = self.controller.workspace.blank_candidates(self._sample_id)
+        if (conc is not None and conc == 0) or not blanks:
+            return _Cell(editable=False)
+        labels = blank_labels(blanks)
+        choices = [(_BLANK_AUTO, None)]
+        for b in blanks:
+            # A label that already ends in the id (blanks only the id tells apart) is not
+            # suffixed twice.
+            label, suffix = labels[b.item_id], f'[{b.item_id}]'
+            choices.append((label if label.endswith(suffix) else f'{label}  {suffix}',
+                            b.item_id))
+        shown = next((text for text, stored in choices if stored == view.working),
+                     _BLANK_AUTO)
+        mark = self._origin_mark(view, ())
+        tip = '\n'.join(t for t in (mark_tooltip(mark) if mark else '',
+                                    self._refresh_blank_tooltip(iid)) if t)
+        return _Cell(text=shown, mark=mark, tooltip=tip, pending=view.pending,
+                     choices=tuple(choices))
+
+    def _refresh_blank_tooltip(self, iid: str) -> str:
+        """The blank in use for series `iid` and how it was chosen, from the WORKING
+        selection, so the tooltip can never contradict the choice beside it."""
+        status = self.controller.solvent_blank_status(iid, use_working=True)
+        how = {'user': 'your choice',
+               'auto:sources': 'automatic — the blank every one of its averaged series '
+                               'uses',
+               'auto:same-file': 'automatic — the blank from this series\' own file',
+               'auto:sample': 'automatic — the sample reference blank',
+               'auto:average': 'automatic — the average of the blank it would otherwise '
+                               'use'}.get(status['source'], status['source'])
+        tip = (f'In use: {status["label"] or "none"} ({how}).'
+               if status['item_id'] else 'No solvent blank in this sample.')
+        if status['note']:
+            tip += f' Note: {status["note"]}.'
+        return tip
+
+    def _apply_item(self, item: QtWidgets.QTableWidgetItem, cell: _Cell) -> None:
+        """Paint one grid cell: text, mark, tooltip, the pending tint (and its italic, the
+        cue that does not ride on colour), the muted brush of a greyed cell, editability
+        and its dropdown choices."""
+        item.setText(cell.text)
+        item.setData(_MARK_ROLE, cell.mark)
+        item.setData(QtCore.Qt.ItemDataRole.DecorationRole,
+                     mark_icon(self, cell.mark) if cell.mark else None)
+        item.setToolTip(cell.tooltip)
+        item.setData(_GREYED_ROLE, cell.greyed)
+        item.setData(_CHOICES_ROLE, list(cell.choices) or None)
+        flags = QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+        if cell.editable:
+            flags |= QtCore.Qt.ItemFlag.ItemIsEditable
+        item.setFlags(flags)
+        font = item.font()
+        font.setItalic(cell.pending)
+        item.setFont(font)
+        if cell.pending:
+            item.setBackground(theme_color(self, 'edited_bg'))
+            item.setForeground(theme_color(self, 'edited_fg'))
+        elif cell.greyed:
+            item.setData(QtCore.Qt.ItemDataRole.BackgroundRole, None)
+            item.setForeground(theme_color(self, 'muted'))
+        else:
+            item.setData(QtCore.Qt.ItemDataRole.BackgroundRole, None)
+            item.setData(QtCore.Qt.ItemDataRole.ForegroundRole, None)
+
+    def _refresh_columns(self, grid: _Grid, sample, runs, supplies,
+                         panel_text: Dict[str, str]) -> None:
+        """Show or hide the columns that come and go: an optional field's while no run
+        holds a value and the user has not shown it; the viscosity used while the library
+        supplies the sample's viscosity and some run's displays otherwise than the
+        panel's; a file-value column while some run's file states a value that displays
+        otherwise than the sample's (`_file_values_differ`)."""
+        table = grid.table
+        for c, key in enumerate(grid.columns):
+            if key == FILE_COLUMN:
+                shown = True
+            elif key == ETA_USED_COLUMN:
+                view = sample.fields['viscosity_Pa_s']
+                shown = (view.working_tag is not None
+                         and view.working_tag.origin == 'library'
+                         and any(table.item(r, c).text() != panel_text.get('viscosity_Pa_s')
+                                 for r in range(len(grid.runs))))
+            elif key.endswith(FILE_VALUE_SUFFIX):
+                shown = self._file_values_differ(grid, sample,
+                                                 key[:-len(FILE_VALUE_SUFFIX)])
+            elif _spec(key).optional_column:
+                holds = any(not _empty(runs[iid].fields[key].working)
+                            for iid in grid.runs if key in runs[iid].fields)
+                action = grid.actions.get(key)
+                if action is not None:
+                    action.setEnabled(not holds)
+                    action.setChecked(holds or self._optional_shown.get((grid.kind, key),
+                                                                        False))
+                shown = holds or self._optional_shown.get((grid.kind, key), False)
+            else:
+                shown = True
+            table.setColumnHidden(c, not shown)
+
+    def _file_values_differ(self, grid: _Grid, sample, field: str) -> bool:
+        """Whether a run of `grid` has a file that states a value of the sample property
+        `field` that differs from the sample's. Where the solvent library supplies the
+        field, a stated value differs when it lies outside the library's display
+        uncertainty at the sample's condition, so a file that prints the library's number
+        to fewer digits is not called different (the cell's tooltip names what the files
+        state either way); where the library has no value there, any stated value differs.
+        Otherwise the two are compared as shown."""
+        view = sample.fields.get(field)
+        if view is None:
+            return False
+        stated = [o for o in view.offers if o.item_id in grid.runs]
+        if not stated:
+            return False
+        tag = view.working_tag
+        if tag is not None and tag.origin == 'library':
+            if view.working is None:
+                return True
+            found = self.controller.sample_library_value(sample.sample_id, field)
+            if found is not None and found.sigma is not None:
+                return any(isinstance(o.value, (int, float))
+                           and abs(float(o.value) - float(view.working)) > found.sigma
+                           for o in stated)
+        own = self._display_text(field, view.working)
+        return any(self._display_text(field, o.value) != own for o in stated)
+
+    def _sync_current_row(self, grid: _Grid) -> None:
+        """Put the grid's current row on the focused run (none when it is not in this
+        grid) without touching the user's cell selection."""
+        table = grid.table
+        row = grid.runs.index(self.item_id) if self.item_id in grid.runs else -1
+        current = table.currentIndex()
+        if row < 0:
+            index = QtCore.QModelIndex()
+        else:
+            index = table.model().index(row, max(current.column(), 0))
+        if index != current:
+            table.selectionModel().setCurrentIndex(
+                index, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _refresh_legend(self) -> None:
+        """Show each mark the current sample's cells carry, with its word."""
+        marks = set()
+        for row in self._panel_rows.values():
+            if row.mark.property('mark'):
+                marks.add(row.mark.property('mark'))
+        for grid in self._grids.values():
+            for r in range(grid.table.rowCount()):
+                for c in range(grid.table.columnCount()):
+                    if grid.table.isColumnHidden(c):
+                        continue
+                    mark = grid.table.item(r, c).data(_MARK_ROLE)
+                    if mark:
+                        marks.add(mark)
+        for mark, (icon, word) in self._legend_items.items():
+            on = mark in marks
+            if on:
+                icon.setPixmap(mark_icon(self, mark).pixmap(MARK_SIZE, MARK_SIZE))
+            icon.setVisible(on)
+            word.setVisible(on)
+
+    # ------------------------------------------------------------- edits ---
+    def _parse(self, key: str, text: str) -> Tuple[Any, bool]:
+        """A typed entry as the stored value: a string field as typed, None for a blank,
+        a number in the field's display unit converted to its canonical one; (None, False)
+        for an entry that is not a number."""
+        spec = _spec(key)
+        text = (text or '').strip()
+        if spec.editor in ('text', 'solvent'):
+            return (text or None), True
+        if text == '':
+            return None, True
+        try:
+            entered = float(text)
+        except ValueError:
+            return None, False
+        if spec.quantity:
+            return U.to_canonical(spec.quantity, entered, self._unit(spec.quantity)), True
+        return entered, True
+
+    def _accepts(self, key: str, value: Any, sample_ids: Sequence[str]) -> bool:
+        """The two entries refused early, each with a box saying why, rather than at Run:
+        a zero dn/dc, which collapses the Kc/ΔR ordinate (the data model refuses it at
+        construction whatever enters it), and a typed 90° blank the controller's one predicate
+        refuses for a target sample (`Controller.validate_typed_blank`, the same
+        computation that refuses at construction)."""
         if key == 'dn_dc_mL_per_g' and value == 0:
             QtWidgets.QMessageBox.warning(
                 self, 'dn/dc cannot be zero',
@@ -696,809 +1528,493 @@ class DataModule(QtWidgets.QWidget):
                 'analysis still runs; Rg and the form-factor sizes are exact, and '
                 'only Mw and the absolute A₂ are flagged as being on an arbitrary '
                 'optical scale.')
-            self._revert_cell(item.row(), key)
-            return
-        # The typed 90° solvent blank, judged by the controller's ONE predicate rather
-        # than a second one here (rule 12: the boundary that refuses at commit and the
-        # boundary that refuses at construction must be the same computation). This is a
-        # courtesy only -- the binding guard runs where the blank is built, because the
-        # dark count it is compared against is a calibration field the user can edit on
-        # the SLS tab afterwards. Same shape as the dn/dc = 0 catch above.
-        if key == _BLANK_I90_KEY and value is not None:
-            sid = self.controller.workspace.sample_id_of(self.item_id)
-            problem = self.controller.validate_typed_blank(sid, value) if sid else ''
-            if problem:
-                QtWidgets.QMessageBox.warning(
-                    self, 'Solvent blank intensity cannot be used', problem)
-                self._revert_cell(item.row(), key)
-                return
-        # The edit rules (claim a typed n or viscosity, clear a library one, write a
-        # shared key sample-wide, re-derive after a condition change) are the
-        # controller's: `Controller.edit_param`.
-        status = self.controller.edit_param(self.item_id, key, value)
-        if status is not None:
-            # The library n and viscosity were re-derived at the new condition;
-            # repopulate so the fresh values show. _populate already runs
-            # _refresh_dirty + _refresh_provenance, so return after it.
-            self._populate()
-            self._apply_autofill_status(status)
-            self._refresh_pending()
-            return
-        self._refresh_dirty()
-        self._refresh_provenance()
-        self._refresh_pending()
-
-    def _advance_to_next_field(self) -> None:
-        """Move focus to the next editable Value cell after Enter. Skips to
-        the next row whose Value is an editable item and opens its editor so the user can
-        keep typing; if that row's Value is a widget (the geometry dropdown) it is focused
-        instead. Stops at the last field (no wrap)."""
-        start = self.table.currentRow()
-        if start < 0:
-            return
-        for r in range(start + 1, self.table.rowCount()):
-            item = self.table.item(r, 1)
-            if item is not None and (item.flags() & QtCore.Qt.ItemFlag.ItemIsEditable):
-                self.table.setCurrentCell(r, 1)
-                self.table.editItem(item)
-                return
-            widget = self.table.cellWidget(r, 1)
-            if widget is not None:                    # e.g. the geometry dropdown
-                self.table.setCurrentCell(r, 1)
-                widget.setFocus(QtCore.Qt.FocusReason.TabFocusReason)
-                return
-
-    def _advance_from_solvent(self) -> None:
-        """Advance focus from the solvent combo to the next field (Enter-to-advance).
-        The combo is a cell widget, so anchor the table's current cell on the solvent
-        row first, then reuse the shared advance logic."""
-        if _SOLVENT_KEY not in self.keys:
-            return
-        self.table.setCurrentCell(list(self.keys).index(_SOLVENT_KEY), 1)
-        self._advance_to_next_field()
-
-    def _build_blank_cell(self, row: int) -> None:
-        """Value column for the solvent-blank row: an auto / <blank> dropdown.
-        Its entries depend on the sample, so they are filled in _populate."""
-        combo = QtWidgets.QComboBox()
-        combo.currentIndexChanged.connect(self._on_blank_changed)
-        self.table.setCellWidget(row, 1, combo)
-
-    def _populate_blank_cell(self, row: int, working: dict) -> None:
-        """Fill the solvent-blank dropdown from the sample's blanks and show which
-        one is in use. Hidden on a blank itself (it references nothing) and when the
-        sample has no blank at all (nothing to choose)."""
-        combo = self.table.cellWidget(row, 1)
-        if combo is None:
-            return
-        conc = working.get('concentration_g_per_mL')
-        sid = self.controller.workspace.sample_id_of(self.item_id)
-        blanks = self.controller.workspace.blank_candidates(sid) if sid else []
-        hide = (conc is not None and conc == 0) or not blanks
-        self.table.setRowHidden(row, hide)
-        if hide:
-            return
-        combo.clear()
-        combo.addItem(_BLANK_AUTO, None)
-        labels = blank_labels(blanks)
-        for b in blanks:
-            # The same folder/file name the tooltip and the export use; a label that
-            # already ends in the id (blanks only the id tells apart) is not suffixed twice.
-            label, suffix = labels[b.item_id], f'[{b.item_id}]'
-            combo.addItem(label if label.endswith(suffix) else f'{label}  {suffix}',
-                          b.item_id)
-        wanted = working.get(_BLANK_KEY)
-        idx = combo.findData(wanted) if wanted else 0
-        combo.setCurrentIndex(idx if idx >= 0 else 0)
-        self._refresh_blank_tooltip(combo)
-
-    def _typed_blank_is_inert(self) -> bool:
-        """Is the typed-90° blank field greyed out -- i.e. does this sample hold a
-        MEASURED blank, which always wins? One predicate, read by the cell painter (for
-        the edit flag and the tooltip) and by `_refresh_dirty` (for the muted brush), so
-        a greyed cell can never be painted as live, or the reverse."""
-        if self.item_id is None:
             return False
-        sid = self.controller.workspace.sample_id_of(self.item_id)
-        return bool(sid) and self.controller.sample_has_measured_blank(sid)
+        if key == 'solvent_blank_intensity_90deg' and value is not None:
+            for sid in sample_ids:
+                problem = self.controller.validate_typed_blank(sid, value)
+                if problem:
+                    QtWidgets.QMessageBox.warning(
+                        self, 'Solvent blank intensity cannot be used', problem)
+                    return False
+        return True
 
-    def _populate_blank_i90_cell(self, row: int, working: dict) -> None:
-        """Grey the typed-90°-blank cell whenever the sample holds a MEASURED blank.
-
-        A measured blank always wins (`Workspace.solvent_reference_for` is the normative
-        rule and is not edited by this feature), so an editable cell here would imply a
-        choice the user does not have. A value typed earlier is KEPT and still shown --
-        inert, and the tooltip says so -- because removing the sample's last blank makes
-        it the blank in use again with no further gesture.
-        """
-        item = self.table.item(row, 1)
-        if item is None:
+    def _write_panel(self, key: str, value: Any) -> None:
+        """Write a panel value to every target sample (`_panel_targets`), then repaint."""
+        targets = self._panel_targets(key)
+        if not self._accepts(key, value, targets):
+            self._refresh()
             return
-        has_blank = self._typed_blank_is_inert()
-        sid = self.controller.workspace.sample_id_of(self.item_id)
-        flags = item.flags()
-        if has_blank:
-            item.setFlags(flags & ~QtCore.Qt.ItemFlag.ItemIsEditable)
+        for sid in targets:
+            self.controller.set_sample_property(sid, key, value)
+        self._refresh()
+
+    def _on_panel_edited(self, key: str) -> None:
+        """A panel text box was submitted or left. Only an entry the user changed is
+        written, so leaving a box untouched never retags a program-set value as typed."""
+        row = self._panel_rows.get(key)
+        if self._suppress or row is None or self.item_id is None:
+            return
+        editor = row.editor
+        if not editor.isModified():
+            return
+        editor.setModified(False)
+        value, ok = self._parse(key, editor.text())
+        if not ok:
+            self._refresh()               # not a number: the box reverts, nothing written
+            return
+        self._write_panel(key, value)
+
+    def _on_panel_combo(self, key: str, index: int) -> None:
+        """A panel dropdown (chain type) was picked by the user."""
+        row = self._panel_rows.get(key)
+        if self._suppress or row is None or self.item_id is None:
+            return
+        self._write_panel(key, row.editor.itemData(index))
+
+    def _on_grid_item_changed(self, grid: _Grid, item: QtWidgets.QTableWidgetItem) -> None:
+        """A grid cell was edited. A field's cell writes its run; typed into one cell of a
+        selection of cells in its column, it writes each selected cell's run, a label then
+        numbered in sidebar order. A dropdown cell writes its own run only."""
+        if self._suppress or self.item_id is None:
+            return
+        row, column = item.row(), item.column()
+        if not (0 <= row < len(grid.runs) and 0 <= column < len(grid.columns)):
+            return
+        key = grid.columns[column]
+        if key not in grid_fields(grid.kind):
+            return
+        iid = grid.runs[row]
+        choices = item.data(_CHOICES_ROLE)
+        if choices:
+            stored = [s for shown, s in choices if shown == item.text()]
+            if not stored:
+                self._refresh()
+                return
+            self.controller.set_param(iid, key, stored[0])
+            self._refresh()
+            return
+        value, ok = self._parse(key, item.text())
+        if not ok:
+            self._refresh()               # not a number: the cell reverts, nothing written
+            return
+        editable = QtCore.Qt.ItemFlag.ItemIsEditable
+        selected = [(it.row(), it.column()) for it in grid.table.selectedItems()
+                    if it.column() == column and it.flags() & editable]
+        targets = [iid]
+        if (row, column) in selected and len(selected) > 1:
+            targets = [grid.runs[r] for r, _c in sorted(selected)]
+        if key == 'label' and len(targets) > 1 and value is not None:
+            self._number_labels(targets, value)
         else:
-            item.setFlags(flags | QtCore.Qt.ItemFlag.ItemIsEditable)
-        # The muted BRUSH is not set here: `_refresh_dirty` clears ForegroundRole on
-        # every clean cell and runs after this, so a brush painted here would be wiped.
-        # It owns the non-dirty foreground, so it paints this one too -- one owner.
-        if has_blank:
-            stored = working.get(_BLANK_I90_KEY)
-            tip = ('This sample has a measured c = 0 solvent blank, which always wins, '
-                   'so this field is not in use.')
-            if stored:
-                tip += (' The value shown is kept but inert; it would become the blank '
-                        "again only if the sample's last measured blank were removed.")
-            item.setToolTip(tip)
-        else:
-            problem = self.controller.validate_typed_blank(sid) if sid else ''
-            item.setToolTip(
-                problem or 'No measured blank in this sample: this value will be used.')
+            for target in targets:
+                self.controller.set_param(target, key, value)
+        self._refresh()
 
-    def _refresh_blank_tooltip(self, combo) -> None:
-        """Describe the WORKING selection (what is picked, committed or not), so
-        the tooltip can never contradict the index beside it."""
-        status = self.controller.solvent_blank_status(self.item_id, use_working=True)
-        how = {'user': 'your choice',
-               'auto:same-file': 'automatic — the blank from this series\' own file',
-               'auto:sample': 'automatic — the sample reference blank'}.get(
-                   status['source'], status['source'])
-        tip = (f'In use: {status["label"] or "none"} ({how}).'
-               if status['item_id'] else 'No solvent blank in this sample.')
-        if status['note']:
-            tip += f' Note: {status["note"]}.'
-        combo.setToolTip(tip)
+    def _number_labels(self, item_ids: Sequence[str], text: str) -> None:
+        """A label typed into several runs' cells lands on each as that label plus a running
+        number in sidebar order, zero-padded to the width of the count (`batch 02` before
+        `batch 10`, so exported files sort in that order): `label` is what tells two runs
+        apart, and one label on several runs would name them alike and collide their
+        exported file names. An empty label is not numbered; it clears each."""
+        order = sidebar_measurement_order(self.controller)
+        ids = sorted(item_ids, key=lambda i: order.get(i, len(order)))
+        width = len(str(len(ids)))
+        for n, iid in enumerate(ids, start=1):
+            self.controller.set_param(iid, 'label', f'{text} {n:0{width}d}')
 
-    def _on_blank_changed(self, index: int) -> None:
-        """Solvent-blank dropdown changed: store the chosen blank's item_id
-        (None = automatic pairing) on this series only."""
-        if self._suppress or self.item_id is None:
+    def _on_grid_selection(self, grid: _Grid) -> None:
+        """A selection lying within one row of another run (a click, an arrow key) asks the
+        shell to focus that run; a selection spanning rows never moves the focus, and
+        neither does one a column header's click or drag makes (`_GridHeader.selecting`),
+        which is a column's gesture even where the column is one run's cell."""
+        if self._suppress or grid.table.horizontalHeader().selecting:
             return
-        combo = self.sender()
-        value = combo.itemData(index) if combo is not None else None
-        self.controller.set_param(self.item_id, _BLANK_KEY, value)
-        if combo is not None:
-            self._refresh_blank_tooltip(combo)
-        self._refresh_dirty()
-        self._refresh_pending()
-
-    def _on_geometry_changed(self, text: str) -> None:
-        """Polarization dropdown changed: store the per-measurement geometry."""
-        if self._suppress or self.item_id is None:
+        rows = {it.row() for it in grid.table.selectedItems()}
+        if len(rows) != 1:
             return
-        value = None if text == _GEOMETRY_BLANK else text
-        self.controller.set_param(self.item_id, _GEOMETRY_KEY, value)
-        self._refresh_dirty()
-        self._refresh_pending()
+        row = rows.pop()
+        if 0 <= row < len(grid.runs) and grid.runs[row] != self.item_id:
+            self.run_focus_requested.emit(grid.runs[row])
 
-    def _on_chain_type_changed(self, text: str) -> None:
-        """Chain-type dropdown changed: store the sample-shared architecture tag
-        (propagated across the sample's measurements, like the solvent name)."""
-        if self._suppress or self.item_id is None:
+    def _on_header_clicked(self, grid: _Grid, logical: int) -> None:
+        """A click on a header whose unit is picked opens the unit menu."""
+        if not 0 <= logical < len(grid.columns):
             return
-        value = _CHAIN_TYPE_TO_STORED.get(text)          # '—' -> None
-        self.controller.set_shared_param(self.item_id, _CHAIN_TYPE_KEY, value)
-        self._refresh_dirty()
-        self._refresh_pending()
+        quantity = self._column_quantity(grid.columns[logical])
+        if quantity is None:
+            return
+        menu = QtWidgets.QMenu(self)
+        menu.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.setToolTipsVisible(True)
+        for unit in U.unit_options(quantity):
+            action = menu.addAction(unit)
+            action.setToolTip(_UNIT_TIP)
+            action.setCheckable(True)
+            action.setChecked(unit == self._unit(quantity))
+            action.triggered.connect(
+                lambda _on=False, q=quantity, u=unit: self._on_unit_chosen(q, u))
+        header = grid.table.horizontalHeader()
+        menu.popup(header.mapToGlobal(
+            QtCore.QPoint(header.sectionViewportPosition(logical), header.height())))
 
+    def _on_unit_combo(self, quantity: str, unit: str) -> None:
+        if self._suppress:
+            return
+        self._on_unit_chosen(quantity, unit)
+
+    def _on_unit_chosen(self, quantity: str, unit: str) -> None:
+        """The user picked another display unit for `quantity`: every cell and header of it
+        on the tab is shown in it (the stored canonical value is unchanged, so nothing is
+        marked pending)."""
+        self._units[quantity] = unit
+        self._refresh()
+
+    def _on_optional_toggled(self, kind: str, field: str, on: bool) -> None:
+        if self._suppress:
+            return
+        self._optional_shown[(kind, field)] = on
+        self._refresh()
+
+    def _on_panel_offer_picked(self, key: str, item_id: str) -> None:
+        """Adopt the value run `item_id`'s file stated for the sample field `key` into the
+        focused sample's working tier (`Controller.adopt_offer`): pending until Update."""
+        if self.item_id is None:
+            return
+        self.controller.adopt_offer(self._sample_id, item_id, key)
+        self._refresh()
+
+    def _on_count_rate_source_picked(self, source: str) -> None:
+        """Adopt an offered mean count rate into the focused run's working tier. A
+        deliberate user action, so it may replace a typed value; it reaches the sample
+        only through Update."""
+        if self.item_id is None:
+            return
+        if self.controller.apply_mean_count_rate_offer(self.item_id, source):
+            self._refresh()
+
+    # ---- the solvent ----
     def _show_solvent(self, name) -> None:
-        """Display the stored solvent `name` in the closed combo + Other text box.
-
-        A name the library carries selects its row (matched caselessly, so a Zetasizer
-        file's ``Water`` finds ``water``). Anything else — a name typed here, or one an
-        instrument recorded — shows as *Other* with the string in the text box, so a
-        free-text solvent survives a round trip through the table instead of being
-        silently dropped on the next refresh. ``_solvent_other_mode`` covers the moment
-        between choosing *Other* and typing anything into it, when there is no stored
-        name to infer the state from.
-        """
-        combo, other = self._solvent_widgets
-        # Hiding a focused QLineEdit emits editingFinished, which would re-enter the
-        # commit path; suppress for the duration. Saved/restored rather than set to
-        # False, because _populate() calls this inside its own suppressed block.
-        was_suppressed = self._suppress
+        """Display the stored solvent `name`: a name the library carries selects its row
+        (matched caselessly, so a file's ``Water`` finds ``water``); anything else shows as
+        Other… with the name in the text box, so a free-text solvent survives a refresh.
+        ``_solvent_other_mode`` covers the moment between choosing Other… and typing."""
+        row = self._panel_rows.get('solvent_name')
+        if row is None:
+            return
+        combo, other = self._solvent_combo, row.other
+        # Hiding a focused text box emits editingFinished, which would re-enter the commit
+        # path; suppressed for the duration, restored rather than cleared.
+        was = self._suppress
         self._suppress = True
         try:
-            self._show_solvent_unguarded(combo, other, name)
+            i = index_of_solvent(combo, name)
+            free_text = isinstance(name, str) and name.strip() and i < 0
+            if self._solvent_other_mode or free_text:
+                combo.setCurrentIndex(combo.findData(OTHER_DATA))
+                other.setText(name if free_text else '')
+                other.show()
+            else:
+                combo.setCurrentIndex(i if i >= 0 else 0)
+                other.clear()
+                other.hide()
         finally:
-            self._suppress = was_suppressed
-
-    def _show_solvent_unguarded(self, combo, other, name) -> None:
-        i = index_of_solvent(combo, name)
-        free_text = isinstance(name, str) and name.strip() and i < 0
-        if self._solvent_other_mode or free_text:
-            combo.setCurrentIndex(combo.findData(OTHER_DATA))
-            other.setText(name if free_text else '')
-            other.show()
-        else:
-            combo.setCurrentIndex(i if i >= 0 else 0)      # 0 = the blank "not set" row
-            other.clear()
-            other.hide()
+            self._suppress = was
 
     def select_solvent(self, name) -> None:
-        """Choose `name` as if the user had worked the solvent control.
-
-        A library solvent goes through the dropdown; anything else goes through the
-        Other text box; a blank clears the field. The public entry point for driving
-        this control from outside the widget (the screenshot harness and the GUI
-        tests), so they exercise the same routing a click does instead of a private
-        handler that could drift away from it.
-        """
-        if self.item_id is None:
+        """Choose `name` as if the user had worked the solvent control: a library solvent
+        through the dropdown, anything else through the Other… box, a blank clears it. The
+        public entry for driving the control from outside the widget, so a script takes
+        the same routing a click does."""
+        if self.item_id is None or 'solvent_name' not in self._panel_rows:
             return
-        combo, _other = self._solvent_widgets
-        i = index_of_solvent(combo, name)
+        i = index_of_solvent(self._solvent_combo, name)
         self._solvent_other_mode = False
-        self._commit_solvent(combo.itemData(i) if i >= 0 else name)
+        self._commit_solvent(self._solvent_combo.itemData(i) if i >= 0 else name)
 
     def _on_solvent_picked(self, index: int) -> None:
-        """A row of the closed solvent dropdown was activated by the user.
-
-        ``activated`` fires on user action only, never on a programmatic
-        ``setCurrentIndex``, so the refresh path cannot re-enter this.
-        """
+        """A row of the solvent dropdown was activated by the user (``activated`` fires on a
+        user's pick only, never on a programmatic one)."""
         if self._suppress or self.item_id is None:
             return
-        combo, other = self._solvent_widgets
-        if combo.itemData(index) == OTHER_DATA:
-            # Nothing to commit yet — the name is whatever they are about to type.
-            # Deliberately does NOT clear the stored solvent: abandoning the text box
-            # without typing leaves the previous value intact rather than wiping it.
+        row = self._panel_rows['solvent_name']
+        if self._solvent_combo.itemData(index) == OTHER_DATA:
+            # Nothing to write yet: the name is what they are about to type, and leaving
+            # the box empty keeps the stored solvent.
             self._solvent_other_mode = True
-            other.clear()
-            other.show()
-            other.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+            row.other.clear()
+            row.other.show()
+            row.other.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
             return
         self._solvent_other_mode = False
-        self._commit_solvent(combo.itemData(index))
+        self._commit_solvent(self._solvent_combo.itemData(index))
 
     def _on_solvent_typed(self) -> None:
-        """The Other text box lost focus / was submitted: commit what was typed.
-
-        An empty box has TWO meanings and only one of them clears the solvent:
-
-        * **never typed** — the user chose Other… and then clicked away or tabbed off
-          without entering anything. ``editingFinished`` fires on any focus-out, typed
-          or not, so this arrives here looking identical to a deliberate clear. It must
-          leave the stored name alone: committing '' would blank the solvent the user
-          never asked to change, and take its library-derived n and viscosity with it.
-          ``_solvent_other_mode`` is exactly the flag for "chose Other…, typed nothing
-          yet", so it distinguishes the two.
-        * **cleared** — the box was already showing a free-text name and the user
-          emptied it. ``_solvent_other_mode`` is False there (the name came from the
-          stored value, not from an unfinished pick), so the clear commits normally.
-        """
+        """The Other… box was submitted or left. Empty, it clears the solvent only when it
+        was showing a stored free-text name; after choosing Other… and typing nothing it
+        changes nothing, since leaving the box fires this too."""
         if self._suppress or self.item_id is None:
             return
-        _combo, other = self._solvent_widgets
+        other = self._panel_rows['solvent_name'].other
         if self._solvent_other_mode and not other.text().strip():
-            # Abandoned without typing: restore the display to whatever is stored and
-            # commit nothing. Leaving other_mode set would strand the empty box on the
-            # next refresh, so it is dropped first.
             self._solvent_other_mode = False
-            working = self.controller.workspace.measurements[
-                self.item_id].working_params
-            self._show_solvent(working.get(_SOLVENT_KEY))
+            self._refresh()
             return
         self._solvent_other_mode = False
         self._commit_solvent(other.text())
 
     def _commit_solvent(self, name) -> None:
-        """Store the shared solvent name, then re-derive n (and viscosity) from the
-        library at the sample's temperature + wavelength. The name is stored VERBATIM;
-        a name the library does not carry simply autofills nothing, and the user enters
-        n and η themselves (invariant 3 — no guessed physics)."""
+        """Write the solvent name, verbatim, to every target sample; the solvent decides
+        who supplies the index and the viscosity (`core.sample.library_supplies`)."""
         value = (name or '').strip() or None
-        working = self.controller.workspace.measurements[self.item_id].working_params
-        if working.get(_SOLVENT_KEY) == value:
-            self._show_solvent(value)     # unchanged, but the widget pair may not be
+        current = self.controller.sample_view(self._sample_id).fields['solvent_name'].working
+        if current == value and len(self._panel_targets('solvent_name')) < 2:
+            self._refresh()
             return
-        status = self.controller.edit_param(self.item_id, _SOLVENT_KEY, value)
-        self._populate()
-        self._apply_autofill_status(status)
-        self._refresh_pending()
+        self._write_panel('solvent_name', value)
 
-    def _revert_cell(self, row: int, key: str) -> None:
-        self._suppress = True
-        working = self.controller.workspace.measurements[self.item_id].working_params
-        self.table.item(row, 1).setText(
-            self._display_text(key, working.get(key), working))
-        self._suppress = False
-
-    # ---------------------------------------------------------- commit/undo ---
-    def _apply_edits_to_selection(self) -> None:
-        """Carry the focused measurement's pending edits to the other highlighted
-        measurements before committing. No-op unless several are highlighted.
-
-        What travels, and what each sample derives for itself, is the controller's
-        rule (`Controller.apply_pending_edits`). The `label` is numbered here instead
-        -- see `_fan_out_numbered_label` -- because it is the one key whose whole job
-        is to tell two runs apart.
-        """
-        if self.item_id is None:
-            return
-        # The FOCUSED run joins the numbered set even when it is not in the
-        # selection model: numbering only the others left it holding the bare typed
-        # label beside `batch 2`..`batch 6`, which this method's own docstring rules
-        # out and which a second identical gesture then duplicates. Same shape as
-        # `_sample_scope_ids` four screens down.
-        selected = list(self._selected_ids)
-        if self.item_id not in selected:
-            selected.append(self.item_id)
-        others = [i for i in selected if i != self.item_id]
-        if not others:
-            return
-        if 'label' in self.controller.dirty_keys(self.item_id):
-            working = self.controller.workspace.measurements[self.item_id].working_params
-            self._fan_out_numbered_label(selected, working.get('label'))
-        self.controller.apply_pending_edits(self.item_id, others, skip=('label',))
-
-    def _fan_out_numbered_label(self, selected, typed) -> None:
-        """A label typed with SEVERAL measurements highlighted lands on each as that
-        label plus a running number, in sidebar order, zero-padded to the width of the
-        largest (`batch 02` before `batch 10`, so exported files sort in that order).
-
-        Owner-ruled: a bulk-rename dialog was considered and dropped, and this is the
-        gesture that replaces it -- so the numbering happens on the ordinary Update
-        path and there is no second way to rename a selection.
-
-        Verbatim fan-out was the defect: `label` is a per-measurement key, so one typed
-        label landed identically on all six highlighted runs -- six measurements with
-        one name, and under item 4's export scheme six files that collide on it, left
-        to be told apart by the internal ID the collision net appends. The ID as a
-        primary name is exactly what this sheet exists to remove.
-
-        The FOCUSED measurement is numbered too. Numbering only the others would leave
-        it holding the bare typed label beside `batch 2`..`batch 6`, which is both ugly
-        and not unique if a later gesture types the same text again.
-
-        An EMPTY label still fans out verbatim: clearing a selection's labels is a real
-        gesture, and an empty label is not a name to number -- every run then falls back
-        to its own file stem, which already differs.
-        """
-        text = (typed or '').strip()
-        if not text:
-            others = [i for i in selected if i != self.item_id]
-            self.controller.apply_value_to_items(others, 'label', typed)
-            return
-        order = sidebar_measurement_order(self.controller)
-        ids = sorted(selected, key=lambda i: order.get(i, len(order)))
-        width = len(str(len(ids)))
-        for n, iid in enumerate(ids, start=1):
-            self.controller.apply_value_to_items(
-                [iid], 'label', f'{text} {n:0{width}d}')
-
+    # ------------------------------------------------------- commit/discard ---
     def _on_update(self) -> None:
-        # A background run reads COMMITTED params mid-flight — committing under
-        # it would change the numbers it is computing from.
+        self.update_edits()
+
+    def update_edits(self) -> bool:
+        """The Update button's path, also the Update of the shell's ask before a load, a
+        move or a merge (`gui.widgets.settle_pending_edits`): ask the merge confirm, then
+        commit. True when the edits were applied; False when a running analysis refused it
+        or the confirm was cancelled, every edit then left pending."""
+        # A background run reads COMMITTED values mid-flight: committing under it would
+        # change the numbers it is computing from.
         if runner().is_busy:
             busy_notice(self.update_button)
-            return
-        # The fan-out cannot simply move after the ask: `commit_regroup_losses` plans
-        # from the working params the commit is about to adopt, so a confirm that ran
-        # first would see the focused measurement's edits alone and miss every loss
-        # caused by fanning an identity key onto its siblings -- it would UNDER-report.
-
-        # So the gesture mutates in order to decide, and puts it all back on a no.
-        # Verbatim keys survived a declined confirm harmlessly (re-copying is a no-op);
-        # the numbered label is a TRANSFORM, so a retry committed `batch 1 1`.
-        snapshot = self.controller.snapshot_working_params()
-        self._apply_edits_to_selection()
-        # An identity edit can regroup samples and drop a stored hand-entered /
-        # picked value with them — ask first, before anything commits (the one
-        # shared confirm; Cancel leaves every edit pending, nothing applied).
-        if not confirm_regroup_losses(self, self.controller,
-                                      self.controller.commit_regroup_losses()):
-            self.controller.restore_working_params(snapshot)
-            return
+            return False
+        # An identity edit can merge samples and drop a stored hand-entered or picked
+        # value or a differing sample property with them, or carry one over: asked first,
+        # before anything commits; Cancel leaves every edit pending.
+        if not confirm_sample_ask(self, self.controller, self.controller.commit_merge_ask()):
+            return False
         self.controller.commit()
-        self._populate()           # working == committed now -> highlights clear
-        self._refresh_pending()
-        self.committed.emit()      # shell re-groups + refreshes the sidebar
+        self._refresh()
+        self.committed.emit()          # the shell refreshes the sidebar after any merge
+        return True
 
-    def _on_undo(self) -> None:
+    def _on_discard(self) -> None:
+        self.discard_edits()
+
+    def discard_edits(self) -> bool:
+        """Discard every pending edit (`Controller.discard`): runs, samples and the
+        calibrations back to their committed values. It moves no measurement and merges
+        nothing, so there is nothing to ask. The Discard button's path, also the Discard
+        of the shell's ask before a load, a move or a merge; True when the edits were
+        dropped, False when a running analysis refused it."""
         if runner().is_busy:
-            busy_notice(self.undo_button)
-            return
-        # Undo restores parameters, never results — so an Undo that re-scatters
-        # a previously-merged sample destroys its carried values exactly like a
-        # forward scatter. Same ask, same Cancel-is-inert (nothing is undone).
-        if not confirm_regroup_losses(self, self.controller,
-                                      self.controller.undo_regroup_losses()):
-            return
-        grouping_changed = self.controller.undo()
-        self._populate()
-        self._refresh_pending()
-        if grouping_changed:
-            # Stepping back to a previous applied state may change sample identity,
-            # so re-group + refresh the sidebar exactly like a commit does.
-            self.committed.emit()
+            busy_notice(self.discard_button)
+            return False
+        self.controller.discard()
+        self._refresh()
+        return True
 
-    def _on_reset(self) -> None:
+    def _on_clear_all(self) -> None:
+        self.clear_all_edits()
+
+    def clear_all_edits(self) -> bool:
+        """Blank the properties of every selected sample (`Controller.clear_sample`) after a
+        confirm, defaulting to No, that names the samples and the fields. True when they
+        were cleared."""
         if self.item_id is None:
-            return
-        if runner().is_busy:          # the Update/Undo siblings' guard, same reason
-            busy_notice(self.reset_button)
-            return
-        ids = self._sample_scope_ids()
-        n = len(ids)
-        scope = 'this measurement' if n <= 1 else f'all {n} measurements in this sample'
+            return False
+        if runner().is_busy:
+            busy_notice(self.clear_all_button)
+            return False
+        sids = self._selected_samples()
+        names = ', '.join(self.controller.sample_view(s).display_name for s in sids)
+        fields = ', '.join(_fl.field_label(f) for f in _sample.SAMPLE_PROPERTY_FIELDS)
         confirm = QtWidgets.QMessageBox.question(
-            self, 'Reset parameters',
-            f'Clear all entered parameters for {scope}? The scattering angle and the '
-            'raw data are kept. Nothing is applied until you press Update, and Undo '
-            'will restore the previous values.',
+            self, 'Clear all',
+            f'Clear the properties of {names} ({fields})? Their identity and name, and '
+            'every run\'s own values, are kept. Nothing is applied until you press Update, '
+            'and Discard restores the previous values.',
             QtWidgets.QMessageBox.StandardButton.Yes
             | QtWidgets.QMessageBox.StandardButton.No,
             QtWidgets.QMessageBox.StandardButton.No)
         if confirm != QtWidgets.QMessageBox.StandardButton.Yes:
-            return
-        self.controller.reset_working_params(ids)
-        self._populate()
-        self._refresh_pending()
+            return False
+        for sid in sids:
+            self.controller.clear_sample(sid)
+        self._refresh()
+        return True
 
-    def _sample_scope_ids(self) -> Tuple[str, ...]:
-        """The measurements Reset/propagation act on: the highlighted set (a sidebar
-        sample heading highlights all of its measurements) plus the focused one."""
-        ids = list(self._selected_ids)
-        if self.item_id is not None and self.item_id not in ids:
-            ids.append(self.item_id)
-        return tuple(ids)
-
-    # ------------------------------------------------------------- helpers ---
-    def _refresh_dirty(self) -> None:
-        if self.item_id is None:
-            return
-        dirty = set(self.controller.dirty_keys(self.item_id))
-        # Resolve the tint at paint time from the tokens (theme-aware; a raw color would
-        # freeze on a theme switch). Italic is the colour-independent "edited" cue.
-        bg = theme_color(self, 'edited_bg')
-        fg = theme_color(self, 'edited_fg')
-        bg_hex, fg_hex = bg.name(), fg.name()
-        self._suppress = True
-        for r, key in enumerate(self.keys):
-            is_dirty = key in dirty
-            if key in _COMBO_KEYS:
-                # The value cell holds a combo widget; tint it (not the hidden item).
-                combo = self.table.cellWidget(r, 1)
-                if combo is not None:
-                    combo.setStyleSheet(
-                        f'background:{bg_hex};color:{fg_hex};font-style:italic;'
-                        if is_dirty else '')
-                continue
-            cell = self.table.item(r, 1)
-            font = cell.font()
-            font.setItalic(is_dirty)
-            cell.setFont(font)
-            if is_dirty:
-                cell.setBackground(bg)
-                cell.setForeground(fg)
-            elif key == _BLANK_I90_KEY and self._typed_blank_is_inert():
-                # A greyed-out field must LOOK greyed: non-editable alone is invisible,
-                # and the meaning may not ride on one channel (style guide 10 R10.1).
-                # Muted from a theme token, never a raw grey, so it survives a theme
-                # switch -- the unit-cell pattern. An edited cell still wins above.
-                cell.setData(QtCore.Qt.ItemDataRole.BackgroundRole, None)
-                cell.setForeground(theme_color(self, 'muted'))
-            else:
-                cell.setData(QtCore.Qt.ItemDataRole.BackgroundRole, None)
-                cell.setData(QtCore.Qt.ItemDataRole.ForegroundRole, None)
-        self._suppress = False
-
-    # ------------------------------------------------------ provenance dot ---
-    def _refresh_provenance(self) -> None:
-        """Paint the library-provenance dot on the n and viscosity cells.
-
-        The dot rides the cell's DecorationRole, so it composes with the yellow
-        BackgroundRole dirty tint (different item roles): a freshly auto-filled cell
-        reads "teal dot + yellow bg = library value, pending commit". Only two states
-        on the Data tab — teal (``library:primary``) or no dot (user / absent); the
-        estimate-tier violet lives on the Solvent Explorer, not here. Every dot is
-        backed by the cell tooltip (§2d) so color is never the only signal
-        (colorblind-safe). Bulk-grade dn/dT is deliberately NOT flagged here (it is a
-        docs-only caveat)."""
-        if self.item_id is None:
-            return
-        working = self.controller.workspace.measurements[self.item_id].working_params
-        self._suppress = True
-        for r, key in enumerate(self.keys):
-            builder = _PROVENANCE_FIELDS.get(key)
-            if builder is None:
-                continue
-            cell = self.table.item(r, 1)
-            if cell is None:
-                continue
-            token, tip = getattr(self, builder)(key, working)
-            cell.setData(QtCore.Qt.ItemDataRole.DecorationRole,
-                         self._dot_pixmap(token) if token else None)
-            cell.setToolTip(tip)
-        self._suppress = False
-
-    def _solvent_dot(self, key: str, working: dict):
-        """Dot token + tooltip for a solvent-library field."""
-        if working.get(_SOLVENT_SOURCE_KEYS[key]) == 'library:primary':
-            return 'lib_primary', self._lib_tooltip(key, working)
-        return None, ('Your value — overrides the library.'
-                      if working.get(key) is not None else '')
-
-    def _count_rate_dot(self, key: str, working: dict):
-        """Dot token + tooltip for the mean count rate.
-
-        Matches on the tag FAMILY, so the plain/outlier-clipped distinction can be
-        refined inside the tag without this having to follow. Where the file recorded
-        its own mean count rate, that number rides along in the tooltip: comparing it
-        against what is in the cell is what catches a clipped trace section or a
-        trace paired with the wrong angle.
-        """
-        src = working.get(_MEAN_CR_SOURCE_KEY)
-        family = (src or '').split(':')[0]
-        vendor = working.get('vendor_mean_count_rate_cps')
-        extra = ''
-        if vendor is not None:
-            extra = f" The file itself recorded {vendor:.4g} cps."
-        if family == 'trace':
-            method = ('outlier-clipped mean' if src.endswith('sigma_clipped')
-                      else 'mean')
-            return 'lib_primary', (
-                f'From the linked count-rate trace ({method}). Editable; a value '
-                f'you type is never overwritten.{extra}')
-        if family == 'vendor':
-            return 'lib_primary', (
-                "From the instrument file's own mean count rate. Editable; a "
-                "value you type is never overwritten.")
-        if family == 'generator':
-            return 'lib_primary', (
-                "From the synthetic generator: the mean count rate its noise model drew "
-                "this correlogram at. Editable; a value you type is never overwritten.")
-        if family == 'replicate':
-            n = len(working.get('replicate_count_rates_cps') or ())
-            spread = working.get('replicate_count_rate_spread')
-            apart = ('' if spread is None else
-                     f", which lie {format_fixed_sig(100.0 * float(spread), 2)} % apart")
-            return 'lib_primary', (
-                f"The mean of the {n} averaged runs' committed count rates{apart}. "
-                f"Editable; a value you type is never overwritten.")
-        return None, (f'Your value — used exactly as entered.{extra}'
-                      if working.get(key) is not None else '')
-
-    def _dot_pixmap(self, role: str) -> QtGui.QPixmap:
-        """A small filled-circle pixmap in the theme color for ``role`` (rebuilt on
-        each paint so it re-themes on a light/dark switch)."""
-        size = 10
-        pm = QtGui.QPixmap(size, size)
-        pm.fill(QtCore.Qt.GlobalColor.transparent)
-        p = QtGui.QPainter(pm)
-        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        p.setPen(QtCore.Qt.PenStyle.NoPen)
-        p.setBrush(theme_color(self, role))
-        p.drawEllipse(1, 1, size - 2, size - 2)
-        p.end()
-        return pm
-
-    def _lib_tooltip(self, key: str, working: dict) -> str:
-        """Cell-specific facts for a library value: tier + this property's validity box
-        + the PER-CONDITION uncertainty at this sample's committed T/λ (the
-        same σ the auto-fill rounding used, so the tooltip's ± always matches the
-        cell's precision; falls back to the box-wide figure if the condition can't be
-        evaluated). The shared behavior (auto-fill / re-derive / never-overwrite) is
-        stated once in the section ? help + the legend, not here. No citations in the
-        tooltip — it points to the Theory-and-Equations-Guide instead."""
-        name = working.get(_SOLVENT_KEY)
-        # A cleared solvent name can linger with a stale 'library:primary' tag, so a
-        # falsy/non-string name would reach solvent_property_info -> _lookup ->
-        # casefold_identity_name -> name.strip() (AttributeError, NOT caught below).
-        # Guard it here.
-        if not isinstance(name, str) or not name.strip():
-            return 'Library value (primary).'
-        try:
-            info = self.controller.solvent_property_info(name)
-        except (ValueError, TypeError):
-            return 'Library value (primary).'
-        temp_K = working.get('temperature_K')
-        lam = working.get('wavelength_nm')
-        if key == 'solvent_refractive_index':
-            box = (f"valid {info['n_lambda_min_nm']:g}–{info['n_lambda_max_nm']:g} nm, "
-                   f"{info['n_temp_min_C']:g}–{info['n_temp_max_C']:g} °C")
-            unc = f"±{info['n_uncertainty']:g} (range max)"
-            try:
-                sig = self.controller.solvent_value_n(
-                    name, float(lam), float(temp_K) - 273.15)[1]
-                unc = f"±{sig:.2g} at this T/λ"
-            except (TypeError, ValueError):
-                pass
-        else:
-            box = (f"valid {info['eta_temp_min_C']:g}–{info['eta_temp_max_C']:g} °C")
-            unc = f"±{info['eta_uncertainty_rel'] * 100:g}% (range max)"
-            try:
-                # solvent_value_eta returns the ABSOLUTE σ_η; the tooltip shows the
-                # relative % (σ_abs / η), matching the box-wide eta_uncertainty_rel.
-                eta_val, sig_abs = self.controller.solvent_value_eta(
-                    name, float(temp_K) - 273.15)
-                sig = sig_abs / eta_val
-                unc = f"±{sig * 100:.2g}% at this T"
-            except (TypeError, ValueError):
-                pass
-        return (f"Library value ({info['tier']}) · {box} · {unc} · "
-                f"rounded at this ± (the uncertainty itself is never used in any "
-                f"analysis) · sources: Theory-and-Equations-Guide.")
-
-    def _render_legend(self) -> None:
-        """(Re)render the provenance legend with the current theme's teal so the dot
-        color tracks a light/dark switch (a QLabel stylesheet color would freeze)."""
-        teal = theme_token(self, 'lib_primary')
-        self.legend.setText(
-            f'<span style="color:{teal}">●</span> proposed value (the solvent '
-            'library, or a mean count rate from a linked trace, the file, the '
-            'synthetic generator, or an average\'s runs)'
-            ' &nbsp;·&nbsp; no dot = your value &nbsp;·&nbsp; '
-            'a value you type is never overwritten')
-
-    def _apply_autofill_status(self, status: Optional[dict]) -> None:
-        """Show / clear the non-blocking note from an autofill attempt.
-
-        The engine has already declined to fill and cleared any stale library value;
-        this only surfaces the hint (manual entry always works). It dispatches on
-        ``status['reason']`` — the field that says WHY the engine declined — rather than
-        on which fields it cleared. Those are different questions, and answering the
-        second in place of the first is what made a missing temperature report itself as
-        "outside the library range": every refusal branch clears stale values, so
-        ``out_of_range`` alone cannot tell one refusal from another.
-        """
-        status = status or {}
-        reason = status.get('reason')
-        solvent = self.controller.workspace.measurements[
-            self.item_id].working_params.get(_SOLVENT_KEY)
-
-        # Only surface fields that are actually parameters of THIS measurement kind:
-        # viscosity is not an SLS field, so an out-of-range viscosity there must not
-        # tell the user to hand-enter a value SLS never uses (the RI still filled).
-        oor = [f for f in (status.get('out_of_range') or []) if f in self.keys]
-        # 'cleared' says whether the user just LOST values they could see. Every refusal
-        # branch clears, so it qualifies a message rather than choosing one.
-        cleared = ' The values that were there have been cleared.' if oor else ''
-
-        if reason == 'not a primary-tier solvent':
-            # Two situations share this reason and need different sentences.
-            # status['tier'] tells them apart: 'estimate' is a library solvent whose data
-            # is too weak to auto-fill, and the Explorer WILL show it; None is a name the
-            # library does not carry at all, where pointing the user at the Explorer sends
-            # them somewhere the name does not appear. Saying something is not optional
-            # either way — silence looks identical to a successful fill, and the two blank
-            # fields are the ones Rh and Mw are computed from. Deliberately NOT gated on
-            # anything having been cleared: a fresh measurement has nothing stale to clear.
-            if status.get('tier') == 'estimate':
-                self.autofill_note.setText(
-                    f'{solvent} has estimated properties, so nothing was filled in — '
-                    f'enter the refractive index (and viscosity) yourself.{cleared} '
-                    f'Utilities ▸ Solvent Explorer shows the library’s estimates.')
-            else:
-                self.autofill_note.setText(
-                    f'{solvent} is not in the solvent library, so nothing was filled in — '
-                    f'enter the refractive index (and viscosity) yourself.{cleared}')
-            return
-
-        if reason == 'need both temperature and wavelength':
-            # A refusal for want of a CONDITION, not a solvent. Silent here would mean a
-            # library value the user could see simply vanished when they blanked the
-            # temperature, with nothing on screen connecting the two.
-            self.autofill_note.setText(
-                f'The library needs both a temperature and a wavelength to propose '
-                f'values for {solvent}.{cleared}')
-            return
-
-        if reason == 'no solvent':
-            # Same shape, the other missing input. Only worth a sentence when something
-            # was actually lost — an empty measurement with no solvent yet is the normal
-            # starting state, and nagging about it would be noise.
-            self.autofill_note.setText(
-                ('The library needs a solvent name to propose values.' + cleared)
-                if oor else '')
-            return
-
-        # The range message belongs ONLY to the branch that actually evaluated the
-        # library and found the condition outside its box — reason is None there.
-        if not (oor and reason is None and status.get('tier') == 'primary'):
-            self.autofill_note.setText('')
-            return
-        try:
-            info = self.controller.solvent_property_info(solvent)
-        except (ValueError, TypeError):
-            self.autofill_note.setText('')
-            return
-        ranges = []
-        if 'solvent_refractive_index' in oor:
-            ranges.append(f"refractive index valid {info['n_lambda_min_nm']:g}–"
-                          f"{info['n_lambda_max_nm']:g} nm, {info['n_temp_min_C']:g}–"
-                          f"{info['n_temp_max_C']:g} °C")
-        if 'viscosity_Pa_s' in oor and info.get('has_viscosity'):
-            ranges.append(f"viscosity valid {info['eta_temp_min_C']:g}–"
-                          f"{info['eta_temp_max_C']:g} °C")
-        self.autofill_note.setText(
-            f'Outside the library range for {solvent} '
-            f'({"; ".join(ranges)}). Enter the value manually.')
-
-    def changeEvent(self, ev: QtCore.QEvent) -> None:
-        # A theme switch (app.setPalette) delivers PaletteChange: re-render the legend
-        # dot and repaint the cell provenance dots in the new theme's colors (a
-        # stylesheet color would freeze — see gui.theme).
-        # `hasattr` guards a PaletteChange that arrives before _build_ui finishes.
-        if ev.type() == QtCore.QEvent.Type.PaletteChange and hasattr(self, 'legend'):
-            self._render_legend()
-            if self.item_id is not None:
-                self._refresh_provenance()
-                self._refresh_dirty()      # re-resolve the edited-cell tint for the theme
-                self._refresh_unit_colors()  # re-resolve the muted Units-column text
-        super().changeEvent(ev)
-
-    def _refresh_unit_colors(self) -> None:
-        """Re-apply the muted theme token to the fixed-unit cells (column 2).
-
-        Their foreground is set once at build time, so a raw colour would freeze on a
-        light/dark switch (style guide §1 R1.1/R1.2). Only the fixed-unit rows carry a
-        `QTableWidgetItem` here; the unit-*picker* rows hold a combo cell widget
-        (`item(r, 2) is None`) and are skipped."""
-        for r in range(len(self.keys)):
-            cell = self.table.item(r, 2)
-            if cell is not None:
-                cell.setForeground(theme_color(self, 'muted'))
-
+    # ------------------------------------------------------------- notes ---
     def _refresh_pending(self) -> None:
         dirty = self.item_id is not None and self.controller.is_dirty()
-        self.pending.setText('● changes pending — press Update' if dirty else '')
-        # Undo is live whenever there are edits to discard OR a previously applied
-        # state to step back to; otherwise there is nothing to undo.
-        self.undo_button.setEnabled(
-            self.item_id is not None and self.controller.can_undo())
-        # Every mutation path (edit, commit, undo, reset, autofill) and selection change
-        # routes through here, so refresh the passive notes from the same hook.
+        self.pending.setText(PENDING_UPDATE if dirty else '')
+        self.discard_button.setEnabled(
+            self.item_id is not None and self.controller.can_discard())
+        # Every mutation path and focus change routes through here, so the passive notes
+        # refresh from the same hook.
+        self._refresh_library_note()
+        self._refresh_file_value_note()
         self._refresh_plausibility()
         self._refresh_trace_divergence()
         self._refresh_count_rate_offers()
 
-    def _refresh_plausibility(self) -> None:
-        """Show a passive ⓘ note when the working temperature / refractive index is
-        outside its physical plausibility band (a likely unit slip). Non-blocking —
-        the value is used exactly as entered (invariant 3). The band is defined once,
-        in core.data_models.implausible_metadata_reasons, shared with the load-time
-        warning so the GUI note and the warning can never disagree."""
+    def _library_box(self, key: str, name: Optional[str]) -> str:
+        """The library's validity range for `key` and the solvent `name`, as a clause
+        ('valid 400–800 nm, 15–60 °C'); '' where the library has none to state."""
+        try:
+            info = self.controller.solvent_property_info(name)
+        except (ValueError, TypeError, AttributeError):
+            return ''
+        if key == 'solvent_refractive_index':
+            return (f"valid {info['n_lambda_min_nm']:g}–{info['n_lambda_max_nm']:g} nm, "
+                    f"{info['n_temp_min_C']:g}–{info['n_temp_max_C']:g} °C")
+        if not info.get('has_viscosity'):
+            return ''
+        return f"valid {info['eta_temp_min_C']:g}–{info['eta_temp_max_C']:g} °C"
+
+    @staticmethod
+    def _library_refusal(key: str, reason: Optional[str]) -> str:
+        """Why the library supplies no value of `key`, as a clause naming the field
+        (`core.sample.library_value`'s reason)."""
+        field = _fl.field_label(key).lower()
+        if reason == 'no value':
+            return f'the {field} has no library value at this condition'
+        if reason == 'need a temperature':
+            return f'the {field} needs a temperature'
+        if reason == 'need both temperature and wavelength':
+            return f'the {field} needs a temperature and a wavelength'
+        return f'the {field} is not available'
+
+    def _lib_tooltip(self, key: str, found: LibraryValue, solvent: Optional[str],
+                     panel: bool = False) -> str:
+        """The facts of a value the library supplies, after the mark's sentence that names
+        the library's list: this property's validity range and the PER-CONDITION
+        uncertainty the cell is rounded at, then what that ± is (`TOLERANCE_PM_HINT`);
+        outside the range the extrapolation note, which names the range, in place of the
+        range and the uncertainty at the range's nearest edge; or, where the library has no
+        value, why. A run's cell is the value its fits
+        compose, so with none they read none; the `panel`'s is the value at the sample's
+        nominal temperature, while each run's fit composes the library's at the run's own
+        temperature, so the panel never says the fits read none. The way to one's own
+        values is the ? badge's and the library note's, so the composed tooltip stays within
+        a tooltip's length. No citations; the sources are the Theory-and-Equations-Guide's."""
+        if found.value is None:
+            refusal = self._library_refusal(key, found.reason)
+            refusal = f'{refusal[0].upper()}{refusal[1:]}'
+            if panel:
+                runs = ("each run's fit takes the library's at the run's own temperature, "
+                        "or none without one.")
+                if found.reason == 'need a temperature':
+                    return f'The sample has no nominal temperature; {runs}'
+                return f"At the sample's nominal temperature, {refusal[0].lower()}{refusal[1:]}; {runs}"
+            return f'{refusal}, so the fits read none.'
+        where = "at the range's nearest edge" if found.extrapolation else 'at this'
+        if key == 'solvent_refractive_index':
+            unc = f'±{found.sigma:.2g} {where}' + ('' if found.extrapolation else ' T/λ')
+        else:
+            # The library's σ is absolute; the tooltip shows it relative (σ / η).
+            unc = (f'±{found.sigma / found.value * 100:.2g}% {where}'
+                   + ('' if found.extrapolation else ' T'))
+        first = found.extrapolation or self._library_box(key, solvent)
+        first = f'{first[0].upper()}{first[1:]}' if first else ''
+        return ' · '.join(t for t in (first, unc, TOLERANCE_PM_HINT) if t)
+
+    def _shown_fields(self) -> set:
+        """Every field the panel or a shown grid has a row or column for."""
+        shown = set(self._panel_keys)
+        for grid in self._grids.values():
+            if grid.runs:
+                shown.update(grid.columns)
+        return shown
+
+    def _refresh_library_note(self) -> None:
+        """The note on who supplies the solvent index and viscosity, at the focused run's
+        condition (`Controller.library_supply`), for the fields the tab shows: said only
+        where actionable -- the library supplies the solvent but has no value here (why,
+        and the way to one's own), it supplies a value extrapolated outside its validated
+        range (the range, and the way to one's own), the solvent is on its estimated list,
+        or the solvent is not in the library and a value is still missing."""
         if self.item_id is None:
+            self.library_note.setText('')
+            return
+        supply = self.controller.library_supply(self.item_id)
+        shown = [k for k in LIBRARY_FIELDS if k in self._shown_fields()]
+        if supply.supplies:
+            refused = [k for k in shown if supply.values[k].value is None]
+            extrapolated = [k for k in shown if supply.values[k].value is not None
+                            and supply.values[k].extrapolation]
+            if refused:
+                why = '; '.join(self._library_refusal(k, supply.values[k].reason)
+                                for k in refused)
+                self.library_note.setText(
+                    f'For {supply.solvent} the solvent library supplies the index and the '
+                    f"viscosity, but {why}, so this run's fits read none. {_OWN_VALUES_HINT}")
+            elif extrapolated:
+                what = '; '.join(f'the {_fl.field_label(k).lower()} is '
+                                 f'{supply.values[k].extrapolation}' for k in extrapolated)
+                self.library_note.setText(
+                    f'For {supply.solvent} the solvent library supplies the index and the '
+                    f'viscosity, but {what}. {_OWN_VALUES_HINT}')
+            elif supply.library_tier == 'estimate':
+                self.library_note.setText(
+                    f'{supply.solvent} is among the solvent library\'s estimated '
+                    f'properties: its index and viscosity come from weaker data. '
+                    f'Utilities ▸ Solvent Explorer shows their uncertainty.')
+            else:
+                self.library_note.setText('')
+            return
+        missing = [_fl.field_label(k).lower() for k in shown
+                   if supply.fields[k].working is None]
+        if supply.solvent and missing:
+            self.library_note.setText(
+                f'{supply.solvent} is not in the solvent library, so its values are yours: '
+                f'enter its {" and ".join(missing)}.')
+            return
+        self.library_note.setText('')
+
+    def _refresh_file_value_note(self) -> None:
+        """One sentence while any file-value column is shown."""
+        shown = any(key.endswith(FILE_VALUE_SUFFIX) for grid in self._grids.values()
+                    if grid.runs for key in self._visible_columns(grid))
+        self.file_value_note.setText(
+            'A “(file)” column shows what a run\'s file stated where it differs from the '
+            'sample\'s value; no fit uses it.' if shown else '')
+
+    def _refresh_plausibility(self) -> None:
+        """A passive ⓘ note when the focused run's working temperature or solvent index is
+        outside its physical plausibility band (a likely unit slip): non-blocking, the
+        value is used as entered. The band is defined once
+        (core.data_models.implausible_metadata_reasons), shared with the load warning."""
+        run = run_view_or_none(self.controller, self.item_id)
+        if run is None:
             set_flag(self.plausibility_note, '', problem=False)
             return
-        working = self.controller.workspace.measurements[self.item_id].working_params
+        temperature = run.fields['temperature_K'].working
+        if temperature is None:
+            temperature = self.controller.sample_view(
+                self._sample_id).fields['temperature_K'].working
         reasons = implausible_metadata_reasons(
-            working.get('temperature_K'), working.get('solvent_refractive_index'))
+            temperature, run.fields['solvent_refractive_index'].working)
         msg = ('Check for a unit slip — ' + '; '.join(reasons)
                + '. Used exactly as entered.') if reasons else ''
         set_flag(self.plausibility_note, msg, problem=False)
 
     def _refresh_trace_divergence(self) -> None:
-        """Show a passive ⓘ note when the mean count rate being edited disagrees
-        with the linked count-rate trace's own mean.
-
-        A disclosure, never a refusal: the value is used exactly as entered. Reads
-        the WORKING params so the note tracks the cell the user is editing, and
-        renders both numbers in the row's currently selected display unit so the
-        note and the cell can never appear to contradict each other.
-        """
-        if self.item_id is None:
-            set_flag(self.trace_divergence_note, '', problem=False)
-            return
-        lm = self.controller.workspace.measurements.get(self.item_id)
-        if lm is None or lm.kind != 'dls':
+        """A passive ⓘ note when the focused run's working mean count rate disagrees with
+        its linked count-rate trace's own mean, both in the display unit: a disclosure,
+        never a refusal; the value is used as entered."""
+        view = run_view_or_none(self.controller, self.item_id)
+        if view is None or view.kind != 'dls':
             set_flag(self.trace_divergence_note, '', problem=False)
             return
         st = self.controller.mean_count_rate_status(self.item_id, use_working=True)
         if st['usable'] is False:
-            # A committed value the fit never sees (a legacy 0.0, a typed 0): say what the
-            # fit does with it, rather than compare it against a trace as if it were used.
+            # A value the fit never sees (a legacy 0.0, a typed 0): say what the fit does
+            # with it rather than compare it against a trace as if it were used.
             set_flag(self.trace_divergence_note, st['note'], problem=True)
             return
         if not st['diverges']:
             set_flag(self.trace_divergence_note, '', problem=False)
             return
-        unit = self._units.get('intensity', 'cps')
+        unit = self._unit('intensity')
         shown = U.from_canonical('intensity', st['value'], unit)
         trace = U.from_canonical('intensity', st['trace_mean_cps'], unit)
         pct = st['rel_diff']
@@ -1510,48 +2026,363 @@ class DataModule(QtWidgets.QWidget):
                  problem=False)
 
     def _refresh_count_rate_offers(self) -> None:
-        """Show which sources could fill this measurement's mean count rate.
-
-        Reports what is on offer; writes nothing (invariant 3). Hidden entirely for
-        a non-DLS item, where the parameter does not exist.
-        """
-        lm = (self.controller.workspace.measurements.get(self.item_id)
-              if self.item_id is not None else None)
-        if lm is None or lm.kind != 'dls':
-            self.count_rate_source_label.setText('')
+        """The focused run's mean count rate source and what could fill it; hidden for a
+        run that is not DLS, where the field does not exist. Writes nothing."""
+        run = run_view_or_none(self.controller, self.item_id)
+        if run is None or run.kind != 'dls':
             self.count_rate_picker.set_offers([])
-            self.count_rate_picker.setVisible(False)
+            self._count_rate_row.hide()
             return
-        self.count_rate_picker.setVisible(True)
-        offers = self.controller.mean_count_rate_offers(self.item_id)
-        unit = self._units.get('intensity', 'cps')
+        self._count_rate_row.show()
+        unit = self._unit('intensity')
         self.count_rate_picker.set_offers(
-            offers,
+            list(run.count_rate_offers),
             value_format=lambda v: '{0} {1}'.format(
                 _fmt_num(U.from_canonical('intensity', v, unit)), unit))
-        source = lm.working_params.get(_MEAN_CR_SOURCE_KEY)
+        view = run.fields[_sample.COUNT_RATE_FIELD]
+        # A cleared value keeps its 'user' tag, so a source is named only beside a value.
+        source = (view.working_tag.origin
+                  if view.working_tag is not None and view.working is not None else None)
         self.count_rate_source_label.setText(
-            'Mean count rate source: {0}'.format(source) if source
+            'Mean count rate source: {0}'.format(COUNT_RATE_SOURCE_WORDS[source]) if source
             else 'Mean count rate: not set')
 
-    def _on_count_rate_source_picked(self, source: str) -> None:
-        """Adopt an offered mean count rate into the working params.
-
-        A deliberate user action, so it may replace a typed value -- they asked for
-        it. It lands in the WORKING tier like any other edit and reaches the sample
-        only through Update, so the commit path is unchanged.
-        """
-        if self.item_id is None:
-            return
-        if self.controller.apply_mean_count_rate_offer(self.item_id, source):
-            # The same repaint every other edit path ends in: the table (cell,
-            # dirty tint, provenance dot) and the pending indicator + notes.
-            self._populate()
-            self._refresh_pending()
-
     def _set_enabled(self, on: bool) -> None:
-        self.table.setEnabled(on)
+        self.panel.setEnabled(on)
+        for grid in self._grids.values():
+            grid.table.setEnabled(on)
         self.update_button.setEnabled(on)
-        self.undo_button.setEnabled(on)
-        self.reset_button.setEnabled(on)
+        self.clear_all_button.setEnabled(on)
+        self.discard_button.setEnabled(on and self.controller.can_discard())
         self.count_rate_picker.setEnabled(on)
+
+    def changeEvent(self, ev: QtCore.QEvent) -> None:           # noqa: N802 -- Qt override
+        # A theme switch delivers PaletteChange: the marks, the pending tint and the muted
+        # brush are re-resolved in the new theme's colours (a stylesheet colour would
+        # freeze). `hasattr` guards a PaletteChange that arrives before the build finishes.
+        if (ev.type() == QtCore.QEvent.Type.PaletteChange and hasattr(self, 'legend')
+                and self.item_id is not None):
+            self._refresh()
+        super().changeEvent(ev)
+
+    # ======================================================================
+    # The tab's public reads and gestures: each drives the handler a user's gesture
+    # drives, so a script works the tab as a user would.
+    # ======================================================================
+    def panel_field_keys(self) -> Tuple[str, ...]:
+        """The sample panel's rows shown, in order."""
+        return self._panel_keys
+
+    def _visible_columns(self, grid: _Grid) -> Tuple[str, ...]:
+        return tuple(key for c, key in enumerate(grid.columns)
+                     if not grid.table.isColumnHidden(c))
+
+    def grid_column_keys(self, kind: str) -> Tuple[str, ...]:
+        """The `kind` grid's columns shown, in order: fields by their key, and the
+        pseudo-columns `FILE_COLUMN`, `ETA_USED_COLUMN` and '<field>' + `FILE_VALUE_SUFFIX`;
+        empty while the grid is hidden (the sample has no run of that kind)."""
+        grid = self._grids[kind]
+        return self._visible_columns(grid) if grid.runs else ()
+
+    def grid_run_ids(self, kind: str) -> Tuple[str, ...]:
+        """The `kind` grid's runs, one per row, in order."""
+        return self._grids[kind].runs
+
+    def focused_run_id(self) -> Optional[str]:
+        """The run the tab is focused on, the one the grids mark with ▸."""
+        return self.item_id
+
+    def focus_marked_run_ids(self) -> Tuple[str, ...]:
+        """Every run whose grid row carries the focus glyph."""
+        out = []
+        for grid in self._grids.values():
+            for r, iid in enumerate(grid.runs):
+                if grid.table.verticalHeaderItem(r).text() == _FOCUS_GLYPH:
+                    out.append(iid)
+        return tuple(out)
+
+    def _grid_item(self, field: str, item_id: str) -> QtWidgets.QTableWidgetItem:
+        for grid in self._grids.values():
+            if item_id in grid.runs and field in grid.columns:
+                return grid.table.item(grid.runs.index(item_id), grid.columns.index(field))
+        raise KeyError((field, item_id))                 # no such cell on the tab
+
+    def _grid_of(self, item_id: str) -> _Grid:
+        for grid in self._grids.values():
+            if item_id in grid.runs:
+                return grid
+        raise KeyError(item_id)                          # no such run on the tab
+
+    def cell_state(self, field: str, item_id: Optional[str] = None) -> CellState:
+        """What a cell shows: the panel's row for `field` when `item_id` is None, else run
+        `item_id`'s cell in column `field` (a field, or a pseudo-column's key). KeyError
+        for a cell the tab does not show."""
+        if item_id is None:
+            row = self._panel_rows[field]
+            editor = row.editor
+            if field == 'solvent_name':
+                editor = self._solvent_combo
+                text = (row.other.text() if not row.other.isHidden()
+                        else editor.currentText())
+                editable = editor.isEnabled()
+            elif isinstance(editor, QtWidgets.QComboBox):
+                text, editable = editor.currentText(), editor.isEnabled()
+            else:
+                text = editor.text()
+                editable = editor.isEnabled() and not editor.isReadOnly()
+            return CellState(text=text, mark=row.mark.property('mark') or None,
+                             tooltip=row.mark.toolTip(),
+                             pending=bool(editor.property('pending')),
+                             editable=editable, greyed=bool(editor.property('greyed')))
+        item = self._grid_item(field, item_id)
+        return CellState(text=item.text(), mark=item.data(_MARK_ROLE) or None,
+                         tooltip=item.toolTip(), pending=item.font().italic(),
+                         editable=bool(item.flags() & QtCore.Qt.ItemFlag.ItemIsEditable),
+                         greyed=bool(item.data(_GREYED_ROLE)))
+
+    def cell_paint(self, field: str, item_id: Optional[str] = None) -> CellPaint:
+        """How a cell is painted (`CellPaint`), read off the widget as `cell_state` reads
+        its text: a panel row's from its editor's stylesheet, a grid cell's from its item's
+        brushes and font. KeyError for a cell the tab does not show."""
+        if item_id is None:
+            row = self._panel_rows[field]
+            target = self._solvent_combo if field == 'solvent_name' else row.editor
+            sheet = target.styleSheet().replace(' ', '')
+            bg = re.search(r'(?<![-\w])background:([^;]+);', sheet)
+            fg = re.search(r'(?<![-\w])color:([^;]+);', sheet)
+            return CellPaint(
+                background=None if bg is None else QtGui.QColor(bg.group(1)).name(),
+                foreground=None if fg is None else QtGui.QColor(fg.group(1)).name(),
+                italic='font-style:italic' in sheet)
+        item = self._grid_item(field, item_id)
+        bg = item.data(QtCore.Qt.ItemDataRole.BackgroundRole)
+        fg = item.data(QtCore.Qt.ItemDataRole.ForegroundRole)
+        return CellPaint(
+            background=None if bg is None else QtGui.QBrush(bg).color().name(),
+            foreground=None if fg is None else QtGui.QBrush(fg).color().name(),
+            italic=item.font().italic())
+
+    def cell_choices(self, field: str, item_id: Optional[str] = None) -> Tuple[str, ...]:
+        """The entries a dropdown cell offers, as shown; empty for a typed cell."""
+        if item_id is None:
+            row = self._panel_rows[field]
+            combo = self._solvent_combo if field == 'solvent_name' else row.editor
+            if not isinstance(combo, QtWidgets.QComboBox):
+                return ()
+            return tuple(combo.itemText(i) for i in range(combo.count()))
+        choices = self._grid_item(field, item_id).data(_CHOICES_ROLE) or ()
+        return tuple(shown for shown, _stored in choices)
+
+    def column_header(self, kind: str, key: str) -> str:
+        """The header text of the `kind` grid's column `key`."""
+        grid = self._grids[kind]
+        return grid.table.horizontalHeaderItem(grid.columns.index(key)).text()
+
+    def column_tooltip(self, kind: str, key: str) -> str:
+        grid = self._grids[kind]
+        return grid.table.horizontalHeaderItem(grid.columns.index(key)).toolTip()
+
+    def panel_label(self, field: str) -> str:
+        """The panel row's label for `field`."""
+        return self._panel_rows[field].label.text()
+
+    def panel_unit(self, field: str) -> str:
+        """The unit the panel shows beside `field`: the picked one, or the fixed one."""
+        unit = self._panel_rows[field].unit
+        return unit.currentText() if isinstance(unit, QtWidgets.QComboBox) else unit.text()
+
+    def display_unit(self, quantity: str) -> str:
+        return self._unit(quantity)
+
+    def selected_cells(self, kind: str) -> Tuple[Tuple[str, str], ...]:
+        """The `kind` grid's selected cells, as (run, column key), in row-major order."""
+        grid = self._grids[kind]
+        return tuple((grid.runs[it.row()], grid.columns[it.column()])
+                     for it in sorted(grid.table.selectedItems(),
+                                      key=lambda it: (it.row(), it.column())))
+
+    def optional_columns(self, kind: str) -> Dict[str, Tuple[bool, bool]]:
+        """The `kind` grid's Columns ▾ entries: field -> (checked, enabled)."""
+        return {key: (action.isChecked(), action.isEnabled())
+                for key, action in self._grids[kind].actions.items()}
+
+    def panel_offer_sources(self, field: str) -> Tuple[str, ...]:
+        """The runs whose offers the panel row's From… lists; empty while it is hidden."""
+        picker = self._panel_rows[field].picker
+        return () if picker.isHidden() else picker.offered_sources()
+
+    def count_rate_sources(self) -> Tuple[str, ...]:
+        """The sources the count-rate row's From… lists; empty while the row is hidden."""
+        if self._count_rate_row.isHidden():
+            return ()
+        return self.count_rate_picker.offered_sources()
+
+    def count_rate_source_text(self) -> str:
+        return self.count_rate_source_label.text()
+
+    def header_text(self) -> str:
+        return self.header.text()
+
+    def header_tooltip(self) -> str:
+        return self.header.toolTip()
+
+    def selection_text(self) -> str:
+        return self.selection_line.text()
+
+    def note_texts(self) -> Dict[str, str]:
+        """Each note's text: 'library', 'file_value', 'plausibility', 'trace_divergence'."""
+        return {'library': self.library_note.text(),
+                'file_value': self.file_value_note.text(),
+                'plausibility': self.plausibility_note.text(),
+                'trace_divergence': self.trace_divergence_note.text()}
+
+    def legend_marks(self) -> Tuple[str, ...]:
+        """The marks the legend shows, in its order; empty while it is hidden."""
+        if self.legend.isHidden():
+            return ()
+        return tuple(m for m, (icon, _w) in self._legend_items.items() if not icon.isHidden())
+
+    def pending_text(self) -> str:
+        return self.pending.text()
+
+    def discard_enabled(self) -> bool:
+        return self.discard_button.isEnabled()
+
+    # ---- gestures ----
+    def edit_panel(self, field: str, text: str) -> None:
+        """Type `text` into the panel row of `field` and finish the entry, or pick the
+        dropdown entry shown as `text`. The solvent: while its Other… box is shown, `text`
+        is typed into the box, as a user would; otherwise a name on the list is picked and
+        any other name goes through Other…. ValueError for a dropdown entry that does not
+        exist."""
+        row = self._panel_rows[field]
+        if field == 'solvent_name' and not row.other.isHidden():
+            row.other.setText(text)
+            row.other.setModified(True)
+            row.other.editingFinished.emit()
+            return
+        if field == 'solvent_name':
+            combo = self._solvent_combo
+            index = combo.findText(text) if text else 0
+            if index < 0:
+                index = combo.findData(OTHER_DATA)
+                combo.setCurrentIndex(index)
+                combo.activated.emit(index)
+                row.other.setText(text)
+                row.other.setModified(True)
+                row.other.editingFinished.emit()
+                return
+            combo.setCurrentIndex(index)
+            combo.activated.emit(index)
+            return
+        editor = row.editor
+        if isinstance(editor, QtWidgets.QComboBox):
+            index = editor.findText(text)
+            if index < 0:
+                raise ValueError(f'{field!r} offers no entry {text!r}.')
+            editor.setCurrentIndex(index)
+            editor.activated.emit(index)
+            return
+        if editor.isReadOnly() or not editor.isEnabled():
+            raise ValueError(f'The {field!r} row is not editable.')
+        editor.setText(text)
+        editor.setModified(True)
+        editor.editingFinished.emit()
+
+    def _select_only(self, grid: _Grid, items: Sequence[QtWidgets.QTableWidgetItem]) -> None:
+        """Select exactly `items` in one step, the first current, as a click on one cell or
+        a drag across several makes the selection the grid ends with."""
+        table = grid.table
+        selection = QtCore.QItemSelection()
+        for item in items:
+            index = table.indexFromItem(item)
+            selection.select(index, index)
+        table.selectionModel().select(
+            selection, QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        table.selectionModel().setCurrentIndex(
+            table.indexFromItem(items[0]), QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+
+    def _type_into(self, item: QtWidgets.QTableWidgetItem, text: str) -> None:
+        if not item.flags() & QtCore.Qt.ItemFlag.ItemIsEditable:
+            raise ValueError('That cell is not editable.')
+        choices = item.data(_CHOICES_ROLE)
+        if choices and text not in [shown for shown, _s in choices]:
+            raise ValueError(f'The cell offers no entry {text!r}.')
+        if item.text() == text and not choices:
+            # Typed text the cell already shows: the delegate's `typed_unchanged` path.
+            grid = next(g for g in self._grids.values() if g.table is item.tableWidget())
+            self._on_grid_item_changed(grid, item)
+            return
+        item.setText(text)
+
+    def edit_cell(self, item_id: str, field: str, text: str) -> None:
+        """Click run `item_id`'s cell in column `field` and type `text` into it (a dropdown
+        cell: pick the entry shown as `text`)."""
+        grid = self._grid_of(item_id)
+        self._select_only(grid, [self._grid_item(field, item_id)])
+        self._type_into(self._grid_item(field, item_id), text)
+
+    def edit_column(self, field: str, item_ids: Sequence[str], text: str) -> None:
+        """Select the cells of column `field` in the runs `item_ids` (one grid) and type
+        `text` into the first of them."""
+        self.select_cells([(i, field) for i in item_ids])
+        self.type_into(item_ids[0], field, text)
+
+    def select_cells(self, cells: Sequence[Tuple[str, str]]) -> None:
+        """Select exactly `cells`, each (run, column key), in one grid, the first current,
+        as a drag or ctrl-clicks leave them."""
+        grids = {self._grid_of(iid).kind for iid, _key in cells}
+        if len(grids) != 1:
+            raise ValueError('A selection of cells lies in one grid.')
+        self._select_only(self._grids[grids.pop()],
+                          [self._grid_item(key, iid) for iid, key in cells])
+
+    def type_into(self, item_id: str, field: str, text: str) -> None:
+        """Type `text` into run `item_id`'s cell in column `field`, keeping the grid's
+        selection, as typing into a cell of a selection does (a dropdown cell: pick the
+        entry shown as `text`)."""
+        self._type_into(self._grid_item(field, item_id), text)
+
+    def adopt_panel_offer(self, field: str, item_id: str) -> None:
+        """Pick run `item_id`'s offer in the panel row's From…. ValueError when the picker
+        does not list it."""
+        picker = self._panel_rows[field].picker
+        if picker.isHidden() or item_id not in picker.offered_sources():
+            raise ValueError("The row's From… lists no offer of that run.", field, item_id)
+        picker.picked.emit(item_id)
+
+    def adopt_count_rate(self, source: str) -> None:
+        """Pick `source` in the count-rate row's From…, for the focused run. ValueError
+        when the row does not list it."""
+        if source not in self.count_rate_sources():
+            raise ValueError(f'The count-rate From… lists no {source!r}.')
+        self.count_rate_picker.picked.emit(source)
+
+    def select_run_row(self, item_id: str) -> None:
+        """Click run `item_id`'s row header, selecting its row."""
+        grid = self._grid_of(item_id)
+        grid.table.selectRow(grid.runs.index(item_id))
+
+    def set_display_unit(self, quantity: str, unit: str) -> None:
+        """Pick `unit` for `quantity` from a header's unit menu."""
+        if unit not in U.unit_options(quantity):
+            raise ValueError(f'{quantity!r} has no unit {unit!r}.')
+        self._on_unit_chosen(quantity, unit)
+
+    def show_optional_column(self, kind: str, field: str, shown: bool = True) -> None:
+        """Tick or untick `field` in the `kind` grid's Columns ▾ menu (a no-op on an entry
+        the menu holds disabled, a column holding a value)."""
+        action = self._grids[kind].actions[field]
+        if action.isEnabled():
+            action.setChecked(shown)
+
+    def press_update(self) -> bool:
+        """Press Update; False when it is disabled, a running analysis refused it or the
+        confirm was cancelled."""
+        return self.update_button.isEnabled() and self.update_edits()
+
+    def press_discard(self) -> bool:
+        return self.discard_button.isEnabled() and self.discard_edits()
+
+    def press_clear_all(self) -> bool:
+        return self.clear_all_button.isEnabled() and self.clear_all_edits()

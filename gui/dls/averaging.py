@@ -9,14 +9,19 @@ import math
 from collections import namedtuple
 from typing import List, Optional, Tuple
 
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from core.note_registry import REGISTRY
-from core.notes import WHERE, Note, grouped, render
+from core.notes import WHERE, Note, as_count, basis_words_of, grouped, render, vocabulary
+from gui.field_labels import has_honest_se
+from gui.help import HelpBadge
+from gui.notes_block import absent_pm_suffix
+from gui.widgets import REPEATS_PM_HINT
 from gui.theme import ThemedLabel
-from core.formatting import format_pm
+from core.formatting import format_fixed_sig, format_pm_display
 
 from gui.dls.region import _AnalysisRegion, RegionCheckBox
+from gui.dls.tables import _qualified
 
 
 # ===========================================================================
@@ -65,7 +70,8 @@ class AverageDialog(QtWidgets.QDialog):
     the same controller computation that writes the summary's note, so what the prompt
     showed and what the average recorded cannot disagree. Averaging runs once, so a copy
     taken here is one-time by construction -- the Mode Map's copy button, in the one
-    place averaging is started."""
+    place averaging is started. Its ? badge says what the summary's values are, the same
+    on every average: a peak's position, what its ± is, and where a fit's caveat goes."""
 
     def __init__(self, parent, controller, sources: Optional[AverageSources] = None) -> None:
         super().__init__(parent)
@@ -73,14 +79,26 @@ class AverageDialog(QtWidgets.QDialog):
         self._sources = sources
         self.setWindowTitle('Average derived results')
         lay = QtWidgets.QVBoxLayout(self)
-        intro = QtWidgets.QLabel(
+        self.intro_label = QtWidgets.QLabel(
             'Fit each replicate with which method? The mean ± SD/√N of its parameters is '
             'reported; where a ± would measure nothing, the summary withholds it and says '
-            'why. Distribution methods report per-peak averages in Rh order, and a peak on '
-            'one grid point (not the grid’s end) in every fit also carries the grid’s '
-            'resolution in its ±. CONTIN over many replicates is slow.')
-        intro.setWordWrap(True)
-        lay.addWidget(intro)
+            'why. Distribution methods report per-peak averages in Rh order over the peaks '
+            'at or above the amplitude floor, and a peak on one grid point (not the grid’s '
+            'end) in every fit also carries the grid’s resolution in its ±. CONTIN over '
+            'many replicates is slow.')
+        self.intro_label.setWordWrap(True)
+        # What the summary's values are, the same on every average, said once here rather
+        # than on every summary; the badge sits right after the intro it belongs to.
+        self.help_badge = HelpBadge('What the summary after the average reports.', bullets=[
+            'Peak positions depend on the regularization, so their ± is the '
+            'standard error of their mean across the runs, not a calibrated error.',
+            'What the ± holds: Theory Guide §6.4.',
+            'More: Manual §7.1.1.',
+        ])
+        intro_row = QtWidgets.QHBoxLayout()
+        intro_row.addWidget(self.intro_label, 1)
+        intro_row.addWidget(self.help_badge, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(intro_row)
         self.method_combo = QtWidgets.QComboBox()
         for label, key in _AVERAGE_METHODS:
             self.method_combo.addItem(label, key)
@@ -90,10 +108,8 @@ class AverageDialog(QtWidgets.QDialog):
         lay.addWidget(self.region_box)
         self.copy_box = QtWidgets.QCheckBox()
         self.copy_box.setToolTip(
-            'A one-time copy of that sub-tab\'s current per-run value(s), taken when you '
-            'press OK; unticked, the average runs on the Settings values shown below. '
-            'The average\'s summary records which, and a written Summary row names the '
-            'cumulant order it ran at.')
+            'A one-time copy of that sub-tab\'s current value(s), taken when you '
+            'press OK. Unticked, the average uses the Settings values (Manual §7.1.1).')
         lay.addWidget(self.copy_box)
         self.settings_label = ThemedLabel('', role='hint', size=10)
         self.settings_label.setWordWrap(True)
@@ -195,20 +211,60 @@ def _average_note_lines(notes, n_total: int) -> List[str]:
     return lines
 
 
-def format_average_summary(summary: dict) -> str:
+def _from_repeats_alone(row: dict, sem_key: str) -> bool:
+    """Is the shown ± of a summary row (its `sem_key`) the spread of its repeats alone? Not
+    where it includes the Rh grid's resolution (a peak's `grid_resolution_in_pm` record, which
+    its ⓘ line names): that ± holds a term every run shares, and where the runs agree
+    exactly it is that term alone."""
+    return has_honest_se(row.get(sem_key)) and not any(
+        isinstance(n, Note) and n.code == 'grid_resolution_in_pm'
+        for n in row.get('notes') or ())
+
+
+def _repeats(row: dict, sem_key: str, n_key: str) -> str:
+    """What follows a replicate average's shown ±, the repeats it is the spread of, " (3
+    repeats)" (`core.notes.basis_words_of`); '' beside no ±, no count, or a ± that is not
+    the spread of the repeats alone (`_from_repeats_alone`), whose ⓘ line says what it holds."""
+    n = as_count(row.get(n_key))
+    if not _from_repeats_alone(row, sem_key) or n is None:
+        return ''
+    return f" ({basis_words_of('repeats', {'n': n})})"
+
+
+def _absent_pm(row: dict) -> str:
+    """Why a summary row's ± is absent, after its mean and marker: " (no ±: <reason>)", its
+    `no_pm` record's words (`pm_absent`), then, after '; ', the note of a bound that
+    withholds it (`se_withheld`, the fits on the bound counted), a sentence of its own;
+    '' beside a ±."""
+    reasons = [vocabulary(n) for n in row.get('pm_absent') or ()]
+    why = row.get('se_withheld')
+    if why is not None:
+        reasons.append(render(why, sig=6, counted=True))
+    return absent_pm_suffix('; '.join(reasons))
+
+
+def format_average_summary(summary: dict, sig: int) -> str:
     """Render the controller's average_dls_results summary as display text.
 
     Kept Qt-free so it can be unit-tested headlessly; the GUI wraps it in a
-    QMessageBox. Handles both the parametric summary (a `parameters` list, with its
-    fits' reliability verdict in `reliability_warning`) and the distribution summary (a
-    `peaks` list with a possible count-disagreement or sweep-edge warning); each draws
-    its verdict as a ⚠ line."""
+    QMessageBox. Handles both the parametric summary (a `parameters` list) and the
+    distribution summary (a `peaks` list, each position with its own notes); each draws
+    its `verdict` notes as ⚠ lines after its rows, then the line saying whether the Rh
+    was written. The header counts the fits that succeeded (`n_fit_ok`); every count of
+    runs below it is out of the runs averaged (`n_averaged`). ``sig`` is the
+    no-uncertainty precision a value without a ± takes."""
     method = summary.get('method', '?')
     n_ok = summary.get('n_fit_ok', 0)
+    n_averaged = summary.get('n_averaged', n_ok)
     n_rep = summary.get('n_replicates', 0)
     lines = [f'DLS replicate average — {method}',
              f'{n_ok} of {n_rep} replicate(s) fit successfully.']
-    lines += _average_note_lines(summary.get('notes') or (), n_ok)
+    # An average of depolarized runs (`polarization_state` 'VH'): the `vh_family`
+    # qualifier's clause leads the note lines, and each size row carries its word, as a
+    # VH mode family's rows do.
+    vh = (Note('vh_family'),) if summary.get('polarization_state') == 'VH' else ()
+    words = [vocabulary(n) for n in vh]
+    lines += _average_note_lines((*vh, *(summary.get('notes') or ())), n_averaged)
     lines.append('')
 
     peaks = summary.get('peaks')
@@ -217,61 +273,54 @@ def format_average_summary(summary: dict) -> str:
             lines.append('No peaks resolved in the replicates.')
         for pk in peaks:
             seen = f"seen in {pk['n_resolved']}/{pk['n_total']} runs"
-            rh = format_pm(pk['rh_mean'], pk['rh_sem'], 'nm').strip()
+            rh = format_pm_display(pk['rh_mean'], pk['rh_sem'], sig, 'nm').strip()
             w = pk['weight_mean']
             wtxt = '' if (w is None or not math.isfinite(w)) else \
-                   f", weight ≈ {w * 100:.0f}%"
-            # Each clause says what the ± or the position is, once per peak: the grid's
-            # resolution when it entered the ±, and the fits whose one weighted grid point is
-            # the grid's end, where the position may lie beyond the grid. "grid point", never
-            # "node", in user-facing text (ui_style_guide §9).
-            clauses = []
-            if pk.get('rh_resolution_included'):
-                clauses.append('± includes the grid resolution (one weighted grid point per fit)')
-            n_edge = pk.get('n_edge_one_node') or 0
-            if n_edge:
-                clauses.append(f"in {n_edge} fit(s) its weight sits on one grid point at the "
-                               f"end of the Rh grid, so its position may lie beyond the grid")
-            tail = f" — {'; '.join(clauses)}" if clauses else ''
+                   f", weight ≈ {format_fixed_sig(w * 100, sig)}%"
             # The position's own verdict: a marker at its Rh when an averaged input peak
-            # failed a precondition, and the causes on the line under it, each once with
-            # its runs, out of the runs that resolved this peak.
-            verdict, _rest = _grouped_preconditions(pk.get('notes') or (),
-                                                    pk.get('n_resolved') or 0)
+            # failed a precondition, and the causes on the lines under it, each once with
+            # its runs, out of the runs that resolved this peak; then its records (what
+            # its ± holds), one line each.
+            verdict, rest = _grouped_preconditions(pk.get('notes') or (),
+                                                   pk.get('n_resolved') or 0)
             mark = ' ⚠' if verdict else ''
-            lines.append(f"Peak {pk['position']} ({seen}): geometric-mean Rh = "
-                         f"{rh}{mark}{wtxt}{tail}")
+            # The value, its marker, then the repeats its ± is the spread of, or why its ±
+            # is absent where it is.
+            lines.append(f"Peak {pk['position']} ({seen}): "
+                         f"{_qualified('geometric-mean Rh', words)} = {rh}{mark}"
+                         f"{_repeats(pk, 'rh_sem', 'rh_n')}{_absent_pm(pk)}{wtxt}")
             lines += [f'   ⚠ {render(n, sig=6, counted=True)}' for n in verdict]
-        if summary.get('peak_count_warning'):
-            lines += ['', f"⚠ {summary['peak_count_warning']}"]
-        lines += ['',
-                  'Peaks are reported only (not written). Each position is the geometric '
-                  'mean of the peak; positions are regularization-dependent, so ± is a '
-                  'reproducibility spread, with the grid resolution where stated.']
-        return '\n'.join(lines)
-
-    for p in summary.get('parameters', []):        # parametric method
-        # ± is the SD/√N across replicates (None when < 2 usable fits, and also when the
-        # replicates agree exactly -- a zero spread is withheld, not shown as ± 0).
-        # `format_pm` renders None and 0.0 identically, so this shows the bare value. A ±
-        # the controller withheld for a stated reason says so (`se_withheld`).
-        why = p.get('se_withheld')
-        lines.append(f"{p['name']:<10} = "
-                     f"{format_pm(p['mean'], p['sem'], p['unit']).strip()}"
-                     + (f" (± withheld: {why})" if why else ''))
-    # The contributing fits' reliability verdict, as the distribution branch draws its
-    # own: the dialog may be the only surface the verdict reaches.
-    if summary.get('reliability_warning'):
-        lines += ['', f"⚠ {summary['reliability_warning']}"]
+            lines += [f'   ⓘ {render(n, sig=6, counted=True)}' for n in rest
+                      if isinstance(n, Note)]
+    else:
+        for p in summary.get('parameters', []):    # parametric method
+            # ± is the SD/√N across replicates; a row with none says why after its mean
+            # (`_absent_pm`), and a bound that withholds it names its fits.
+            name = _qualified(p['name'], words) if p.get('unit') == 'nm' else p['name']
+            lines.append(f"{name:<10} = "
+                         f"{format_pm_display(p['mean'], p['sem'], sig, p['unit']).strip()}"
+                         + _repeats(p, 'sem', 'n') + _absent_pm(p))
+    # The contributing fits' verdict, one ⚠ line per note after the rows: the dialog may
+    # be the only surface the verdict reaches (a double exponential is never written).
+    verdict = summary.get('verdict') or ()
+    if verdict:
+        lines += ['', *_average_note_lines(verdict, n_averaged)]
+    # A ± from repeats says once what it covers and what lies outside it, the sentence
+    # every such ± carries in its tooltip, which this box has none of; never for a ± that
+    # includes the grid's resolution, which every run shares.
+    if (any(_from_repeats_alone(r, 'sem') for r in summary.get('parameters', []) if r)
+            or any(_from_repeats_alone(pk, 'rh_sem') for pk in (peaks or ()))):
+        lines += ['', REPEATS_PM_HINT]
     lines.append('')
     if summary.get('rh_written'):
-        lines.append('Rh ± SE written to the sample '
+        written = 'Rh ± SE' if summary.get('rh_written_pm', True) else 'Rh'
+        lines.append(f'{written} written to the sample '
                      '(Cross-Sample / ρ = Rg/Rh will use it).')
         # The replacement disclosure is unconditional -- it never turns off; the
         # optional ask-BEFORE confirm is the Settings checkbox (tier rule:
         # SampleResult docstring).
         if summary.get('rh_replaced_pick'):
-            lines.append(f"This run replaced your picked Rh "
+            lines.append(f"This average replaced your picked Rh "
                          f"({summary['rh_replaced_pick']}).")
     elif summary.get('rh_skip_reason'):
         lines.append(f"Rh not written: {summary['rh_skip_reason']}")
@@ -283,7 +332,8 @@ def format_average_summary(summary: dict) -> str:
     return '\n'.join(lines)
 
 
-def show_average_summary(parent, summary: dict) -> None:
-    """Show the derived-results averaging summary in a modal box."""
+def show_average_summary(parent, summary: dict, sig: int) -> None:
+    """Show the derived-results averaging summary in a modal box, a value without a ±
+    at ``sig`` significant figures."""
     QtWidgets.QMessageBox.information(
-        parent, 'DLS replicate average', format_average_summary(summary))
+        parent, 'DLS replicate average', format_average_summary(summary, sig))

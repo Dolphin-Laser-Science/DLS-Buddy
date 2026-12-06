@@ -13,8 +13,8 @@ thing on the tab that shows a fit and another on the path that promotes, pools, 
 or maps it. Qt-free (invariant 5): the GUI keeps the handles and the touched flags and
 hands this module a `RegionState` snapshot.
 
-The rule (owner-ruled 2026-09-03 for the baseline span, 2026-09-22/23 for the window and
-the in-window reading; this docstring is the rule's home in the code):
+The rule, for the baseline span, the window and the in-window reading alike (this
+docstring is the rule's home in the code):
 
 - **Nothing the user has not set is applied.** An untouched delay window sends no window,
   so each run is fitted over its own full lag range; an untouched baseline span sends no
@@ -32,14 +32,15 @@ the in-window reading; this docstring is the rule's home in the code):
   refuses below two channels; every other parametric arm takes a value to subtract
   (`baseline`) and gets one only when two or more channels survive, the nonlinear arm's
   own floor, so the two readings of one span agree on whether it was placed. An inversion
-  takes a value (`baseline`) from one channel up: it normalizes by the baseline and has
-  no floor of its own, and a span the user placed is theirs (invariant 4 clause 2).
+  takes a value (`baseline`) from one channel up: it subtracts the baseline, as the
+  parametric arms do, and has no floor of its own, and a span the user placed is theirs
+  (invariant 4 clause 2).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
 import numpy as np
 
@@ -48,8 +49,13 @@ from core.notes import Note
 
 #: The fits that re-express the region as a subtracted value or a floating-baseline span.
 PARAMETRIC_METHODS = ('cumulant', 'single', 'double', 'kww')
-#: The inversions, which normalize by a baseline value.
+#: The inversions, which subtract a baseline value.
 INVERSION_METHODS = ('nnls', 'contin', 'lognormal')
+#: The engine kwargs through which `region_fit_kwargs` sends a fit its baseline: the value
+#: a fit subtracts, and the span the nonlinear cumulant measures its floating baseline over.
+_BASELINE_VALUE_KEY = 'baseline'
+_BASELINE_SPAN_KEY = 'baseline_window'
+_BASELINE_KEYS = (_BASELINE_VALUE_KEY, _BASELINE_SPAN_KEY)
 
 
 @dataclass(frozen=True)
@@ -95,7 +101,8 @@ def _fit_channels(tau: np.ndarray, g2m1: np.ndarray, window,
     leading channels, inside `window`, and live.
 
     Computed through the engine's own `apply_tau_window` and `live_channels`, so the
-    count a span is judged by is the count the fit takes (rule 12: one computation). The
+    count a span is judged by is the count the fit takes: the check and the fit read one
+    computation, so they cannot disagree about which channels count. The
     window is run over the channel INDICES, which comes back as the indices it keeps.
     None when the engine refuses the window or the skip outright -- the fit then raises
     that same refusal itself, and no baseline is worth sending to it.
@@ -148,26 +155,23 @@ def region_fit_kwargs(tau, g2m1, method: str, region: Optional[RegionState], *,
     if method in INVERSION_METHODS:
         if n < 1:
             return kw
-        kw['baseline'] = float(np.mean(g2m1[inside]))
+        kw[_BASELINE_VALUE_KEY] = float(np.mean(g2m1[inside]))
         return kw
     if n < 2:
         return kw
     if method == 'cumulant' and cumulant_method == 'nonlinear':
-        kw['baseline_window'] = span
+        kw[_BASELINE_SPAN_KEY] = span
     else:
-        kw['baseline'] = float(np.mean(g2m1[inside]))
+        kw[_BASELINE_VALUE_KEY] = float(np.mean(g2m1[inside]))
     return kw
 
 
 def region_note(region: Optional[RegionState]) -> Optional[Note]:
     """What a checked run read, as the registry's `region` record: the delay window and the
-    baseline span it was sent, in seconds, or the words saying each was not set. None for
+    baseline span placed, in seconds, or the words saying each was not set. None for
     None (the box unticked), which runs on each run's own defaults exactly as before the
-    box existed -- the silent default.
-
-    ONE computation for every result's note, so a result, its export and a mode set
-    recorded from it cannot describe the region differently; a reader finds it by its
-    code, never by its wording."""
+    box existed -- the silent default. Whether each run's fit read a baseline from the
+    span is `region_notes`' companion record."""
     if region is None:
         return None
     window, span = region.window(), region.span()
@@ -177,20 +181,46 @@ def region_note(region: Optional[RegionState]) -> Optional[Note]:
     return Note('region', (), {'window': shown_window, 'baseline': shown_span})
 
 
+#: The notes a checked run records about the region, the codes a reader copies them by.
+REGION_NOTE_CODES = ('region', 'baseline_unread')
+
+
+def region_notes(region: Optional[RegionState], sent: Iterable[Dict]) -> Tuple[Note, ...]:
+    """The notes a checked run records, from the region and `sent`, the kwargs
+    (`region_fit_kwargs`) of each run whose fit entered the result, never a run the region
+    left out or whose fit gave the result nothing: its `region` record and, where a span is
+    placed and some of those fits were sent no baseline from it, the `baseline_unread`
+    record counting the runs that were, k of n. () for None (the box unticked).
+
+    A fit is sent a baseline only from enough of its own channels inside the span (the
+    module docstring's rule), so a placed span can reach some runs and not others. The
+    count is read off what each run was sent, never off a second reading of the span: ONE
+    computation for a result, its export and a mode set recorded from it, which cannot
+    then describe the region differently; a reader finds each note by its code."""
+    note = region_note(region)
+    if note is None:
+        return ()
+    runs = list(sent)
+    k = sum(1 for kw in runs if any(key in kw for key in _BASELINE_KEYS))
+    if region.span() is None or k == len(runs):
+        return (note,)
+    return (note, Note('baseline_unread', (), {'k': int(k), 'n': len(runs)}))
+
+
 def region_summary(region: Optional[RegionState]) -> str:
     """The checkbox's short label of what the region holds now -- whether or not the box
     is ticked, so the user sees what ticking it would apply."""
     window = region.window() if region is not None else None
     span = region.span() if region is not None else None
     if window is None and span is None:
-        return 'Nothing set there yet: each run keeps its own lag range and baseline.'
+        return 'Nothing set there yet: each run keeps its own delay window and baseline.'
     parts = []
     if window is not None:
         lo = '—' if window[0] is None else f'{float(window[0]):.3g}'
         hi = '—' if window[1] is None else f'{float(window[1]):.3g}'
         parts.append(f'window {lo}–{hi} s')
     else:
-        parts.append('full lag range')
+        parts.append('full delay axis')
     if span is not None:
         parts.append(f'baseline {span[0]:.3g}–{span[1]:.3g} s')
     else:

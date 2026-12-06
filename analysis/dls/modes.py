@@ -6,27 +6,31 @@ Mode-resolved dynamics. Three pure steps:
 
   1. `extract_modes`      -- every relaxation mode of ONE measurement, as
                              pickable `ModePoint`s (the rows of the "mode map",
-                             the (q^2, Gamma) scatter of Sedlak & Amis 1992
-                             Fig. 3); `extract_mode_runs` runs it over a
+                             a (q^2, Gamma) scatter: Sedlak & Amis 1992a
+                             Fig. 3, p. 820, plots each mode's apparent D
+                             against sin^2(theta/2), and the map replots the
+                             same modes as Gamma against q^2);
+                             `extract_mode_runs` runs it over a
                              map's runs, tagging each point with its run.
   2. `fit_mode_family`    -- Gamma vs q^2 for ONE user-picked mode family:
-                             through-origin D (+ apparent Rh, always computed,
-                             always labeled) and the slow-mode deviation form
+                             D from the line its `line` names, through the
+                             origin or with a free intercept (+ apparent Rh,
+                             always computed, always labeled), and the
+                             slow-mode deviation form
                              Gamma = a q^2 + b q^4 (Sedlak & Amis 1992a,
                              J. Chem. Phys. 96, 817 -- p. 819).
   3. `amplitude_vs_q`     -- the fast/slow amplitude report A_f/A_s vs
                              sin^2(theta/2) (their Fig. 4 axis) with the
                              fast-amplitude angle-flatness diagnostic.
 
-NO association machinery lives here (owner-ruled 2026-08-14; this docstring is
-that ruling's normative home): which points form a family is the USER's pick,
+NO association machinery lives here (a user's selection is never policed; this
+docstring is the rule's normative home): which points form a family is the USER's pick,
 made in the GUI and carried by the controller as (angle, Gamma) VALUE pairs;
-these functions only extract and fit what they are handed. The through-origin
-("diffusive") verdict is a tolerance-carrying LABEL on the result, never an
-eligibility gate -- every family's Rh is computed and flagged apparent +
-mode-resolved (owner-ruled 2026-08-14; a slow mode's Stokes-Einstein size is
-wanted even when the mode is not a particle -- the guide carries Sedlak 1996's
-caution).
+these functions only extract and fit what they are handed. How a family's rates sit
+on the line (its intercept and R^2) is reported, never an eligibility gate -- every
+family's Rh is computed and flagged apparent + mode-resolved (a slow mode's
+Stokes-Einstein size is wanted even when the mode is not a particle -- the guide
+carries Sedlak 1996's caution).
 
 Uncertainty (invariant 8): a mode's amplitude and per-point Gamma come from ONE
 correlogram, so they carry no +-. The per-family fits combine independent
@@ -48,7 +52,8 @@ import numpy as np
 
 from core.data_models import DLSMeasurement, round_angle_for_identity
 from core.note_registry import REGISTRY
-from core.notes import WHERE, WHERE_UNIT, Note, RefusedInputs, find_notes, has_note, render
+from core.notes import (WHERE, WHERE_UNIT, Note, RefusedInputs, find_notes, has_note,
+                        inherited_absent, no_pm_notes, render)
 from analysis import uncertainty as unc
 from physics.constants import stokes_einstein_rh
 from analysis.dls._common import (
@@ -56,34 +61,35 @@ from analysis.dls._common import (
     d_from_gamma,
     _decay_completeness,
     _decay_completeness_check,
+    fit_rate_line,
+    FREE_LINE_FIELDS,
     _fitted_tau_span,
     _grid_end_check,
     _measurement_q_m,
     _no_viscosity_note,
-    _not_diffusive_note,
     _require_viscosity,
     _result_flags,
-    DIFFUSIVE_INTERCEPT_REL_MAX,
-    DIFFUSIVE_R2_MIN,
+    _runs_differ_notes,
+    _usable_input,
     MAX_RETAINED_ACF_RATIO,
     MIN_DECAY_COMPLETENESS,
+    PooledViscosity,
+    size_range_applies_to_state,
 )
 from analysis.dls.cumulants import CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM, size_range_check
+from analysis.dls.angular import _size_note_with_line_inputs
 from analysis.dls.exponentials import fit_double_exponential
+from analysis.sls import _resolved_angle_count, angle_levels
 from analysis.dls.distributions import (
-    _fit_decay_check, find_distribution_peaks, fit_contin, fit_nnls, integrate_between,
-    lobe_geometric_mean)
+    DEFAULT_AMPLITUDE_FLOOR, _fit_decay_check, find_distribution_peaks, fit_contin, fit_nnls,
+    integrate_between, lobe_geometric_mean)
 
 
-# The mode-amplitude resolvability floor: below ~2 % of the total scattered intensity a
-# mode's contribution should not be evaluated (Sedlak 2001, Physical Chemistry of
-# Polyelectrolytes ch. 1, pp. 7-8, one of his two requirements for evaluating a mode; the
-# dashed-line caveat of Sedlak & Amis 1992a p. 820). A documented default (invariant 4).
-# It gates a NOTE on a point, never its existence: a sub-floor 'double' mode, or a manual
-# integration interval ('contin' / 'nnls', not floored), still appears and is pickable. On
-# the automatic lobes the same value is `extract_modes`' default `min_weight_fraction`, so
-# a sub-floor lobe is dropped before it becomes a point unless the caller lowers that.
-DEFAULT_AMPLITUDE_FLOOR = 0.02
+# The mode-amplitude floor, `DEFAULT_AMPLITUDE_FLOOR`, has its home and its source in
+# `analysis/dls/distributions.py`, where the peaks are judged against it. Here it is the
+# default of `extract_modes`' `amplitude_floor`, which sets each point's `low_amplitude`
+# note-flag and is forwarded into the inversion, so the fit and its points record one
+# value. A sub-floor lobe becomes a point like any other, flagged and never dropped.
 
 MODE_SOURCES = ('double', 'contin', 'nnls')
 # The fit each source runs, as the `fit_refused_inputs` note names it.
@@ -94,10 +100,10 @@ _SOURCE_FIT_NAMES = {'double': 'double-exponential', 'contin': 'CONTIN', 'nnls':
 class ModePoint:
     """One extracted relaxation mode of one measurement -- a mode-map point.
 
-    Frozen: a pick target that cannot mutate is the structural half of the
-    snapshot ruling (owner, 2026-08-14) -- user picks are matched against
-    these by (angle_deg, gamma_s_inv) VALUE, so a re-extraction that moves a
-    mode's Gamma orphans the pick rather than silently re-aiming it.
+    Frozen: a pick target that cannot mutate is the structural half of keeping
+    a user's picks as snapshots -- user picks are matched against these by
+    (angle_deg, gamma_s_inv) VALUE, so a re-extraction that moves a mode's
+    Gamma orphans the pick rather than silently re-aiming it.
 
     `amplitude_fraction` is the mode's relative g1 amplitude (double-
     exponential source) or its intensity-weighted lobe area (distribution
@@ -129,11 +135,13 @@ class ModePoint:
     that weight read. A weight moves the recovered distribution, the selected
     α and therefore every lobe area on this map, so a mode says which form
     produced it. All three default to '' for the parametric source, which has
-    no inversion behind it. `bounds_*` record the integration
+    no inversion behind it. `bounds_*` record the whole-node range of the
     lobe the amplitude was summed over (distribution sources; NaN/'' for the
     parametric double-exponential): 'auto' = the scan's own local-minimum
-    lobes, 'manual' = user-set bounds. All additive with defaults — picks are
-    (angle, Gamma) value-keyed, so nothing re-keys.
+    lobes, whose amplitude also holds its split share of a boundary node the
+    range prints with the lobe on its right (`DistributionPeak.rh_lo_nm`),
+    'manual' = user-set bounds, summed whole. All additive with defaults — picks
+    are (angle, Gamma) value-keyed, so nothing re-keys.
 
     `mean_gamma_s_inv` / `mean_rh_nm` are the mode's POSITION: for a CONTIN or NNLS
     source its lobe's geometric mean (`lobe_geometric_mean`, the automatic lobes and the
@@ -166,7 +174,7 @@ class ModePoint:
     # above: the condition, the measured quantity it came from, and the documented
     # threshold it was judged against. Set for EVERY source -- a mode that never finished
     # decaying is the same defect whether it came from the parametric fit or from a
-    # distribution peak, and one rate predicate covers all three (rule 12). True when
+    # distribution peak, and one rate predicate covers all three sources. True when
     # decay_completeness < min_decay_completeness, or, for a distribution source, when
     # the correlogram itself never decayed (`distributions._fit_decay_check`), so a
     # point can carry the flag with its own completeness above the threshold.
@@ -212,7 +220,9 @@ def plotted_gamma_s_inv(point) -> float:
 def _point_rh_nm(point) -> float:
     """The size at a mode point's position, `plotted_gamma_s_inv`'s companion: the lobe's
     geometric mean `mean_rh_nm`, or the node `rh_nm` for a point that carries no mean. NaN
-    when the point has no size (no viscosity), which the size range reads as unanswerable."""
+    when the point has no size (no viscosity); `fit_mode_family` then judges its size
+    range on its D with the family's own temperature and viscosity, unless it is a VH
+    point, whose size range is not judged (`_common.size_range_applies`)."""
     mean = getattr(point, 'mean_rh_nm', None)
     if mean is not None and math.isfinite(mean) and mean > 0:
         return float(mean)
@@ -242,27 +252,34 @@ class ModeMapRun:
     substrate the user picks families from.
     `source_method` is recorded on the result, not the cache key (the
     gamma_source precedent).
+    `skip_initial_channels` is the count of leading lag channels every run of the map
+    was extracted without, the value the extraction was handed, so a mode set recorded
+    off the map can name it; None on a map assembled without it.
     """
     points: tuple                     # ModePoint, all runs pooled
     source_method: str
     notes: Tuple[Note, ...] = ()
+    skip_initial_channels: Optional[int] = None
 
 
 @dataclass
 class ModeFamilyFitResult:
     """Gamma vs q^2 for one user-picked mode family.
 
-    Same criteria and verdict field name as the sibling GammaQ2Result (rule
-    10): `is_diffusive` = R^2 >= r2_threshold AND |intercept|/mean(Gamma) <=
-    intercept_rel_threshold, with both thresholds echoed onto the result so the
-    verdict travels with what produced it. The verdict is a LABEL -- it gates
-    nothing; Rh is computed whenever D is usable (owner-ruled 2026-08-14).
+    The line of the sibling GammaQ2Result, from the one helper
+    (`analysis.dls._common.fit_rate_line`): D is the slope of the line `line` names,
+    through the origin (Berne & Pecora 2000 Eq. 5.4.15, p. 60; Russo 2021 Ch. 12, p. 472) or
+    with a free intercept, and the free line's intercept, its ±, R^2 and intercept over
+    the mean rate are reported in either position, a fit that "leads to a significant
+    deviation from the zero intercept" indicating "the presence of additional relaxation
+    processes" (Schärtl 2007 p. 134). The program names no cause and holds no threshold
+    on them; Rh is computed whenever D is usable, never refused.
 
     The q^2+q^4 deviation form Gamma = a q^2 + b q^4 (Sedlak & Amis 1992a
     p. 819) is the slow-mode diagnostic: a is the q->0 apparent diffusion
     coefficient of the mode, b the leading deviation. It needs >= 3 distinct
     angles (two parameters, no intercept); with fewer it is withheld (NaN) with
-    a note, never raised -- the through-origin fit is the primary result.
+    a note, never raised -- the line D is read from is the primary result.
     """
     # snapshot of what was fitted (sorted q^2 ascending)
     angles_deg: np.ndarray
@@ -271,16 +288,13 @@ class ModeFamilyFitResult:
     gamma_s_inv: np.ndarray
     d_app_m2_s: np.ndarray            # per-point Gamma/q^2
     amplitude_fractions: np.ndarray   # per-point mode amplitude (no +-; invariant 8)
-    # through-origin fit (Gamma = D q^2)
+    # the selected line's slope (`line`) and the radius from it
     d_m2_s: float
     rh_nm: float                      # APPARENT, MODE-RESOLVED; always computed when D usable
-    # linearity / origin diagnostics (verdict + its thresholds, the house shape)
-    r_squared: float                  # R^2 of the unconstrained linear fit
+    # the free-intercept line, reported in either position
+    r_squared: float                  # R^2 of the free-intercept line
     intercept_s_inv: float
     intercept_relative: float         # intercept / mean(Gamma)
-    is_diffusive: bool                # the tolerance-carrying LABEL, never a gate
-    r2_threshold: float
-    intercept_rel_threshold: float
     # slow-mode deviation form Gamma = a q^2 + b q^4
     a_m2_s: float                     # NaN + note when < 3 distinct angles
     b_m4_s: float
@@ -296,6 +310,9 @@ class ModeFamilyFitResult:
     a_se: Optional[float] = None
     b_se: Optional[float] = None
     se_estimator: str = 'hc3'
+    # The points the line took (`RateLine.n`), the count every ± of the fit rests on: the
+    # q^2+q^4 form is fitted to the same points.
+    n_points: int = 0
     n_low_amplitude: int = 0          # picked points under their amplitude floor
     n_decay_incomplete: int = 0       # picked points that never finished decaying
     # Every note of the fit: the q^2+q^4 form's preconditions, then the records of the
@@ -307,9 +324,18 @@ class ModeFamilyFitResult:
     # "Did the preconditions hold?" for the family's D and Rh, the flag every DLS Rh
     # carries, rolled up over the picked points the way `GammaQ2Result` rolls up its
     # angles (`_result_flags`, the any-one rule): an undecayed point, a point at the Rh
-    # grid's end, the family Rh past the technique's size range, no viscosity. The
-    # amplitude floor is a record, never this verdict (guide sec. 3.5.4).
+    # grid's end, the family Rh past the technique's size range, no usable temperature or
+    # viscosity, a D that is not finite or not above zero (`fit_rate_line`). The amplitude
+    # floor is a record, never this verdict (guide sec. 3.5.4).
     rh_reliable: bool = True
+    # The Stokes-Einstein inputs `rh_nm` was computed with (`fit_mode_family`'s
+    # `stokes_einstein`), the runs without a viscosity among them; None on a result built
+    # by hand.
+    pooled_viscosity: Optional[PooledViscosity] = None
+    # Which slope `d_m2_s` is (`core.data_models.RATE_LINES`), and the free line's
+    # intercept ±, the estimator's standard error, None where its fit returns none.
+    line: str = 'origin'
+    intercept_se: Optional[float] = None
 
 
 @dataclass
@@ -322,6 +348,10 @@ class AmplitudeRatioResult:
     DOCUMENTED house threshold (no printed criterion exists in the held
     sources; the sources state flatness qualitatively, so the default is a
     disclosed house parameter, invariant 4). It gates a note, never a refusal.
+    `fast_flat` is None when the check could not run (fewer than two shared
+    angles with a usable fast amplitude), True when the span is within the
+    threshold, False otherwise; the `too_few_shared_angles` note is the record
+    of the reason behind a None.
 
     No SEs anywhere: every amplitude is a single-correlogram quantity
     (invariant 8).
@@ -331,7 +361,7 @@ class AmplitudeRatioResult:
     fast_fraction: np.ndarray
     slow_fraction: np.ndarray
     ratio_f_over_s: np.ndarray        # NaN where unanswerable (A_s = 0)
-    fast_flat: bool                   # label; False when unanswerable (a note says why)
+    fast_flat: Optional[bool]         # label; None when unanswerable (a note says why)
     fast_rel_span: float              # (max - min)/mean of A_f; NaN when < 2 angles
     flatness_rel_threshold: float
     n_shared_angles: int
@@ -352,7 +382,7 @@ def _refusal_notes(exc: ValueError, source: str, measurement) -> Tuple[Note, ...
     fits that ran), each read off its registry row. A missing viscosity is also named by
     the inversion's own test of it (`_require_viscosity`), whether or not the fitter
     raised it as a cause; the double-exponential source degrades without one rather than
-    refusing."""
+    refusing, and `extract_modes` names it on that extraction."""
     causes = exc.notes if isinstance(exc, RefusedInputs) else ()
     relayed = tuple(replace(n, about=()) for n in causes)
     named = any('success' in REGISTRY[n.code].fails
@@ -372,7 +402,6 @@ def extract_modes(
     measurement: DLSMeasurement,
     source: str = 'double',
     *,
-    min_weight_fraction: float = DEFAULT_AMPLITUDE_FLOOR,
     amplitude_floor: float = DEFAULT_AMPLITUDE_FLOOR,
     tau_min_s: Optional[float] = None,
     tau_max_s: Optional[float] = None,
@@ -392,25 +421,20 @@ def extract_modes(
     source). Rh on each mode
     comes from those fitters' own Gamma->Rh conversion (the single home).
 
-    `min_weight_fraction` is the distribution-peak noise threshold; its
-    default here is the amplitude floor (0.02) rather than the distribution
-    tab's 0.05, because the mode map exists to SHOW weak modes down to the
-    resolvability limit -- the ~2 % of the total intensity Sedlak (2001, pp. 7-8)
-    requires of a mode before its contribution is evaluated; treating a lobe
-    below it as inversion noise is this program's reading, not his -- so
-    dropping it is extraction
-    granularity, not a gate on a result. Modes above the floor appear
-    unflagged; a double-exponential mode below it appears WITH the
-    `low_amplitude` note-flag (that path has no noise threshold).
+    Every mode becomes a point, whatever its amplitude: no floor drops a lobe.
+    `amplitude_floor` is the ~2 % of the total intensity Sedlak (2001, pp. 7-8)
+    requires of a mode before its contribution is evaluated. It FLAGS and never
+    drops: a point whose amplitude fraction is below it carries the `low_amplitude`
+    note-flag, on every source alike, and the inversion of a CONTIN or NNLS source
+    is run with the same value (`fit_contin` / `fit_nnls` `amplitude_floor`), so the
+    fit, its peaks' `low_amplitude` notes and the points record one floor.
 
-    Inputs not prescribed by the source: dropping a distribution lobe below
-    `min_weight_fraction` (default 0.02) as inversion noise, this program's reading of
-    Sedlak's requirement (above), and the inputs the underlying fitters' own lines name
-    (`fit_double_exponential`, `find_distribution_peaks`); prescribed: `amplitude_floor`
-    (default 0.02), Sedlak 2001's requirement that a mode's amplitude not fall below
-    approximately 2 % of the total scattered intensity before its contribution is
-    evaluated (pp. 7-8), and the decay-completeness criterion as
-    `fit_double_exponential` states it.
+    Inputs not prescribed by the source: the floor's value, Sedlak's "approximately"
+    2 % read as 0.02 (`DEFAULT_AMPLITUDE_FLOOR`), and the inputs the underlying fitters'
+    own lines name (`fit_double_exponential`, `find_distribution_peaks`); prescribed:
+    Sedlak 2001's requirement that a mode's amplitude not fall below approximately 2 % of
+    the total scattered intensity before its contribution is evaluated (pp. 7-8), and the
+    decay-completeness criterion as `fit_double_exponential` states it.
 
     `manual_bounds_rh_nm` -- user-set integration intervals `[(lo, hi), ...]`
     in Rh (nm), replacing the automatic lobe split when overlapping peaks
@@ -479,7 +503,7 @@ def extract_modes(
 
     notes: List[Note] = []
     q = _measurement_q_m(measurement)
-    q2 = q * q                    # `*` saturates to inf; `**` would raise (rule 12)
+    q2 = q * q                    # `*` saturates to inf; a Python-float `**` would raise
     if not (math.isfinite(q2) and q2 > 0):
         # A non-finite/zero q^2 is a PARAMETER error (refractive index /
         # wavelength / angle), same disclosure as the analyze_gamma_q2 gate --
@@ -493,8 +517,8 @@ def extract_modes(
     # unordered: the node, then the position (the lobe's geometric mean; a double mode's
     # own), then whether the lobe's maximum is a grid-end node (never, for a double). The
     # fitter call is wrapped: an unfittable CORRELOGRAM raises ValueError out of the fits
-    # (e.g. the cumulant seed's "0 points survive the cutoff" on a flat trace), a data
-    # failure to disclose per run, not an error to propagate -- one weird run must not kill
+    # (e.g. a delay window holding too few channels), a data failure to disclose per
+    # run, not an error to propagate -- one weird run must not kill
     # a multi-angle map; the message travels as the note. Manual-bounds integration runs
     # OUTSIDE the wrap: its ValueError is an input-contract violation, not a data failure.
     _no_bounds = (float('nan'), float('nan'))
@@ -515,17 +539,18 @@ def extract_modes(
             res = fit_double_exponential(
                 measurement, tau_min_s=tau_min_s, tau_max_s=tau_max_s,
                 skip_initial_channels=skip_initial_channels, baseline=baseline)
+            # The parametric fit degrades without a viscosity, its modes' Rh blank; the
+            # extraction says why, as the inversions' refusal does (`_refusal_notes`).
+            if measurement.viscosity_Pa_s is None:
+                notes.append(_no_viscosity_note(()))
             if not res.success:
                 return ModeExtraction(
                     modes=(), source_method=source, success=False,
-                    notes=(Note('fit_not_converged', ()),))
-            # NO all-modes-undecayed withhold here, owner-ruled 2026-09-06. One returned
-            # no modes at all when both were flagged `decay_incomplete`, contradicting
-            # flag-not-refuse -- and "both modes undecayed" is equally true of a genuinely
-            # slow sample, which is what this map is FOR. Both now travel, flagged, and
-            # every surface already tells them apart: the point carries
-            # `decay_completeness`, the map draws such modes as a labelled square, and the
-            # export caveats Gamma and D_app.
+                    notes=_all_notes(Note('fit_not_converged', ()), notes))
+            # NO all-modes-undecayed withhold here; undecayed modes travel flagged
+            # (flag-not-refuse, invariant 4), since "both modes undecayed" is equally true
+            # of a genuinely slow sample, which is what this map is FOR. Each point carries
+            # its `decay_completeness`, so a surface can tell the two apart.
             tau_span = _fitted_tau_span(res.fit_tau_s)
             for m in (res.mode1, res.mode2):
                 raw.append((m.gamma_s_inv, m.amplitude_fraction, m.rh_nm,
@@ -534,7 +559,7 @@ def extract_modes(
             fitter = fit_contin if source == 'contin' else fit_nnls
             res = fitter(measurement, tau_min_s=tau_min_s, tau_max_s=tau_max_s,
                          skip_initial_channels=skip_initial_channels, baseline=baseline,
-                         **dist_kw)
+                         amplitude_floor=amplitude_floor, **dist_kw)
             dist = res.distribution if source == 'contin' else res
             tau_span = _fitted_tau_span(dist.fit_tau_s)
             # Partition provenance: the regularization the amplitudes came
@@ -588,21 +613,22 @@ def extract_modes(
                     continue
                 peak_i = lo + int(np.argmax(w_s[lo:hi]))
                 # The interval's position, and its grid-end verdict, by the one computation
-                # each the automatic lobes use.
-                mean = lobe_geometric_mean(rh_s, w_s, lo, hi, gamma_s)
+                # each the automatic lobes use; a manual interval shares no node, so its
+                # whole slice is its weight.
+                mean = lobe_geometric_mean(rh_s, np.arange(lo, hi), w_s[lo:hi], gamma_s)
                 at_end = not _grid_end_check(peak_i, rh_s.size, float(rh_s[peak_i]))[0]
                 raw.append((float(gamma_s[peak_i]), frac, float(rh_max),
                             (float(rh_s[lo]), float(rh_s[hi - 1])), 'manual',
                             mean.gamma_s_inv, mean.rh_nm, at_end))
             if n_empty:
                 notes.append(Note('empty_manual_interval', (), {'n': n_empty}))
-            # The standing rail (owner, 2026-08-14): a manual split exists
-            # because peaks overlap, and overlap violates the wide-separation
-            # validity condition -- the caveat travels unconditionally.
+            # A manual split exists because peaks overlap, and overlap violates
+            # the wide-separation validity condition -- so the caveat travels
+            # unconditionally.
             notes.append(Note('manual_bounds', ()))
         else:
             peaks = find_distribution_peaks(
-                dist, min_weight_fraction, min_decay_completeness=min_decay_completeness,
+                dist, min_decay_completeness=min_decay_completeness,
                 max_retained_acf_ratio=max_retained_acf_ratio)
             for pk in peaks:
                 raw.append((pk.gamma_s_inv, pk.weight_fraction, pk.rh_nm,
@@ -625,15 +651,15 @@ def extract_modes(
     usable.sort(key=lambda t: -t[5])          # fast -> slow (Gamma descending)
     n = len(usable)
     # A distribution source's correlogram decay, asked once of the fit, fails every one of
-    # its points (a recommendation the owner accepted, 2026-10-17); the parametric source's
-    # verdict is its own rate test, `fit_double_exponential`'s.
+    # its points; the parametric source's verdict is its own rate test,
+    # `fit_double_exponential`'s.
     data_ok = (_fit_decay_check(dist, max_retained_acf_ratio)[0] if dist is not None
                else True)
 
     def _decay_fields(gamma: float) -> dict:
         # The completeness is computed ONCE and both the flag and the recorded value come
         # off that one number, so there is no second expression left to size against the
-        # first (rule 12). Two calls here would be two chances to pass different arguments.
+        # first. Two calls here would be two chances to pass different arguments.
         completeness = _decay_completeness(gamma, tau_span)
         reliable, _note = _decay_completeness_check(completeness,
                                                     min_decay_completeness)
@@ -723,20 +749,18 @@ def extract_mode_runs(
 def fit_mode_family(
     points: Sequence[ModePoint],
     *,
-    temperature_K: float,
-    viscosity_Pa_s: Optional[float],
-    r2_threshold: float = DIFFUSIVE_R2_MIN,
-    intercept_rel_threshold: float = DIFFUSIVE_INTERCEPT_REL_MAX,
+    stokes_einstein: PooledViscosity,
+    line: str = 'origin',
     estimator: str = 'hc3',
 ) -> ModeFamilyFitResult:
     """Fit one picked mode family's Gamma vs q^2.
 
-    Through-origin slope D (Gamma = D q^2) with its regression SE, an
-    unconstrained fit for the intercept/R^2 diagnostics, and the q^2+q^4
-    deviation form -- the same criteria, thresholds and verdict name as
-    `analyze_gamma_q2` (rule 10). The diffusive verdict is a LABEL; Rh is
-    computed whenever D is usable and is APPARENT + MODE-RESOLVED by
-    construction (the caller flags it so on every surface).
+    The line of the family's rates against q^2, `analyze_gamma_q2`'s
+    (`analysis.dls._common.fit_rate_line`): D is the slope of the line `line`
+    names with its regression SE, and the free-intercept line's intercept, R^2
+    and intercept over the mean rate are reported in either position; then the
+    q^2+q^4 deviation form. Rh is computed whenever D is usable and is APPARENT +
+    MODE-RESOLVED by construction (the caller flags it so on every surface).
 
     Parameters
     ----------
@@ -744,19 +768,34 @@ def fit_mode_family(
         The user's picked family: two or more modes at distinct angles.
         Which points form a family is the user's decision -- this function
         never associates.
-    temperature_K, viscosity_Pa_s
-        For Stokes-Einstein. viscosity may be None -> Rh is NaN (the decay
-        rate and D never need it).
-    r2_threshold, intercept_rel_threshold
-        The through-origin verdict's documented tolerances (defaults
-        DIFFUSIVE_R2_MIN (0.98) and DIFFUSIVE_INTERCEPT_REL_MAX (0.1) --
-        general statistical criteria, echoed onto the result).
+    stokes_einstein
+        The temperature and viscosity Stokes-Einstein reads, as the picked points' runs
+        give them (`analysis.dls._common.pooled_stokes_einstein_inputs`), one input so
+        the pair and what it records cannot disagree: a field its runs differ in is
+        recorded (`pooled_runs_differ`) and the result carries it as `pooled_viscosity`.
+        With no usable temperature or viscosity Rh is NaN (the decay rate and D never need
+        them), `rh_reliable` False and each missing input named (`no_temperature`,
+        `no_viscosity`); a picked point with no size of its own has its size range
+        judged with them, a VH point excepted (`_common.size_range_applies`).
+    line : str
+        Which slope is reported as D, `core.data_models.RATE_LINES`: 'origin' (the
+        default), the line through the origin, or 'free', the line with a free intercept;
+        recorded on the result. A selected D that is not finite or not above zero gives
+        no Rh and fails `rh_reliable`, with the note that names which.
+    estimator : str
+        The covariance estimator behind every regression SE here (D, Rh, the intercept,
+        a, b): 'hc3' (default; HC3, which does not assume equal precision across angles and
+        reads wide on few of them) or 'ols' (classical, an opt-in for comparability, right
+        under equal noise and narrow where the noisier angles sit at the ends of the range).
+        Recorded on the result as `se_estimator` (invariant 8). Withheld either way when two
+        picked points share a run.
 
     Raises
     ------
     ValueError
-        Fewer than two points, not at distinct angles, or a non-finite q^2
-        (a parameter error, disclosed exactly as in analyze_gamma_q2).
+        Fewer than two points, not at distinct angles, a non-finite q^2
+        (a parameter error, disclosed exactly as in analyze_gamma_q2), or a
+        `line` not in `RATE_LINES`.
     """
     if len(points) < 2:
         raise ValueError(
@@ -767,7 +806,9 @@ def fit_mode_family(
     notes: List[Note] = []            # the records of the pick set
 
     angles = np.array([p.angle_deg for p in points], dtype=float)
-    if np.unique(angles).size < 2:
+    # Angles are counted as levels of the one angle identity, so two texts of one angle
+    # are one angle.
+    if angle_levels(angles).size < 2:
         raise ValueError(
             "A mode-family fit needs picked modes at distinct angles; the "
             "picked points are not at different angles."
@@ -779,8 +820,8 @@ def fit_mode_family(
         raise ValueError(
             "The scattering vector q is not finite for at least one picked "
             "mode, so Gamma vs q^2 cannot be fit. q = 4*pi*n/lambda*"
-            "sin(theta/2) -- check the solvent refractive index and the "
-            "wavelength on the source measurements."
+            "sin(theta/2) — check the solvent refractive index and the "
+            "wavelength on the source runs."
         )
     # Each point's POSITION (the lobe's geometric mean for a distribution source), the
     # Gamma its `d_m2_s` was derived from -- one Gamma per point (`plotted_gamma_s_inv`).
@@ -798,11 +839,9 @@ def fit_mode_family(
         notes.append(mixed)
         warnings.warn(render(mixed, surface='export'), UserWarning, stacklevel=2)
     ids = [p.item_id for p in points if p.item_id]
+    # Part of the residual spread is then WITHIN one correlogram, whose lag channels are
+    # correlated, so an independent-points SE would under-report (below).
     same_run = len(ids) != len(set(ids))
-    if same_run:
-        # Part of the residual spread is then WITHIN one correlogram, whose lag channels
-        # are correlated, so an independent-points SE would under-report (below).
-        notes.append(Note('se_withheld_same_run', ('d_se', 'rh_se', 'a_se', 'b_se')))
     n_low = int(sum(1 for p in points if p.low_amplitude))
     if n_low:
         floor = max(p.amplitude_floor for p in points)
@@ -812,7 +851,7 @@ def fit_mode_family(
     # strong and undecayed, or weak and fully decayed): about the decay rates they judge
     # and every value fitted from them, so the precondition reaches each export cell.
     point_about = ('gamma_s_inv', 'd_m2_s', 'rh_nm', 'a_m2_s', 'b_m4_s',
-                   'd_se', 'rh_se', 'a_se', 'b_se')
+                   'd_se', 'rh_se', 'a_se', 'b_se', *FREE_LINE_FIELDS)
     n_undecayed = int(sum(1 for p in points if p.decay_incomplete))
     undecayed_note = None
     if n_undecayed:
@@ -829,12 +868,24 @@ def fit_mode_family(
     # Gamma vs q^2's (`angular._pooled_point_notes`, the shape: the count, then the first
     # point's own reason where it was found), the size asked only of a decay the point
     # observed (the one precedence of `cumulants._cumulant_flags`), on the point's
-    # position (a recommendation the owner accepted, 2026-10-17). Every such cause bears
-    # on the decay rate (`DECAY_BEARING_CODES`), so the count is the decay-bearing one.
-    out_of_range = [(float(a), n) for a, p in zip(angles, points, strict=True)
-                    if not p.decay_incomplete
-                    for n in (size_range_check(_point_rh_nm(p), CUMULANT_MAX_RH_NM,
-                                                CUMULANT_MIN_RH_NM)[1],) if n is not None]
+    # position. Every such cause bears on the decay rate (`DECAY_BEARING_CODES`), so the
+    # count is the decay-bearing one.
+    def _size_note(p) -> Optional[Note]:
+        own = _point_rh_nm(p)
+        if math.isfinite(own):
+            return size_range_check(own, CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM)[1]
+        # No size of its own, its run having no viscosity: judged on its D with the
+        # family's own temperature and viscosity, those its Rh reads (invariant 4).
+        return _size_note_with_line_inputs(p.d_m2_s, stokes_einstein.temperature_K,
+                                           stokes_einstein.viscosity_Pa_s)
+
+    # Never of a VH point, nor of the family Rh when every point is VH: a VH rate's radius
+    # is no size (`_common.size_range_applies`), read off the state each point holds.
+    judged = [size_range_applies_to_state(getattr(p, 'polarization_state', None))
+              for p in points]
+    out_of_range = [(float(a), n) for a, p, j in zip(angles, points, judged, strict=True)
+                    if j and not p.decay_incomplete
+                    for n in (_size_note(p),) if n is not None]
     range_notes: Tuple[Note, ...] = ()
     if out_of_range:
         first_at, first = out_of_range[0]
@@ -849,38 +900,30 @@ def fit_mode_family(
     angles, q, q2, gamma = angles[order], q[order], q2[order], gamma[order]
     amps, d_app = amps[order], d_app[order]
 
-    # Through-origin slope D with its SE (independent angles -> defensible).
-    d, d_se = unc.linear_fit_through_origin(q2, gamma, estimator)
-    d = float(d)
-
-    # Unconstrained fit for the intercept and R^2 (same math as the sibling).
-    slope_u, intercept_u = unc.polyfit_or_nan(q2, gamma, 1)
-    gamma_fit = slope_u * q2 + intercept_u
-    ss_res = float(np.sum((gamma - gamma_fit) ** 2))
-    ss_tot = float(np.sum((gamma - gamma.mean()) ** 2))
-    r2 = unc.r_squared_or_nan(ss_res, ss_tot)
-    _gbar = float(gamma.mean())
-    intercept_rel = (intercept_u / _gbar
-                     if (math.isfinite(_gbar) and _gbar != 0) else float('nan'))
-
-    is_diffusive = bool(
-        math.isfinite(r2) and r2 >= r2_threshold
-        and abs(intercept_rel) <= intercept_rel_threshold
-    )
+    # The family's line, the sibling's helper: D is the slope `line` names, and the free
+    # line's intercept, R^2 and relative intercept are reported in either position, each
+    # ± the regression's (independent angles -> defensible).
+    rate_line = fit_rate_line(q2, gamma, line, estimator)
+    d, d_se = rate_line.d_m2_s, rate_line.d_se
+    intercept_se = rate_line.intercept_se
 
     # The q^2+q^4 deviation form: Gamma = a q^2 + b q^4, no constant column
     # (the printed form has none -- Sedlak & Amis 1992a p. 819). Two free
-    # parameters, so it needs >= 3 distinct abscissae; with fewer it is
-    # WITHHELD with a note (the through-origin fit above is the primary
+    # parameters, so it needs three angles whose q^2 differ: the angle levels a
+    # regression on q^2 tells apart, so two texts of one angle are one angle and three
+    # angles sharing a q^2 are fewer than three. With fewer it is
+    # WITHHELD with a note (the line D is read from, above, is the primary
     # result, so the secondary form degrades, it does not raise).
     a = b = q4_r2 = q4_cond = float('nan')
     a_se = b_se = None
+    a_absent = b_absent = ''       # why a_se and b_se are None (`MultiFit.se_absent`)
     q4_ok = False
     q4_note = None
+    n_resolved = _resolved_angle_count(angles, q2)
     # `q2.max() > 0` beside the count: q2 is already finite (raised on above),
     # but an all-zero abscissa would make the normalization below divide by
     # zero -- the same degenerate design linear_fit_through_origin withholds on.
-    if np.unique(q2).size >= 3 and q2.max() > 0:
+    if n_resolved >= 3 and q2.max() > 0:
         # Fit on the NORMALIZED abscissa u = q^2 / max(q^2), not on [q^2, q^4]
         # directly: with q^2 ~ 1e14 m^-2 the raw columns differ in scale by
         # ~1e14, putting the design's small singular value at lstsq's rcond
@@ -893,7 +936,13 @@ def fit_mode_family(
         u = q2 / s
         X = np.column_stack([u, u * u])
         mf = unc.multilinear_fit(X, gamma, estimator)
-        a, b = float(mf.coeffs[0]) / s, float(mf.coeffs[1]) / (s * s)
+        # b and its ± are carried back over s twice, never over s * s, so no divisor is
+        # smaller than the s the guard above holds above zero (s * s underflows to zero
+        # first). A rescale past the float range leaves a ± or a value that is not finite:
+        # the ± is then None (`unc.se_or_none`), and the value is stored as the arithmetic
+        # gives it, as a coefficient the solver returns not finite is, with no `no_pm` note
+        # about its ± (`core.notes.no_pm_notes` names none beside a value that is not finite).
+        a, b = float(mf.coeffs[0]) / s, float(mf.coeffs[1]) / s / s
         q4_r2 = mf.r_squared
         q4_cond = mf.cond
         q4_ok = bool(mf.well_conditioned)
@@ -902,63 +951,84 @@ def fit_mode_family(
         # not the private _diag_se -- then the exact rescale.
         alpha_se = unc.se_or_none(unc.propagate([1.0, 0.0], mf.cov))
         beta_se = unc.se_or_none(unc.propagate([0.0, 1.0], mf.cov))
-        a_se = alpha_se / s if alpha_se is not None else None
-        b_se = beta_se / (s * s) if beta_se is not None else None
+        a_se = None if alpha_se is None else unc.se_or_none(alpha_se / s)
+        b_se = None if beta_se is None else unc.se_or_none(beta_se / s / s)
+        a_absent, b_absent = mf.se_absent
         if not q4_ok:
             q4_note = Note('ill_conditioned', ('a_m2_s', 'b_m4_s'),
                            {'cond': q4_cond, 'limit': mf.cond_limit})
     else:
         q4_note = Note('q4_not_fitted', ('a_m2_s', 'b_m4_s'),
-                       {'n': int(np.unique(q2).size), 'need': 3})
+                       {'n': int(n_resolved), 'need': 3})
 
     # Apparent, mode-resolved Rh -- ALWAYS computed when D is usable (the
-    # verdict above never gates it; owner-ruled 2026-08-14). isfinite as well
-    # as > 0: +inf passes a bare > 0 and stokes_einstein_rh refuses it loudly,
-    # where this path's contract is NaN (the analyze_gamma_q2 gate, rule 10).
-    if viscosity_Pa_s is not None and math.isfinite(d) and d > 0:
+    # line's intercept and R^2 are reported and never gate it), read off the line's own
+    # verdict on D (`rate_line.preconditions` empty: D finite and above zero), the same
+    # gate as analyze_gamma_q2's, where this path's contract is NaN.
+    temperature_K = stokes_einstein.temperature_K
+    viscosity_Pa_s = stokes_einstein.viscosity_Pa_s
+    # T is gated with eta, as `analyze_ddls` gates them, on the one test the cause notes
+    # below read (`_usable_input`): the family reads its runs' committed parameters, where
+    # a cleared temperature is None, which `stokes_einstein_rh` refuses.
+    have_t, have_eta = _usable_input(temperature_K), _usable_input(viscosity_Pa_s)
+    have_t_and_eta = have_t and have_eta
+    if have_t_and_eta and not rate_line.preconditions:
         rh = stokes_einstein_rh(d, temperature_K, viscosity_Pa_s) * 1e9
     else:
         rh = float('nan')
-    rh_se = unc.power_law_se(rh, d, d_se, -1) if math.isfinite(rh) else None
+    rh_se = unc.se_or_none(unc.power_law_se(rh, d, d_se, -1) if math.isfinite(rh) else None)
+    # Why each ± is absent: the line's and the q^2+q^4 fit's own word on each coefficient,
+    # and Rh's from D's.
+    absent = {'d_se': rate_line.d_se_absent, 'rh_se': inherited_absent(('D', d_se)),
+              'a_se': a_absent, 'b_se': b_absent,
+              'intercept_se': rate_line.intercept_se_absent}
 
     # The family's Rh verdict, `analyze_gamma_q2`'s roll-up: the point verdicts above, the
-    # technique's size range on the family Rh itself and the viscosity a blank Rh lacks.
-    size_note = size_range_check(rh, CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM)[1]
-    visc_note = _no_viscosity_note() if viscosity_Pa_s is None else None
+    # technique's size range on the family Rh itself unless every point is VH (`judged`),
+    # and each Stokes-Einstein input a blank Rh lacks, named on its own (both when both
+    # are missing).
+    size_note = (size_range_check(rh, CUMULANT_MAX_RH_NM, CUMULANT_MIN_RH_NM)[1]
+                 if any(judged) else None)
+    visc_note = None if have_eta else _no_viscosity_note()
+    temp_note = None if have_t else Note('no_temperature', ('rh_nm',))
     rh_reliable, _rh_notes = _result_flags(undecayed_note, grid_end_note, *range_notes,
-                                           size_note, visc_note)
-    notes.extend(n for n in (size_note, visc_note) if n is not None)
-    if not is_diffusive:
-        notes.append(_not_diffusive_note(r2, intercept_rel))
+                                           size_note, visc_note, temp_note,
+                                           rate_line.preconditions)
+    notes.extend(n for n in (size_note, visc_note, temp_note) if n is not None)
+    notes.extend(rate_line.preconditions)
+    notes.extend(rate_line.records)
+    notes.extend(_runs_differ_notes(stokes_einstein, ('rh_nm',), rh))
 
     # Invariant 8: the SEs above are
     # licensed by the points being INDEPENDENT angles. Two modes of one
     # correlogram in the set break that -- the spread is partly within one
     # run's correlated lag channels -- so every regression SE is withheld
-    # (the values still report; only the +- is disqualified).
+    # (the values still report; only the +- is disqualified), and that is its one reason.
     if same_run:
-        d_se = rh_se = a_se = b_se = None
+        d_se = rh_se = a_se = b_se = intercept_se = None
+        absent = dict.fromkeys(absent, 'points_share_run')
+    notes.extend(no_pm_notes(
+        ('d_se', d, d_se, absent['d_se']), ('rh_se', rh, rh_se, absent['rh_se']),
+        ('a_se', a, a_se, absent['a_se']), ('b_se', b, b_se, absent['b_se']),
+        ('intercept_se', rate_line.intercept_s_inv, intercept_se, absent['intercept_se'])))
 
     return ModeFamilyFitResult(
         angles_deg=angles, q_m_inv=q, q2_m2=q2, gamma_s_inv=gamma,
         d_app_m2_s=d_app, amplitude_fractions=amps,
         d_m2_s=d, rh_nm=rh,
-        r_squared=r2, intercept_s_inv=float(intercept_u),
-        intercept_relative=float(intercept_rel),
-        is_diffusive=is_diffusive,
-        r2_threshold=r2_threshold,
-        intercept_rel_threshold=intercept_rel_threshold,
+        r_squared=rate_line.r_squared, intercept_s_inv=rate_line.intercept_s_inv,
+        intercept_relative=rate_line.intercept_relative,
         a_m2_s=a, b_m4_s=b, q4_r_squared=q4_r2, q4_cond=q4_cond,
         q4_well_conditioned=q4_ok,
         source_method=(sorted(methods)[0] if len(methods) == 1 else 'mixed'),
         temperature_K=temperature_K,
-        d_se=unc.se_or_none(d_se), rh_se=unc.se_or_none(rh_se),
+        d_se=d_se, rh_se=rh_se,
         a_se=a_se, b_se=b_se,
-        se_estimator=estimator,
-        n_low_amplitude=n_low,
+        se_estimator=estimator, n_points=rate_line.n, line=line,
+        intercept_se=intercept_se, n_low_amplitude=n_low,
         n_decay_incomplete=n_undecayed,
         notes=_all_notes(q4_note, notes),
-        rh_reliable=rh_reliable,
+        rh_reliable=rh_reliable, pooled_viscosity=stokes_einstein,
     )
 
 
@@ -984,9 +1054,9 @@ def amplitude_vs_q(
 
     `fast_flat` is (max-min)/mean of A_f <= `flatness_rel_threshold` -- a
     DISCLOSED house default (no printed criterion in the held sources), a
-    diagnostic that gates a note only. It is False with a note when fewer
-    than two shared angles make flatness unanswerable (the is_diffusive
-    convention for an unanswerable verdict).
+    diagnostic that gates a note only. It is None with a note when fewer
+    than two shared angles with a usable fast amplitude leave flatness
+    unanswerable: a check that did not run is neither True nor False.
     """
     notes: List[Note] = []            # the records of the pairing
 
@@ -1031,7 +1101,7 @@ def amplitude_vs_q(
             angles_deg=np.array([]), sin2_half_theta=np.array([]),
             fast_fraction=np.array([]), slow_fraction=np.array([]),
             ratio_f_over_s=np.array([]),
-            fast_flat=False, fast_rel_span=float('nan'),
+            fast_flat=None, fast_rel_span=float('nan'),
             flatness_rel_threshold=flatness_rel_threshold,
             n_shared_angles=0,
             notes=_all_notes(Note('too_few_shared_angles', ('fast_flat',),
@@ -1055,9 +1125,10 @@ def amplitude_vs_q(
 
     # Fast-amplitude angle-flatness: (max-min)/mean against the documented
     # threshold. Unanswerable (< 2 shared angles, or a degenerate mean) ->
-    # False with a note, the is_diffusive convention.
+    # None with a note: the check did not run, so it says neither yes nor no.
     finite_f = a_f[np.isfinite(a_f)]
     mean_f = float(finite_f.mean()) if finite_f.size else float('nan')
+    flat: Optional[bool]
     if finite_f.size >= 2 and math.isfinite(mean_f) and mean_f > 0:
         rel_span = float((finite_f.max() - finite_f.min()) / mean_f)
         flat = bool(rel_span <= flatness_rel_threshold)
@@ -1065,7 +1136,7 @@ def amplitude_vs_q(
             'span': rel_span, 'limit': float(flatness_rel_threshold)}))
     else:
         rel_span = float('nan')
-        flat = False
+        flat = None
         # The usable shared angles: finite fast amplitudes with a positive mean.
         n_usable = int(finite_f.size) if (math.isfinite(mean_f) and mean_f > 0) else 0
         flat_note = Note('too_few_shared_angles', ('fast_flat',),

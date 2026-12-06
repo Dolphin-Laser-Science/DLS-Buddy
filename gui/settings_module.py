@@ -17,13 +17,19 @@ module controls; Restore defaults resets to the factory `SettingsState` and appl
 
 from __future__ import annotations
 
+import dataclasses
+from typing import Any, List, Optional, Tuple
+
 from PySide6 import QtCore, QtWidgets
 
 from app.settings import SettingsState
 from core import units as U
+from gui.dls.rate_line import RATE_LINE_LABELS
 from gui.help import HelpBadge
+from gui.sls.common import populate_noise_choice_combo
 from gui.solvent_picker import index_of_solvent, populate_solvent_combo
-from gui.theme import ThemedLabel
+from gui.theme import ThemedLabel, edited_style
+from gui.widgets import PENDING_UPDATE
 from gui.worker import busy_notice, runner
 from gui.distribution_fit_fields import (  # noqa: F401 -- re-exported for importers
     RESIDUAL_WEIGHTING_CHOICES, RESIDUAL_WEIGHTING_TOOLTIP, DISTRIBUTION_SEED_FIELDS,
@@ -33,13 +39,10 @@ from gui.distribution_fit_fields import (  # noqa: F401 -- re-exported for impor
 # misjudge, both reaching the SLS axes as well as the DLS ones.
 _PLOT_UNIT_TIPS = {
     'scattering_q2':
-        'Applies to every q² axis: the DLS Γ vs q² and DDLS plots AND the SLS '
-        'plots (Rayleigh ratio, Debye, Guinier, form factors, Zimm — whose '
-        'printed spacing constant k follows this unit). Fitted results are '
-        'unaffected; only axes rescale.',
+        'Applies to every q² axis, DLS and SLS. The Zimm plot\'s printed spacing '
+        'constant k follows this unit.',
     'concentration':
-        'Applies to the concentration axes: the DLS D vs c plot and the SLS '
-        'calibration-free A₂ plot. Legend concentration labels always read '
+        'Applies to the concentration axes. Legend concentration labels always read '
         'mg/mL, whatever the axis unit.',
 }
 
@@ -65,16 +68,84 @@ def _weighting_label(token) -> str:
     return _WEIGHTING_PROMPT_LABELS.get(token, str(token))
 
 
+_INPUT_KINDS = (QtWidgets.QComboBox, QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox,
+                QtWidgets.QCheckBox, QtWidgets.QLineEdit)
+
+
+def _shown_value(w: QtWidgets.QWidget) -> Any:
+    """What an input on the form shows, compared with what it showed while the form held
+    the applied settings."""
+    if isinstance(w, QtWidgets.QComboBox):
+        return (w.currentIndex(), w.currentText())
+    if isinstance(w, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
+        return w.value()
+    if isinstance(w, QtWidgets.QCheckBox):
+        return w.isChecked()
+    return w.text()
+
+
+def _change_signal(w: QtWidgets.QWidget):
+    """The signal an input emits when what it shows changes."""
+    if isinstance(w, QtWidgets.QComboBox):
+        return w.currentIndexChanged
+    if isinstance(w, (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)):
+        return w.valueChanged
+    if isinstance(w, QtWidgets.QCheckBox):
+        return w.toggled
+    return w.textChanged
+
+
 class SettingsModule(QtWidgets.QWidget):
     """Editor for the global SettingsState (seed defaults + appearance)."""
 
-    applied = QtCore.Signal()   # emitted after Apply/Restore: shell re-seeds + re-themes
+    # Emitted after Apply/Restore: the shell re-themes and re-seeds. It carries the names of
+    # the `SettingsState` fields the apply moved, or None from Restore defaults, which
+    # re-seeds every per-run control: a field the apply did not move leaves what the user
+    # typed per run.
+    applied = QtCore.Signal(object)
 
     def __init__(self, controller, parent=None) -> None:
         super().__init__(parent)
         self.controller = controller
+        # Each input widget with the value it showed when the form last held the applied
+        # settings; None while unset. A widget showing anything else is an edit pending.
+        self._applied_view: Optional[List[Tuple[QtWidgets.QWidget, Any]]] = None
         self._build_ui()
         self._load_from(self.controller.settings)
+        # Every input on the form, the line edit inside a combo or spin box aside.
+        self._inputs = [w for w in self.findChildren(QtWidgets.QWidget)
+                        if isinstance(w, _INPUT_KINDS)
+                        and not isinstance(w.parent(), (QtWidgets.QComboBox,
+                                                         QtWidgets.QAbstractSpinBox))]
+        for w in self._inputs:
+            _change_signal(w).connect(self._refresh_pending)
+        self._mark_applied()
+
+    # ------------------------------------------------------- pending edits ---
+    def _mark_applied(self) -> None:
+        """Record what each input shows as the applied settings, and clear the cues."""
+        self._applied_view = [(w, _shown_value(w)) for w in self._inputs]
+        self._refresh_pending()
+
+    def _refresh_pending(self, *_signal_args) -> None:
+        """Tint each input showing something other than the applied settings, as the
+        Data tab tints an edited cell, show the pending cue beside Update, and let Discard
+        act while any edit is pending."""
+        if self._applied_view is None:
+            return
+        edited = False
+        for w, applied in self._applied_view:
+            changed = _shown_value(w) != applied
+            w.setStyleSheet(edited_style(self) if changed else '')
+            edited = edited or changed
+        self.pending.setText(PENDING_UPDATE if edited else '')
+        self.discard_button.setEnabled(edited)
+
+    @QtCore.Slot()
+    def _discard(self) -> None:
+        """Put every input back to the applied settings."""
+        self._load_from(self.controller.settings)
+        self._mark_applied()
 
     # ------------------------------------------------------------------ UI ---
     def _build_ui(self) -> None:
@@ -105,33 +176,30 @@ class SettingsModule(QtWidgets.QWidget):
         self.cumulant_method.addItem('Linear', 'linear')
         self.cumulant_method.setToolTip(
             'Cumulant fitting method of every cumulant-based DLS analysis.\n'
-            '• Nonlinear (default): fits g₂−1 directly with a floating baseline; more '
-            'robust to a baseline slightly off unity, to the number of points fitted and '
-            'to poor starting values.\n'
+            '• Nonlinear (default): fits g₂−1 directly with a floating baseline.\n'
             '• Linear: polynomial fit of ln(g₂−1).\n'
             'Switching clears cumulant-based results after you confirm. See '
-            'Theory-and-Equations-Guide §3.2.3 and §3.2.5.')
+            'Theory Guide §3.2.3–3.2.5.')
         form.addRow('Cumulant method:', self.cumulant_method)
         self.cumulant_order = QtWidgets.QSpinBox()
         self.cumulant_order.setRange(1, 4)
         self.cumulant_order.setToolTip(
-            'Cumulant expansion order of every fit with no order box of its own (Γ vs q², '
-            'D vs c, DDLS, replicate averaging); it also seeds the Correlogram sub-tab’s '
-            'order box. Order 1 fits a single decay rate and gives no PDI.\n'
-            'Changing it clears those results after you confirm; the Correlogram '
-            'sub-tab’s fits keep their own order.')
+            'For the fits with no order box of their own: Γ vs q², D vs c, DDLS, '
+            'the Cross-Sample size candidates and, by default, replicate averaging.\n'
+            'Changing it clears these results after you confirm (Manual §12.1.2). It '
+            'also seeds the Correlogram sub-tab’s order box.')
         form.addRow('Cumulant order:', self.cumulant_order)
         self.cumulant_weighting = QtWidgets.QComboBox()
         self.cumulant_weighting.addItem('Sourced variance (default)', 'sourced')
         self.cumulant_weighting.addItem('Unweighted', 'uniform')
         self.cumulant_weighting.setToolTip(
-            'Residual weighting of every cumulant fit (per-measurement cumulant, Γ vs q², '
+            'Residual weighting of every cumulant fit (each run’s own, Γ vs q², '
             'D vs c, replicate averaging, DDLS and the Cross-Sample size candidates).\n'
             '• Sourced variance (default): each method’s own sourced weight.\n'
             '• Unweighted: plain least squares, for comparison with a fit made without a '
             'noise model.\n'
             'Switching clears cumulant-based results after you confirm. See '
-            'Theory-and-Equations-Guide §3.2.8 and §3.2.11.')
+            'Theory Guide §3.2.8 and §3.2.11.')
         form.addRow('Cumulant residual weighting:', self.cumulant_weighting)
         # The distribution seeds: the same field group the Distribution sub-tab and the
         # Mode Map hold per run. Its residual weighting sits here, beside the cumulant
@@ -145,10 +213,9 @@ class SettingsModule(QtWidgets.QWidget):
         self.skip_channels.setRange(0, 50)
         self.skip_channels.setToolTip(
             'Leading correlator channels (the shortest lags) dropped from every DLS fit, '
-            'for afterpulsing and dead-time artifacts; a large skip can erase a real '
-            'small-particle mode. Changing it clears every DLS result after you confirm, '
-            'but keeps recorded mode sets, their results and the mode families you picked. '
-            'See Theory-and-Equations-Guide §3.1.1.')
+            'for afterpulsing and dead-time artifacts. A large skip can erase a real '
+            'small-particle mode. Changing it clears DLS results after you confirm. '
+            'See Theory Guide §3.1.1 and Manual §12.1.4.')
         form.addRow('Skip initial lag channels:', self.skip_channels)
         self.cumulant_cutoff = QtWidgets.QDoubleSpinBox()
         # Widened to the ENGINE's contract, not a comfortable subset of it: `_FIELD_RANGES`
@@ -161,25 +228,21 @@ class SettingsModule(QtWidgets.QWidget):
         self.cumulant_cutoff.setRange(1e-6, 0.999999)
         self.cumulant_cutoff.setSingleStep(0.01)
         self.cumulant_cutoff.setToolTip(
-            'Amplitude at which the Linear fit’s range stops, as a fraction of the '
-            'correlogram peak. The DLS standard prescribes 0.01; this program defaults '
-            'to 0.1, a benchmarked deviation — see the Theory-and-Equations-Guide §3.2.3 '
-            'for the measurement and for which of the standard’s companion clauses are '
-            'implemented.')
+            'The DLS standard prescribes 0.01; this program defaults '
+            'to 0.1, a benchmarked deviation — see the Theory Guide §3.2.3 '
+            'for which of the standard’s companion clauses are implemented.')
         cutoff_help = HelpBadge(
             'The Linear fit reads a contiguous run of channels around the correlogram’s '
             'peak, stopping at the first whose amplitude falls to this fraction of the '
             'peak.',
             bullets=[
-                '<b>Lower</b> (towards the DLS standard’s 0.01, '
-                'Theory-and-Equations-Guide §3.2.3) fits further down the decay; the PDI '
-                'can fall and clear the polydispersity warning (35 of 190 measurements of '
-                'the program’s test corpus, never the reverse).',
+                '<b>Lower</b> fits further down the decay; the PDI can fall and clear '
+                'the polydispersity warning (Theory Guide §3.2.3).',
                 '<b>Higher</b> keeps only the strongest part of the decay.',
                 'Under <b>Nonlinear</b>, which fits every live channel, it still sets the '
                 'range of the reported RMS error and the fit’s starting guess.',
-                'Changing it clears cumulant-based results after you confirm and marks a '
-                'cumulant fit on screen as out of date.',
+                'Changing it clears cumulant-based results after you confirm.',
+                'More: Manual §12.1.5.',
             ])
         cutoff_row = QtWidgets.QWidget()
         cutoff_lay = QtWidgets.QHBoxLayout(cutoff_row)
@@ -187,6 +250,16 @@ class SettingsModule(QtWidgets.QWidget):
         cutoff_lay.addWidget(self.cumulant_cutoff, 1)   # stretch like a badge-less row
         cutoff_lay.addWidget(cutoff_help)
         form.addRow('Cumulant fit cutoff:', cutoff_row)
+        # The seed of the switch on a line of decay rates against q², the same two
+        # positions in the same words (`gui.dls.rate_line`).
+        self.rate_line = QtWidgets.QComboBox()
+        for token, label in RATE_LINE_LABELS.items():
+            self.rate_line.addItem(label, token)
+        self.rate_line.setToolTip(
+            'Where the Line switch on the Γ vs q², Mode Map and DDLS sub-tabs starts for '
+            'each sample. A switch you have set keeps its position when this changes '
+            '(Manual §12.1.6). See Theory Guide §3.5.1.')
+        form.addRow('Γ vs q² line:', self.rate_line)
 
         dist_head = QtWidgets.QWidget()
         dist_head_lay = QtWidgets.QHBoxLayout(dist_head)
@@ -196,12 +269,15 @@ class SettingsModule(QtWidgets.QWidget):
             'The starting values of the distribution fits (CONTIN, NNLS, lognormal).',
             bullets=[
                 'They seed the <b>Distribution</b> sub-tab’s and the <b>Mode Map</b>’s '
-                'own fields, which you can still change per run there.',
+                'own fields, which you can still change per run there. An Update sets '
+                'there only the values you changed here; <b>Restore defaults</b> sets '
+                'them all.',
                 'Replicate averaging of a distribution method (the sidebar’s '
                 '<b>Average derived results…</b>) has no fields of its own: it runs on '
                 'these values unless its prompt copies the Distribution sub-tab’s.',
                 'The Rh grid applies to every method; the α rows are CONTIN’s alone.',
                 'Changing a value here does not touch a result already computed.',
+                'More: Manual §12.2.',
             ]))
         dist_head_lay.addStretch(1)
         form.addRow(dist_head)
@@ -213,23 +289,21 @@ class SettingsModule(QtWidgets.QWidget):
         self.bh_dat_baseline.addItem('Calculated', 'calculated')
         self.bh_dat_baseline.addItem('Measured', 'measured')
         self.bh_dat_baseline.setToolTip(
-            'Baseline used to normalize a Brookhaven raw ASCII .dat correlogram, '
-            'whose channels hold raw counts: g₂−1 = counts/B − 1. See '
-            'Theory-and-Equations-Guide §3.1.2.')
+            'The channels of a Brookhaven raw ASCII .dat correlogram hold raw counts: '
+            'g₂−1 = counts/B − 1. See '
+            'Theory Guide §3.1.2. The choice shifts the Linear cumulant fit’s size and '
+            'leaves the default fits unchanged (Manual §12.3).')
         dat_help = HelpBadge(
             'Which of a Brookhaven .dat file’s two baselines turns its raw counts into a '
             'correlogram.',
             bullets=[
-                '<b>Calculated</b> (default) — formed from the run totals (counts A × '
-                'counts B, over the number of samples), so it uses the whole measurement.',
+                '<b>Calculated</b> (default) — formed from the run totals, so it uses the '
+                'whole measurement.',
                 '<b>Measured</b> — the mean of the baseline channels the acquiring '
-                'software set aside, as Particle Explorer reports; it needs those '
+                'software set aside, as Particle Explorer reports. It needs those '
                 'channels past the decay.',
                 'A file that names its own baseline overrides this setting.',
-                'A few tenths of a percent between the two moves the Linear fit’s size by '
-                'a few percent and leaves the default fits unchanged (User-Manual §12.3).',
-                'A large difference between them signals dust or slow drift, whichever '
-                'you pick.',
+                'More: Manual §12.3.',
             ])
         dat_row = QtWidgets.QWidget()
         dat_lay = QtWidgets.QHBoxLayout(dat_row)
@@ -242,19 +316,24 @@ class SettingsModule(QtWidgets.QWidget):
         self.geometry = QtWidgets.QComboBox()
         self.geometry.addItems(['VU', 'VV', 'VH'])
         self.geometry.setToolTip(
-            'Scattering geometry of the calibration standard: VV = polarized, '
+            'VV = polarized, '
             'VH = depolarized, VU = a vertical laser with no analyzer. '
-            'See Theory-and-Equations-Guide §1.6.')
+            'See Theory Guide §1.6.')
         form.addRow('Standard geometry:', self.geometry)
         self.qrg_max = QtWidgets.QDoubleSpinBox()
         self.qrg_max.setRange(0.5, 3.0)
         self.qrg_max.setSingleStep(0.1)
         self.qrg_max.setToolTip(
             'Maximum qRg for every small-qRg fit: the Zimm, Debye, Guinier and Amplitude '
-            'Guinier Rg are flagged above it, and the Zimm, Debye and Guinier Mw with them; '
-            'a Berry fit is not, and its Rg and Mw labels say they are past the Zimm limit. '
-            'See Theory-and-Equations-Guide §4.4 and §4.6.')
+            'Guinier Rg are flagged above it, and the Zimm, Debye and Guinier Mw with them. '
+            'See Theory Guide §4.6 and Manual §12.4.')
         form.addRow('Guinier qRg validity limit:', self.qrg_max)
+        self.shape_noise_choice = QtWidgets.QComboBox()
+        populate_noise_choice_combo(self.shape_noise_choice)
+        self.shape_noise_choice.setToolTip(
+            'The choice the SLS tab\'s Noise model box starts at for the ellipsoid and '
+            'core–shell fits. See Theory Guide §6.7.')
+        form.addRow('Shape-fit noise model:', self.shape_noise_choice)
 
         form.addRow(self._header('Solvent Library'))
         self.default_solvent = QtWidgets.QComboBox()
@@ -269,23 +348,21 @@ class SettingsModule(QtWidgets.QWidget):
         self.se_estimator.addItem('HC3 (robust)', 'hc3')
         self.se_estimator.addItem('Classical OLS', 'ols')
         self.se_estimator.setToolTip(
-            'Covariance estimator behind every reported regression ± (SLS Zimm/Berry, '
-            'Debye, Guinier, calibration-free A₂; DLS Γ vs q² and kD; the Rg/A₂–Mw '
-            'scaling exponent). Switching clears existing ±-bearing results (you will '
-            'be asked to confirm). See Theory-and-Equations-Guide §6.1.')
+            'Covariance estimator behind every ± formed from a fit\'s scatter. '
+            'Switching clears existing ±-bearing results. See Theory Guide §6.1.')
         est_help = HelpBadge(
-            'Which standard error the program reports for its straight-line and '
-            'multilinear fits.',
+            'Which standard error the program reports for a ± that comes from a fit\'s '
+            'scatter.',
             bullets=[
-                '<b>HC3 (robust)</b> — the default; it never under-reports when point '
-                'precision varies across angles or concentrations.',
-                '<b>Classical OLS</b> — the textbook SE, only to match classical '
-                'software, a published table or a spreadsheet like-for-like; it can '
-                'under-report.',
-                'The choice is global, recorded on each result and written into the '
-                'export, where an OLS ± reads “± from classical OLS, not HC3”. Point '
-                'estimates (Mw, Rg, D, Rh) are unaffected.',
-                'Detail and formulas: Theory-and-Equations-Guide §6.1.',
+                '<b>HC3 (robust)</b>, the default: it does not assume equal noise at every '
+                'point, and on few points its ± reads wide.',
+                '<b>Classical OLS</b>: the textbook ±, right under equal noise. It reads '
+                'narrow where the points at the ends of the range are the noisier ones '
+                '(Theory Guide §6.1).',
+                'The choice is global. Point estimates (Mw, Rg, D, Rh) are unaffected.',
+                'A fit whose every point is an average of repeats takes its ± from them, '
+                'whichever is chosen.',
+                'More: Manual §12.6.',
             ])
         est_row = QtWidgets.QWidget()
         est_lay = QtWidgets.QHBoxLayout(est_row)
@@ -319,11 +396,8 @@ class SettingsModule(QtWidgets.QWidget):
         self.no_unc_sig_figs = QtWidgets.QSpinBox()
         self.no_unc_sig_figs.setRange(1, 4)
         self.no_unc_sig_figs.setToolTip(
-            'Significant figures for every result that has no honest uncertainty. A '
-            'value that HAS a ± is rounded to the place its ± supports, since more '
-            'digits would claim a precision the data lack; only a ± so large it would '
-            'round the value to zero leaves the value at this precision, shown beside '
-            'its ±. See Theory-and-Equations-Guide §6.')
+            'A value with a ± does not use this setting: it is shown to the digit its ± '
+            'supports, unless that would round it to zero. See Theory Guide §6.')
         sig_help = HelpBadge(
             'How many significant figures to show for a result that carries no ±.',
             bullets=[
@@ -333,7 +407,7 @@ class SettingsModule(QtWidgets.QWidget):
                 'the ± would round it to zero: then it takes this precision, beside its ±.',
                 'Default 3. Lowering it gives a more conservative look and drops the '
                 'trailing digits of everything without a ±, R² and qRg included.',
-                'The program never fabricates a ± to show more digits.',
+                'More: Manual §12.8.',
             ])
         sig_row = QtWidgets.QWidget()
         sig_lay = QtWidgets.QHBoxLayout(sig_row)
@@ -347,62 +421,47 @@ class SettingsModule(QtWidgets.QWidget):
         self.theme = QtWidgets.QComboBox()
         self.theme.addItems(['system', 'light', 'dark'])
         self.theme.setToolTip(
-            "'system' follows your OS; 'light'/'dark' override it.")
+            "'system' follows your OS.")
         form.addRow('Theme:', self.theme)
         self.palette = QtWidgets.QComboBox()
         self.palette.addItems(['okabe_ito', 'tab10', 'grayscale'])
         self.palette.setToolTip(
             'Series colors for every plot. "okabe_ito" (default) is a colorblind-safe '
-            'palette; series also vary by marker/linestyle so they stay distinct in '
-            'grayscale and for colorblind readers.')
+            'palette. See Manual §12.9.')
         form.addRow('Plot palette:', self.palette)
         self.plot_match_theme = QtWidgets.QCheckBox('Match plot to app theme (dark)')
         self.plot_match_theme.setToolTip(
-            'When on and the app theme is dark, the on-screen plots use a dark '
-            'background too. Saved/exported images always stay white for clean, '
-            'print-parity figures — this only affects what you see on screen.')
+            'This only affects what you see on screen. Saved/exported images always '
+            'stay white. See Manual §12.9.')
         form.addRow('Plot theme:', self.plot_match_theme)
         self.ui_density = QtWidgets.QComboBox()
         self.ui_density.addItem('Compact', 'compact')
         self.ui_density.addItem('Comfortable', 'comfortable')
         self.ui_density.addItem('Large', 'large')
         self.ui_density.setToolTip(
-            'Application-wide text size / density. "Large" aids readability; "Compact" '
-            'fits more on screen. Applied app-wide and persists across restarts.')
+            'Application-wide text size / density.')
         form.addRow('UI density:', self.ui_density)
         self.show_tooltips = QtWidgets.QCheckBox('Show tooltips on hover')
         self.show_tooltips.setToolTip(
-            'Passive hover tooltips throughout the app. The "?" help buttons still '
+            'The "?" help buttons still '
             'work on click when this is off.')
         form.addRow('Tooltips:', self.show_tooltips)
         self.reopen_last_session = QtWidgets.QCheckBox('Reopen last session on startup')
         self.reopen_last_session.setToolTip(
             'When on, the workspace is kept when you close the program and reopened at '
-            'the next launch; a missing or damaged file starts the program empty. A file '
-            'from a different version cannot be reopened: you are asked at startup '
-            'whether to keep it, with nothing written over it, or let this version '
-            'replace it. Off by default.')
+            'the next launch. Off by default. See Manual §7.4.')
         form.addRow('Session:', self.reopen_last_session)
         self.confirm_run_replaces_pick = QtWidgets.QCheckBox(
             'Ask before a Run replaces a picked value')
         self.confirm_run_replaces_pick.setToolTip(
-            'An explicit Run replaces a value you picked in Cross-Sample, and the '
-            'run always reports the replacement afterwards.')
+            'The Run always reports a replacement afterwards.')
         confirm_help = HelpBadge(
-            'Whether pressing Run asks before replacing a value you explicitly '
-            'picked in Cross-Sample.',
+            'Whether Run asks before replacing a value you picked in Cross-Sample.',
             bullets=[
-                'A <b>picked</b> value is replaced by the two runs that write '
-                'sample values — a Zimm/Berry run (picked Rg/Mw/A₂) and replicate '
-                'averaging (picked Rh); pressing Run is a deliberate act. Other '
-                'runs, and every passive refresh, leave picks alone.',
-                '<b>Off</b> (default) — the run proceeds, and its summary / status '
-                'line reports what it replaced. That report always appears; it is '
-                'not part of this setting.',
-                '<b>On</b> — a confirm names the picked value(s) first; Cancel '
-                'keeps the pick and runs nothing.',
-                'Hand-entered values are never replaced by any run, with or '
-                'without this setting.',
+                '<b>Off</b> (default) — the Run proceeds and reports what it replaced.',
+                '<b>On</b> — a confirm names the picked value(s) first. Cancel keeps '
+                'the pick and runs nothing.',
+                'More: Manual §12.9.',
             ])
         confirm_row = QtWidgets.QWidget()
         confirm_lay = QtWidgets.QHBoxLayout(confirm_row)
@@ -412,9 +471,9 @@ class SettingsModule(QtWidgets.QWidget):
         confirm_lay.addStretch(1)
         form.addRow('Runs:', confirm_row)
 
-        # The form scrolls and Update / Restore defaults are pinned under it, so the
-        # form's length can never carry them out of view (the pinned primary action of
-        # the GUI style guide's §3 column template).
+        # The form scrolls and Update / Discard / Restore defaults are pinned under it, so the
+        # form's length can never carry them out of view (the control column's pinned
+        # primary action).
         form_scroll = QtWidgets.QScrollArea()
         form_scroll.setWidgetResizable(True)
         form_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -425,19 +484,29 @@ class SettingsModule(QtWidgets.QWidget):
 
         btns = QtWidgets.QHBoxLayout()
         apply_btn = QtWidgets.QPushButton('Update')
+        apply_btn.setToolTip('Apply the edited settings. An edited field stays tinted '
+                             'until you do.')
         apply_btn.clicked.connect(self._apply)
+        self.discard_button = QtWidgets.QPushButton('Discard')
+        self.discard_button.setToolTip('Discard every edit not yet applied with Update, '
+                                       'back to the applied settings.')
+        self.discard_button.clicked.connect(self._discard)
         reset_btn = QtWidgets.QPushButton('Restore defaults')
+        reset_btn.setToolTip('Put every setting back to its default and apply it at '
+                             'once.')
         reset_btn.clicked.connect(self._restore)
         btns.addWidget(apply_btn)
+        btns.addWidget(self.discard_button)
         btns.addWidget(reset_btn)
-        btns.addStretch(1)
+        self.pending = ThemedLabel('', role='pending')
+        btns.addWidget(self.pending, 1)
         outer.addLayout(btns)
 
     @staticmethod
     def _header(text: str) -> QtWidgets.QLabel:
         # ThemedLabel so the header follows the theme (a plain stylesheet without a
         # `color` froze to the build-time palette → unreadable light-gray on the light
-        # theme). Title Case + bold; no all-caps (casing per style guide §9).
+        # theme). Title Case + bold; no all-caps.
         return ThemedLabel(text, role='header', bold=True, extra='margin-top:8px;')
 
     # ----------------------------------------------------------- transfer ---
@@ -454,9 +523,11 @@ class SettingsModule(QtWidgets.QWidget):
         # setting to whatever the widget rounded it to.
         self._loaded_cumulant_cutoff = float(s.cumulant_fit_cutoff)
         self.cumulant_cutoff.setValue(s.cumulant_fit_cutoff)
+        _seed_combo(self.rate_line, s.dls_rate_line, use_data=True)
         _seed_combo(self.bh_dat_baseline, s.brookhaven_dat_baseline, use_data=True)
         _seed_combo(self.geometry, s.standard_geometry, use_data=False)
         self.qrg_max.setValue(s.guinier_qrg_max)
+        _seed_combo(self.shape_noise_choice, s.shape_fit_noise_choice, use_data=True)
         # use_data: the picker puts the canonical name on itemData and treats the label
         # as cosmetic, and its section headers carry no data — so matching on data can
         # never land on one. find: the same caseless rule the Data tab and the Explorer
@@ -514,9 +585,11 @@ class SettingsModule(QtWidgets.QWidget):
             cumulant_weighting=self.cumulant_weighting.currentData(),
             skip_initial_channels=self.skip_channels.value(),
             cumulant_fit_cutoff=self._cumulant_cutoff_value(),
+            dls_rate_line=self.rate_line.currentData(),
             brookhaven_dat_baseline=self.bh_dat_baseline.currentData(),
             standard_geometry=self.geometry.currentText(),
             guinier_qrg_max=self.qrg_max.value(),
+            shape_fit_noise_choice=self.shape_noise_choice.currentData(),
             # `or ''` because the field is typed `str`: currentData() is None on a blank
             # or header row, and writing None into a str field puts a value in
             # settings.json that no reader is prepared for.
@@ -548,8 +621,10 @@ class SettingsModule(QtWidgets.QWidget):
         `force` is set: `_restore` forces it, because the shell's reseed of the DLS
         per-run controls rides the `applied` signal and those controls are not part of
         the compared `SettingsState` — equality of the object is not equality of the
-        effect (owner-ruled 2026-08-28; the constraint's home is CLAUDE.md's locked
-        decision "Settings seed, never override").
+        effect, so a restored state reseeds them all. An Apply reseeds only the controls
+        whose own field it moved (`applied` carries the names), so a per-run value the
+        user typed outlives an Update of an unrelated setting ("Settings seed, never
+        override", CLAUDE.md's locked decision).
 
         `force` is KEYWORD-ONLY on purpose: this method is a slot on the Update
         button's `clicked(bool checked)`, and a positional first parameter takes that
@@ -576,7 +651,9 @@ class SettingsModule(QtWidgets.QWidget):
             # re-seed and every-tab redraw). Same shape as Controller.is_dirty(): the
             # collected state against the applied one. A fresh state's first Apply
             # still goes through: its `plot_units` is `{}` until _collect fills the
-            # eight axis units, a real change to persist once.
+            # eight axis units, a real change to persist once. What the form shows is
+            # the applied state, whatever was typed to reach it.
+            self._mark_applied()
             return True
         # Two independent switches (cumulant method, SE estimator) each make some
         # existing results stale and offer a clear-and-warn. Collect BOTH confirmations
@@ -604,12 +681,12 @@ class SettingsModule(QtWidgets.QWidget):
         # The ORDER is asked about in the same prompt but clears less: only the results
         # that fit at the Settings order, never the Correlogram tab's own fits, which ran
         # at its order box. One controller enumeration per scope, so the count asked about
-        # is the set cleared (owner-ruled 2026-09-23; the scopes' home is
+        # is the set cleared, and nothing outside it (the scopes' home is
         # `Controller.clear_cumulant_dependent_results`).
         order_changed = new.cumulant_order != old.cumulant_order
         order_only = order_changed and not cumulant_input_changed
         # The SKIPPED CHANNELS feed every DLS fit, so their scope is every DLS-derived
-        # result (owner-ruled 2026-09-23; its home is
+        # result, and the confirm clears exactly that scope (its home is
         # `Controller.clear_skip_dependent_results`). It contains the method and order
         # scopes, so a skip change beside another cumulant input still asks once.
         skip_changed = new.skip_initial_channels != old.skip_initial_channels
@@ -648,8 +725,8 @@ class SettingsModule(QtWidgets.QWidget):
                                    f'{new.cumulant_order})')
                 kept = 'Distributions, SLS, and any hand-entered Rh are kept.'
                 if skip_changed:
-                    scope = (f"will clear {n} existing DLS result(s) (every "
-                             f"per-measurement fit, Γ vs q², D vs c, DDLS, the Mode Map "
+                    scope = (f"will clear {n} existing DLS result(s) (every run's "
+                             f"own fit, Γ vs q², D vs c, DDLS, the Mode Map "
                              f"with its mode-family fits, and replicate averages)"
                              f"{picked_clause}")
                     kept = ('Recorded mode sets and their results, the mode families you '
@@ -658,7 +735,7 @@ class SettingsModule(QtWidgets.QWidget):
                 elif order_only:
                     scope = (f"will clear {n} existing result(s) fitted at the Settings "
                              f"order (Γ vs q², D vs c, DDLS and replicate averages, "
-                             f"including an average run with the Correlogram tab’s order "
+                             f"including an average taken with the Correlogram tab’s order "
                              f"copied in){picked_clause}. The Correlogram tab’s own "
                              f"cumulant fits ran at its own order and are kept")
                 else:
@@ -712,8 +789,12 @@ class SettingsModule(QtWidgets.QWidget):
             self.controller.clear_cumulant_dependent_results(order_only=order_only)
         if clear_se:
             self.controller.clear_se_dependent_results()
+        moved = None if force else frozenset(
+            f.name for f in dataclasses.fields(new)
+            if getattr(new, f.name) != getattr(old, f.name))
         self.controller.apply_settings(new)               # persists to settings.json
-        self.applied.emit()
+        self.applied.emit(moved)
+        self._mark_applied()
         return True
 
     def _revert_dropdowns(self, old: SettingsState) -> None:
@@ -748,3 +829,4 @@ class SettingsModule(QtWidgets.QWidget):
         # left displaying defaults that were never applied.
         if not self._apply(force=True):      # force: the reseed rides `applied`
             self._load_from(self.controller.settings)
+            self._mark_applied()

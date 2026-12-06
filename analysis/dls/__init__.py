@@ -5,25 +5,26 @@ analysis/dls
 Dynamic light scattering (DLS) correlation-function analysis.
 
 This package recovers particle dynamics from a measured intensity autocorrelation
-function g2(tau) - 1. It provides six analysis methods in two families:
+function g2(tau) - 1. It provides seven analysis methods in two families:
 
   Parametric models (fit a fixed functional form):
-    - fit_cumulants            cumulant expansion, orders 1-4 (linear or nonlinear)
+    - fit_cumulants            cumulant expansion, orders 1-4 (linear, the default,
+                               or nonlinear)
     - fit_single_exponential   single decay mode
     - fit_double_exponential   two discrete decay modes
     - fit_kww                  Kohlrausch-Williams-Watts (stretched exponential)
 
   Distribution methods (recover a full decay-rate distribution):
     - fit_nnls                 non-negative least squares (no smoothing)
-    - fit_contin               regularized (smoothed) inversion, L-curve alpha
+    - fit_contin               regularized (smoothed) inversion; alpha by robust GCV
+                               (the default), the L-curve corner or the F-test
     - fit_lognormal            single-mode lognormal (parametric distribution)
 
 Shared front-end: multi-angle Gamma/q^2, concentration extrapolation, replicate
 averaging.
 
-Package layout (a split of the former single dls.py module; the public
-API and import surface are unchanged -- everything below is re-exported here, so
-`from analysis.dls import fit_cumulants` keeps working):
+Package layout (everything public is re-exported here, so
+`from analysis.dls import fit_cumulants` works):
 
     _common.py        shared helpers (q, viscosity, tau-window, rh-convert, rms,
                       distribution baseline/beta/grid)
@@ -35,6 +36,9 @@ API and import surface are unchanged -- everything below is re-exported here, so
     replicate.py      true-replicate correlogram averaging
     modes.py          mode-resolved dynamics: per-run mode extraction (the mode
                       map), per-family Gamma-q^2 fits, fast/slow amplitude report
+    channel_noise.py  the per-channel noise models the fits weight their residuals
+                      by, and the per-channel sample-time rule (private names, not
+                      re-exported; the synthetic generator draws from them too)
 
 Formulation and conventions
 ---------------------------
@@ -45,12 +49,14 @@ the Siegert relation:
 
     g2(tau) - 1 = beta |g1(tau)|^2
 
-where beta is the coherence factor (intercept). The PARAMETRIC fits (cumulants,
-single/double/KWW exponentials) fit g2(tau) - 1 directly (beta floating), rather
-than linearizing to g1 by taking a square root, because the noise lives on g2 - 1
-and a naive square-root transform distorts that noise and fails where g2 - 1 dips
-negative in the baseline. The DISTRIBUTION methods (NNLS/CONTIN/lognormal) DO invert
-the field ACF g1 -- the accepted-standard Laplace inversion -- but recover it with a
+where beta is the coherence factor (intercept). The single/double/KWW exponential fits
+and the nonlinear cumulant fit g2(tau) - 1 directly (beta floating), rather than
+linearizing to g1 by taking a square root, because the noise lives on g2 - 1 and a
+naive square-root transform distorts that noise and fails where g2 - 1 dips negative
+in the baseline. The linear cumulant, `fit_cumulants`' default method, instead fits
+ln(g2 - 1) over the high-amplitude retained range, as the cumulant relation below
+writes it. The DISTRIBUTION methods (NNLS/CONTIN/lognormal) DO invert
+the field ACF g1 -- a Laplace inversion of g1 as a superposition of exponentials -- but recover it with a
 SIGN-PRESERVING square root (so the baseline noise stays zero-mean, not rectified
 into a pedestal) and statistically WEIGHTED residuals; see analysis/dls/distributions.py.
 
@@ -67,8 +73,8 @@ in this convention is:
     ln(g2 - 1) = ln(beta) - 2 Gamma tau + mu2 tau^2 - (mu3 / 3) tau^3 + ...
 
 so a weighted polynomial fit of ln(g2 - 1) versus tau yields beta, Gamma, and the
-moments directly. PDI = mu2 / Gamma^2; the cumulant expansion is considered
-reliable only for PDI <= 0.3.
+moments directly. PDI = mu2 / Gamma^2; the program treats the cumulant expansion as
+reliable only for PDI <= 0.3, its own rule (see CUMULANT_PDI_VALIDITY_LIMIT).
 
 References (in project knowledge)
 ---------------------------------
@@ -96,10 +102,13 @@ from analysis.dls._common import (
     apply_tau_window,
     d_from_gamma,
     baseline_over_window,
-    DIFFUSIVE_INTERCEPT_REL_MAX,
-    DIFFUSIVE_R2_MIN,
     MIN_DECAY_COMPLETENESS,
+    FREE_LINE_FIELDS,
+    FREE_LINE_VALUES,
+    PooledViscosity,
+    pooled_stokes_einstein_inputs,
 )
+from core.data_models import RATE_LINES
 from analysis.dls.cumulants import (
     CUMULANT_MIN_RH_NM,
     CUMULANT_MAX_RH_NM,
@@ -117,6 +126,7 @@ from analysis.dls.exponentials import (
     fit_single_exponential,
 )
 from analysis.dls.distributions import (
+    DEFAULT_AMPLITUDE_FLOOR,
     ContinResult,
     DistributionPeak,
     DistributionResult,
@@ -146,12 +156,15 @@ from analysis.dls.angular import (
 )
 from analysis.dls.replicate import (
     AveragedCorrelogramResult,
+    AveragedParameter,
+    AveragedPeakPosition,
     ReplicateIdentityReport,
+    average_distribution_peaks,
+    average_fit_parameters,
     average_replicate_correlograms,
     check_replicate_identity,
 )
 from analysis.dls.modes import (
-    DEFAULT_AMPLITUDE_FLOOR,
     MODE_SOURCES,
     AmplitudeRatioResult,
     ModeExtraction,
@@ -171,11 +184,14 @@ __all__ = [
     'CUMULANT_MIN_RH_NM',
     'CUMULANT_MAX_RH_NM',
     'CUMULANT_PDI_VALIDITY_LIMIT',
-    'DIFFUSIVE_R2_MIN',
-    'DIFFUSIVE_INTERCEPT_REL_MAX',
     'MIN_DECAY_COMPLETENESS',
+    'RATE_LINES',
+    'FREE_LINE_FIELDS',
+    'FREE_LINE_VALUES',
     # shared helpers
     'baseline_over_window',
+    'PooledViscosity',
+    'pooled_stokes_einstein_inputs',
     # cumulants
     'CumulantResult',
     'fit_cumulants',
@@ -215,7 +231,11 @@ __all__ = [
     'fit_point',
     # replicate averaging
     'AveragedCorrelogramResult',
+    'AveragedParameter',
+    'AveragedPeakPosition',
     'ReplicateIdentityReport',
+    'average_distribution_peaks',
+    'average_fit_parameters',
     'average_replicate_correlograms',
     'check_replicate_identity',
     # mode-resolved dynamics (the mode map)
@@ -234,8 +254,9 @@ __all__ = [
     'amplitude_vs_q',
     # the delay-window helper used by the headless DLS validators
     'apply_tau_window',
-    # D = Gamma/q^2 with its guards -- re-exported so the CONTROLLER's per-point vetting
-    # table computes it the same way the engines do, instead of keeping an inline copy
-    # that disagreed with the fit about which points are usable.
+    # D = Gamma/q^2 with its guards (signed for any finite Gamma; NaN for a non-finite
+    # Gamma, a q outside the representable range, or a quotient that over- or underflows)
+    # -- public so the controller's per-point vetting table computes D with those guards
+    # rather than an inline division.
     'd_from_gamma',
 ]

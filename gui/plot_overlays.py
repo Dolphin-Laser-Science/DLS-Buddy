@@ -1,4 +1,4 @@
-"""Shared GUI plot-overlay helpers (code-review D5).
+"""Shared GUI plot-overlay helpers.
 
 Excluded/masked-point markers and their legend re-issue are GUI-owned overlays —
 drawn on top of the analysis figure, never baked into the clean figures the

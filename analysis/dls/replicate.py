@@ -9,15 +9,17 @@ denoised correlogram by a plain channel-by-channel arithmetic mean of g2(tau) - 
 The per-channel spread is reported for completeness. A correlogram's lag channels are
 correlated (Schaetzel 1990), so a defensible size UNCERTAINTY does NOT come from one
 averaged curve's lag channels: it comes from the spread of the per-replicate FITTED
-results, the repeat-measurement route of ISO 22412, handled separately by the
-controller's derived-results averaging (analysis/uncertainty.replicate_mean_se).
+results, the repeat-measurement route of ISO 22412. Its statistics live here too: the
+derived-results averaging fits each replicate and averages the fitted parameters
+(`average_fit_parameters`) or a distribution method's peaks by size rank
+(`average_distribution_peaks`), both through analysis/uncertainty.replicate_mean_se.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -26,6 +28,9 @@ from core.data_models import (
     casefold_identity_name,
 )
 from analysis.dls._common import _measurement_q_m
+from analysis.dls.distributions import one_node_resolution_log_step
+from analysis import uncertainty as unc
+from analysis.uncertainty import ReplicateStats
 
 
 @dataclass(frozen=True)
@@ -47,7 +52,7 @@ class AveragedCorrelogramResult:
     """The channel-by-channel mean of several replicate correlograms.
 
     A "true replicate set" is the same sample re-measured back-to-back on the
-    same instrument at the same settings (e.g. the ALV 10-run set), so every run
+    same instrument at the same settings (e.g. the SMALS 10-run latex set), so every run
     lands on the IDENTICAL lag-time grid. Averaging then is a plain element-wise
     mean of g2(tau) - 1, which denoises the curve without distorting it.
 
@@ -87,18 +92,16 @@ def check_replicate_identity(
     averaging paths: correlogram averaging (below) and the controller's
     derived-results averaging. (The DDLS fit settles its own identity question
     once, across every bucket, with the same shared sample_key comparison -- see
-    run_ddls.) Two copies of an identity check is how the next field goes missing
-    from one of them -- concentration and mw_fraction were missing from the only
-    copy for the whole of the platform's life.
+    run_ddls.) One check, so a field cannot go missing from one copy of it.
 
-    The REFUSAL is kept by decision (combination doctrine rule 1's backstop,
-    core/data_models.py; owner-ruled 2026-08-13, confirming 2026-08-08): a mean
+    The REFUSAL is deliberate (combination doctrine rule 1's backstop,
+    core/data_models.py; it refuses a category error): a mean
     over non-replicates describes no real condition, and the replicate +/- is the
     platform's only honest single-sample dynamic SE precisely BECAUSE the inputs
-    are true repeats (invariant 8 / ISO 22412). The known false-refusal surface
-    was engineered away (temperature and the three uncompared fields below), and
-    the "user knows better" cases have data-side remedies -- correct the metadata,
-    which the user owns -- that beat an override.
+    are true repeats (invariant 8 / ISO 22412). The fields with a per-run drift or a
+    tolerance that cannot be sized (temperature and the three uncompared fields
+    below) are not refused, and the "user knows better" cases have data-side
+    remedies -- correct the metadata, which the user owns -- that beat an override.
 
     SEVEN fields must agree: polymer, solvent, angle, wavelength, concentration,
     mw_fraction, analyzer_geometry. Each is a name, a category, an instrument
@@ -107,10 +110,9 @@ def check_replicate_identity(
 
     TEMPERATURE is RECORDED, never refused. It is the one identity field with a
     per-run drift mechanism: the bath readback drifts about 0.01 K between runs of
-    one sample, and any bucket edge splits such a set (a 0.1 C bucket refused a
-    real 135 deg triple 0.01 K apart while two triples of the same sample at the
-    same spread passed). The constraint and its home: combination doctrine rule 2
-    (core/data_models.py), under CLAUDE.md invariant 4's flag-not-refuse
+    one sample, and any bucket edge splits such a set, refusing one triple while
+    passing another of the same spread. The constraint and its home: combination
+    doctrine rule 2 (core/data_models.py), under invariant 4's flag-not-refuse
     principle. The returned report carries every run's committed temperature and
     their span, unrounded, so no bucket edge survives into the disclosure. The
     callers record it as provenance (the correlogram average on every set, a zero
@@ -120,9 +122,8 @@ def check_replicate_identity(
 
     THREE physical fields are deliberately NOT compared: ``viscosity_Pa_s``,
     ``solvent_refractive_index`` and ``solute_refractive_index``. The reason is the
-    same for all three and it is worth stating plainly, because two earlier attempts
-    got it wrong in opposite directions (rtol=1e-6 refused real replicate sets; a
-    1e-2 tolerance was mis-sized against water and would have refused reline and
+    same for all three, and no tolerance on them has a right size (a tight one, 1e-6,
+    refuses real replicate sets; one sized against water, 1e-2, refuses reline and
     glycerol repeats):
 
         The program cannot validate that a solvent property matches the solvent it
@@ -130,9 +131,9 @@ def check_replicate_identity(
         not two files are averaged, and two consistently-mislabelled files yield a
         wrong size with every check green. Comparing these fields does not detect
         bad input -- it detects DISAGREEMENT between inputs, which is a coincidence
-        (one good file, one bad) rather than the failure mode. Owner decision,
-        2026-08-08: a check that only fires on that coincidence does not earn a
-        tolerance constant.
+        (one good file, one bad) rather than the failure mode. A check that only
+        fires on that coincidence does not earn a tolerance constant, so none is
+        applied.
 
     So an averaged measurement inherits the FIRST replicate's viscosity and both
     refractive indices. Consequences, recorded rather than implied: viscosity and
@@ -179,7 +180,7 @@ def check_replicate_identity(
         return casefold_identity_name(s or '')
 
     # start=2: measurements[1] is the SECOND run the user selected, so a 1-based
-    # label for it is 2. start=1 named every mismatch one position low.
+    # label for it is 2.
     for i, m in enumerate(measurements[1:], start=2):
         if _norm(m.polymer_name) != _norm(first.polymer_name):
             raise ValueError(
@@ -318,9 +319,9 @@ def average_replicate_correlograms(
             raise ValueError(
                 f"Replicate {i} has {m.delay_times_s.size} lag channels but the "
                 f"first has {grid.size}. Correlogram averaging requires identical "
-                f"lag grids (true replicates from one instrument/setting). Use "
+                f"delay times (true replicates from one instrument/setting). Use "
                 f"'average derived results' instead to average fits across runs "
-                f"with differing grids."
+                f"whose delay times differ."
             )
         # A tiny grid-scaled atol (not 0): a pure-relative compare demands an EXACT
         # match on a leading tau=0 channel (rtol*0 == 0), so sub-ns float drift there
@@ -329,10 +330,10 @@ def average_replicate_correlograms(
         grid_atol = 1e-9 * float(np.max(np.abs(grid))) if grid.size else 0.0
         if not np.allclose(m.delay_times_s, grid, rtol=rtol, atol=grid_atol):
             raise ValueError(
-                f"Replicate {i}'s lag-time grid differs from the first. "
-                f"Correlogram averaging requires identical lag grids; these are "
+                f"Replicate {i}'s delay times differ from the first. "
+                f"Correlogram averaging requires identical delay times; these are "
                 f"not the same measurement settings. Use 'average derived "
-                f"results' to average fits across runs with differing grids."
+                f"results' to average fits across runs whose delay times differ."
             )
 
     # 2) Matching identity / optics / concentration / fraction; temperature recorded.
@@ -360,3 +361,143 @@ def average_replicate_correlograms(
         n_replicates=n, q_m_inv=_measurement_q_m(first), identity=identity,
         run_amplitudes=run_amplitudes,
     )
+
+
+# ---------------------------------------------------------------------------
+# The replicate statistics of the derived-results averaging
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AveragedParameter:
+    """One fitted parameter averaged over the replicate fits that reached the mean
+    (`average_fit_parameters`).
+
+    `stats` is the replicate statistic over every value (`replicate_mean_se`: the mean,
+    the sample SD and SD/sqrt(N), GUM 4.2.3, Eq. 5). `n_on_bound` counts the fits whose
+    value is the bound the fit imposes rather than a measurement; where it is nonzero
+    the spread is a spread over bounds, which measures no reproducibility, so `sd` and
+    `sem` are None while the mean stays (a computed value is reported, invariant 4)."""
+    name: str
+    stats: ReplicateStats
+    n_on_bound: int = 0
+
+    @property
+    def mean(self) -> float:
+        return self.stats.mean
+
+    @property
+    def n(self) -> int:
+        return self.stats.n
+
+    @property
+    def sd(self) -> Optional[float]:
+        return None if self.n_on_bound else self.stats.sd
+
+    @property
+    def sem(self) -> Optional[float]:
+        return None if self.n_on_bound else self.stats.sem
+
+    @property
+    def sem_absent(self) -> str:
+        """Why `sem` is None, a key of `core.notes.NO_PM_REASONS` ('' where it is reported):
+        'on_bound' where a fit's value rests on a bound, else the replicates' own reason."""
+        return 'on_bound' if self.n_on_bound else self.stats.sem_absent
+
+
+def average_fit_parameters(values: Mapping[str, Sequence[float]], *,
+                           on_bound: Optional[Mapping[str, int]] = None
+                           ) -> Tuple[AveragedParameter, ...]:
+    """Each fitted parameter's replicate mean +/- SD/sqrt(N), in the order of `values`.
+
+    The repeat-measurement route ISO 22412 states precision by (Sec. 10.1, printed
+    p. 13, and Sec. 10.3, printed p. 14: the standard deviation of repeats), with GUM
+    4.2.3's estimator of the mean's standard error. `values` maps each parameter's
+    display name to the values the replicate fits returned for it, one per fit that
+    reached the mean; the caller drops a fit from every list at once, so the lists are
+    parallel. `on_bound` maps a name to how many of those fits returned the bound the fit
+    imposes for that parameter rather than a measurement; such a row reports its mean
+    without a +/- (`AveragedParameter`).
+
+    Inputs not prescribed by the source: the withhold of a row whose value is its bound in
+    any fit (a value that is the bound is no measurement, so a spread over it is no
+    reproducibility), and which fits reach the mean, which the caller decides."""
+    counts = on_bound or {}
+    return tuple(AveragedParameter(name=name, stats=unc.replicate_mean_se(vals),
+                                   n_on_bound=int(counts.get(name, 0)))
+                 for name, vals in values.items())
+
+
+@dataclass(frozen=True)
+class AveragedPeakPosition:
+    """One size rank of a distribution replicate average (`average_distribution_peaks`).
+
+    `position` is 1-based: the k-th smallest-Rh peak of each replicate that lined up at
+    least k peaks; `replicates` are those replicates' indices, in the caller's order.
+    `stats` is the replicate statistic of the peaks' positions, carrying the grid's
+    resolution term when every averaged peak is a quantized reading
+    (`replicate_mean_se`'s `resolution`). `weight_mean` is the mean of the peaks'
+    intensity-weight fractions."""
+    position: int
+    replicates: Tuple[int, ...]
+    stats: ReplicateStats
+    weight_mean: float
+
+    @property
+    def n_resolved(self) -> int:
+        return len(self.replicates)
+
+
+def average_distribution_peaks(peaks: Sequence[Sequence], distributions: Sequence
+                               ) -> Tuple[AveragedPeakPosition, ...]:
+    """Average a distribution method's peaks across replicates, positionally.
+
+    `peaks` holds each replicate's lined-up peaks in Rh-ascending order, `distributions`
+    the distribution each list was resolved from, in the same order. Position k averages
+    the k-th-smallest-Rh peak over every replicate that has at least k: mean +/-
+    SD/sqrt(N) of each peak's POSITION, its lobe's geometric mean
+    (`DistributionPeak.mean_rh_nm`), never the node with the most weight, which is
+    quantized to the Rh grid. Where every averaged peak carries its weight on one interior
+    node, the position IS a node, and the +/- carries the grid's resolution in quadrature
+    (`replicate_mean_se`'s `resolution`, `one_node_resolution_log_step`); a one-node peak
+    on the grid's first or last node gets no term, its true position possibly beyond the
+    grid.
+
+    Inputs not prescribed by the source: the alignment by size rank, the peak's position
+    taken as its lobe's geometric mean, the all-or-none gate on the resolution term (every
+    averaged peak a one-node interior reading), the reading's cell taken centered on it in
+    ln Rh, the grid's variable, so its width in nm is 2 R sinh(h/2), and the largest grid
+    step taken over the replicates; the grid's equal steps in ln Rh are this program's grid.
+    Cited: z = ln Gamma, the variable of the inversion's grid (Provencher 1992 Eq. 4, printed
+    p. 96), equal steps in it being equal steps in ln Rh since Gamma is proportional to 1/Rh
+    at fixed q, T and viscosity; a reading standing for any value within half a step of it
+    (GUM F.2.2.1, printed p. 64)."""
+    counts = [len(p) for p in peaks]
+    max_k = max(counts) if counts else 0
+    out = []
+    for k in range(max_k):
+        idx = tuple(i for i, p in enumerate(peaks) if len(p) > k)
+        at_k = [(peaks[i][k], distributions[i]) for i in idx]
+        rhs = [pk.mean_rh_nm for pk, _d in at_k]
+        wts = [pk.weight_fraction for pk, _d in at_k]
+        # The grid's resolution enters only when EVERY averaged peak is a quantized
+        # reading, one weighted node inside the grid: a mixed set has spread and a
+        # multi-node mean is continuous, so either would double-count it. The replicates
+        # share one grid by construction (one set of fit inputs); the largest step is
+        # taken so that a grid that differed could only widen the ±.
+        steps = [one_node_resolution_log_step(d, pk) for pk, d in at_k]
+        resolution = None
+        if steps and all(h is not None for h in steps):
+            finite = [r for r in rhs if math.isfinite(r)]
+            if finite:
+                # The reading's cell is centered on it in ln Rh, the grid's variable, from
+                # R e^(-h/2) to R e^(h/2), so its width in nm is 2 R sinh(h/2), formed with
+                # no cancellation at a fine grid's small h. The program's own form: within
+                # 0.2 % of the RMS error of a reading off that cell for a step h up to
+                # 0.77, a 10-point grid over 1-1000 nm (Theory-and-Equations-Guide §6.4).
+                h = max(steps)
+                resolution = float(np.mean(finite)) * (2.0 * math.sinh(0.5 * h))
+        stats = unc.replicate_mean_se(rhs, resolution=resolution)
+        out.append(AveragedPeakPosition(
+            position=k + 1, replicates=idx, stats=stats,
+            weight_mean=float(np.mean(wts)) if wts else float('nan')))
+    return tuple(out)

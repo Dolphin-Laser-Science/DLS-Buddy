@@ -11,6 +11,201 @@ window title.
 
 ---
 
+## 1.23.0 — Form-factor fits, how values and their ± are shown, and fits in the background (2026-12-05)
+
+> **Important.** Sessions saved by earlier versions no longer open. The program refuses them
+> with a message, and **Show Details…** lists what the session held, so you can load its source
+> files again and re-enter your values. Nothing is converted.
+>
+> Some results change from v1.22.0, so re-run an analysis rather than compare it with an old
+> one. The main shifts are CONTIN's F-test, a 660 nm toluene calibration (by 0.5 %), the
+> ellipsoid and core–shell ranges, and the count-rate histogram's χ²<sub>ν</sub>.
+>
+> A viscosity or dn/dc stated in an instrument file is no longer applied automatically. Adopt it
+> with **From…** on the Data tab, then press **Update**.
+
+### Data
+
+- **The Data tab is organized around the sample.** A panel at the top holds the sample's own
+  properties: identity, name, viscosity, dn/dc, refractive indices, chain type and solvent blank.
+  Two grids below list each DLS run and SLS series with its own values. A panel edit applies to
+  every sample selected in the sidebar. **Undo** is now **Discard**, and **Reset** is now
+  **Clear all**.
+- **Every value shows where it came from.** A small mark tells a value from a file, the solvent
+  library, a pick, the Synthetic Generator, a computed result or a replicate average, and a
+  legend under the grids explains them.
+- **All runs in a sample share its properties**, including runs loaded later, replicate averages
+  and derived static points. Before, a Zimm set with dn/dc entered on only some series could give
+  a wrong *R*<sub>g</sub>.
+- **Values stated in instrument files are offered, not applied.** A file's viscosity or dn/dc
+  appears as a suggestion. Adopt it with **From…**, or type your own.
+- **The solvent library supplies the viscosity and refractive index** for every solvent it
+  carries, now including those under **Estimated properties**, at each run's temperature and the
+  sample's wavelength. Values outside the library's range are marked "(extrapolated)". The
+  library's value also replaces a rounded refractive index from an instrument file. To use your
+  own values, name your solvent through **Other…**.
+- **A sample has one wavelength.** Files measured at two wavelengths load as two samples, which
+  you can pair on Cross-Sample.
+- **Samples change only when you change them.** A later load joins an existing sample only when
+  its files state the full identity: polymer, solvent, temperature and wavelength. Otherwise use
+  **Merge into…**. Editing a sample's identity renames it and keeps its fits, unless the new
+  identity matches another sample's, in which case the two merge after asking. **Return to
+  auto-grouping** is gone.
+- **The program asks before changing a series' solvent blank** on a move, merge or update, and it
+  keeps a blank you paired by hand. The **Multiple solvent blanks** box is gone.
+- **Runs with similar names carry ID numbers** (`#7`), so notes and lists stay unambiguous.
+- **Loading is more forgiving.** A locked file is reported as unreadable rather than
+  unrecognized, Brookhaven sample names with commas load correctly, the generic loaders accept
+  Excel's "CSV UTF-8", and a correlogram with empty channels is reported at load.
+
+### DLS
+
+- **CONTIN's F-test counts degrees of freedom as Provencher (1982) does.** On most data it now
+  picks a smaller α, so distributions are less smooth and can show a different number of peaks.
+  Robust GCV, the L-curve and NNLS are unchanged.
+- **Small distribution peaks are shown, not hidden.** A peak below the new **Amplitude floor**
+  (2 % by default) is marked and is never chosen for you as the sample's *R*<sub>h</sub>.
+- **Touching peaks share the point between them**, where the right-hand peak used to take it
+  whole, and a peak you picked on Cross-Sample stays picked when a new small peak appears.
+- **A baseline region you place now counts in the decay check.** Place it on a flat part of the
+  tail.
+- **Fewer blank results.** Several fits that used to return nothing now report a flagged value
+  or say what they fell back to, including a nonlinear cumulant below the size floor, a linear
+  cumulant with a non-positive decay rate, and a fit on a delay axis that starts at zero.
+- **VH runs are treated as depolarized, not as sizes.** Their *R*<sub>h</sub> and D are labeled
+  "depolarized (VH)", and they are neither checked against the size range nor stored as the
+  sample's *R*<sub>h</sub>.
+- **Γ vs q², the Mode Map and the DDLS VV line can be fitted through the origin or with a free
+  intercept**, chosen with the new **Line** switch and seeded from Settings. The results show the
+  intercept with its ±. The old "diffusive" verdict is gone, since its tolerances had no
+  published source.
+- **Results from one angle or one concentration are labeled apparent**, including D vs c's
+  *D*<sub>0</sub>, *R*<sub>h,0</sub> and *k*<sub>D</sub>, and the DDLS values.
+- **Pooled lines count angles, not runs**, and withhold their ± when their inputs overlap.
+- **DDLS reads *D*<sub>r</sub> from a line through the VH rates.** The old per-angle difference
+  read low when part of the VV signal rotates. A run that cannot be built, or an unticked angle,
+  no longer stops the fit.
+- **Replicate averaging** says when a KWW stretch rests on its bound, lists its caveats as notes
+  and refuses a selection that spans two samples.
+- **On the Mode Map**, renaming a family keeps its Cross-Sample pick.
+- **The delay window's ends apply only when you set them.** An end you leave unset uses each
+  run's own range.
+- **Exports say more about each fit.** The DLS Summary adds the *R*<sub>h</sub> each sample
+  holds and the fit inputs, and its **Measurement** column is now **Run**. The cumulant,
+  distribution and DDLS exports name the weighting and inputs each fit used.
+
+### SLS
+
+- **Repeat SLS series can be averaged into one run.** Select them, right-click and choose
+  **Average SLS series → new run**. A fit on averaged points takes its ± from the spread of the
+  repeats.
+- **Each repeat has its own tick in the Data Mask**, so you can leave a bad repeat out without
+  removing it.
+- **A series without a concentration can still be fitted** with Debye, Guinier, the single-angle
+  fit and the form-factor fits. Its sizes are unaffected, and its *M*<sub>w</sub> is flagged as
+  being on an arbitrary scale.
+- **Matching angles and concentrations are treated as one.** A Zimm grid no longer doubles its
+  angles when runs differ slightly in temperature, and a typed concentration that matches the
+  file's counts as the same concentration.
+- **A Zimm or Berry intercept at or below zero gives a flagged *M*<sub>w</sub>** instead of a
+  blank. Such a value never replaces another fit's and is left out of the values built from it.
+  A Berry value can look plausible, so read its warning.
+- **Tooltips say what a ± leaves out**, such as the shared solvent reading in a fit over several
+  concentrations.
+- **Smaller fixes.** The Berry q²c cross-term readout is gone, though the term is still fitted,
+  and Derived Intensity now uses the sample's dn/dc.
+
+### SLS — calibration
+
+- **Every laser wavelength can now be calibrated.** Before, only 532 and 660 nm had a toluene
+  value, so a 633 nm HeNe could not be calibrated at all. Toluene's Rayleigh ratio now comes from
+  measured values at 532 nm (Takahashi et al. 2019) and 632.8 nm (Pike et al. 1975), interpolated
+  between them and extended beyond them with the exponent of Moreels et al. (1987). Outside that
+  range a note says the value is extrapolated and by how much it could be off.
+- **The standard's wavelength always matches the SLS data.** The **Standard wavelength** entry is
+  now a read-only line showing the data's wavelength. Before, a leftover 532 nm value beside 660 nm data could give an *M*<sub>w</sub> nearly
+  three times too high while marked calibrated.
+- **One calibration cannot serve two wavelengths.** When SLS samples at two wavelengths share a
+  calibration, no *k*<sub>c</sub> is applied and the program says so. Give the second laser's
+  samples their own **Per-sample calibration**.
+- **The standard's refractive index is proposed at any wavelength and temperature.**
+
+### SLS — form-factor fits
+
+- **The ellipsoid and core–shell fits report which shapes the data allow.** Instead of a list of
+  solutions, the Results open with a Shape row such as "prolate · axial ratio 3.0 (+0.3 / −0.3) ·
+  sphere excluded at > 99 %", followed by the values for each shape, and a new **Shape profile**
+  view shows how well each shape fits.
+- **Their ranges are one standard error wide**, uneven where the data are, and usually narrower
+  than before.
+- **They weight each angle by its noise**, measured from repeat runs when there are any. A new
+  **Noise model** box chooses how. Without repeats the program assumes equal relative noise, and
+  a tooltip warns that the ranges can then be too narrow.
+- **They give the same answer on every computer** and run in the background, which can take up
+  to about a minute on a slower machine.
+- **Very small particles are handled consistently**, and the results say when the angles barely
+  resolve a size that small.
+
+### Cross-Sample
+
+- **ρ can combine instruments.** The *R*<sub>g</sub>, *R*<sub>h</sub>, *M*<sub>w</sub> and
+  *A*₂ lists also offer values from samples of the same polymer, solvent and temperature at
+  another wavelength, so DLS on one laser and SLS on another can be paired.
+- **A sample's values follow its data.** A value its data can no longer produce is cleared, and
+  an empty row says what the fit lacks.
+- **Re-running a fit updates the value you picked from it.** Running a different fit can replace
+  a pick, and asks first if **Ask before a Run replaces a picked value** is on. A pick that is out
+  of date is marked with a blue ⓘ.
+- **Flags carry through.** A value calculated from a flagged value, such as ρ, a scaling
+  exponent, *g* or *h*, carries the flag too. Expect more marks, but no numbers change.
+- **Scaling and Architecture flag mixed inputs**, such as points on different calibration scales.
+- **A line that can't be fitted says why**, and two *M*<sub>w</sub> fractions of one sample now
+  count as two points.
+- **A branched sample measured once gets a ± on *g* and *h*.**
+
+### Values and their ±
+
+- **Every ± says what it is based on**, for example "± (fit, 5 points)" or "± (3 repeats)".
+  Exports add a basis column for each ± column, after the existing columns.
+- **A value shown without a ± says why**, on screen and in exports.
+- **A fit with only one more point than parameters now shows its ±.** It is wide on so few
+  points, and the help says so.
+- **A value from a negative coefficient is shown with a flag** instead of left blank.
+- **The solvent library's ± is labeled a tolerance**, not a standard error.
+
+### Everywhere
+
+- **A refused Run removes the result it would have replaced**, on every tab. A refused Zimm or
+  Berry clears the computed *M*<sub>w</sub>, *R*<sub>g</sub> and *A*₂, but never a value you
+  typed or picked.
+- **A fit that finishes while you are viewing its sample is drawn**, marked out of date if its
+  inputs changed in the meantime.
+- **A crash that a background fit could cause is fixed.**
+- **Notes about a fit appear in its export's Comments cell.**
+- **Loaded items are called "runs"** throughout.
+- **Help is shorter and points to the guides for the rest**, and help that described the program
+  wrongly has been corrected.
+
+### The guides
+
+- **The guides explain how to read a ±**: one standard error on the basis named beside it, not a
+  confidence interval, and without systematic errors.
+- **The User Manual's requirements tables add an If left out column**, saying what each analysis
+  still reports when an optional input is missing.
+
+### Settings and Utilities
+
+- **Edited Settings fields are highlighted until you press Update**, and **Discard** drops them.
+- **The count-rate histogram's χ²<sub>ν</sub> follows Cochran (1954) and Bevington & Robinson
+  (2003)**, so its value changes on almost every trace.
+- **Trace analysis** adds a **Window cap (pts)** box that limits the Hampel filter's automatic
+  window, and a check that could not run says so.
+- **The Synthetic Generator** can add angle-dependent noise and repeat series to SLS sets, and
+  uses the library's values for a library solvent. The bundled synthetic data is regenerated,
+  with repeat SLS sets added.
+
+---
+
 ## 1.22.0 — Replicate averaging, analyses that say what they need, click-to-mask, and help rewritten (2026-10-23)
 
 > **Important.** Some numbers move in this release, so re-run a stored analysis rather than
@@ -926,17 +1121,34 @@ The analysis engine and application were built and validated module by module be
 
 ## Known issues / outstanding
 
-- **The DLS analysis region reaches a background path only when its box is ticked.** Γ vs
-  q², D vs c, the Mode Map, DDLS and replicate averaging fit each run on its own defaults
-  unless you tick **Use the Correlogram tab's delay window and baseline**, and the passive
-  Cross-Sample re-derivation of a single-angle *R*<sub>h</sub> never reads it (it offers the
-  Correlogram tab's own fit while that fit is current). So with the box unticked, a value you
-  placed a region for on the Correlogram tab and the value pooled, averaged or promoted for the
-  same run can still differ by that region — now visible beside the box rather than hidden.
-- **Ethanol's displayed viscosity uncertainty below ≈ −8 °C may be optimistic.** Two published reference correlations diverge toward the cold edge of ethanol's supported range, reaching ≈5 % against the displayed 3 % band at −20 °C; the comparison correlation is extrapolating below its own fitted data range there, so which side errs is unsettled. Affects the displayed uncertainty (and the suggested rounding of a proposed viscosity) only — no fitted result.
-- **DPLS/DDLS not yet tested on real depolarized data** — validated only against synthetic ground truth so far.
-- **A DDLS D_t does not yet check that the VV rates lie on a line through the origin.** Its verdict reads the VV fits' decay checks, but not the linearity a Γ-vs-q² line is judged on. An optically anisotropic particle adds a rotational term to the VV decay, which gives Γ_VV vs q² an intercept; D_t then reads high, and Rh_t and D_r low, with the verdict still clean.
-- **Visual peak picker** in the DLS distribution view is planned (peaks are already offered as *R*<sub>h</sub> sources elsewhere, but not click-selectable in the plot).
-- **Session files carry a schema version but are not migrated** — a session written by a schema this build no longer reads is refused with a message rather than converted (a version-2 session still loads, its notes carried as plain text); re-analyse from the source files.
-- A few library PDFs are **citation "promotion candidates"** not yet formally cited.
-- **A general lack of polish** — rough edges in wording, layout, and visual finish remain throughout; the science is the priority, and the surface is still catching up.
+- **A DDLS *D*<sub>t</sub> can read high, with a clean verdict, for an optically anisotropic
+  particle.** The program does not check that the VV rates fall on a line through the origin.
+  Fit the VV line with a free intercept: if the intercept is clearly away from zero against its
+  ±, treat *D*<sub>t</sub>, *R*<sub>h,t</sub> and *D*<sub>r</sub> as unverified.
+- **A DDLS *D*<sub>t</sub> is not flagged when qL reaches 3.** *D*<sub>r</sub> is flagged, but
+  *D*<sub>t</sub> and the values read from it are not. When the qL row reads "qL ≥ 3", treat them
+  as unverified too.
+- **A Guinier *R*<sub>g</sub> much smaller than the wavelength can read reliable** when noise
+  leaves the slope slightly negative. Debye, Zimm and Berry share the gap. Treat an
+  *R*<sub>g</sub> below about λ/50 as unverified.
+- **The Volume and Number views of an RDG or Mie distribution can pile weight onto the largest
+  size the model accepts**, and the Number view can show a lobe there that the sample does not
+  have. Read the Intensity view, which is unaffected.
+- **A Cross-Sample value saved when it was already out of date comes back out of date** after a
+  reload. Open Cross-Sample before saving, or re-run the fit after reopening.
+- **The Mode Map's "Inputs changed" line can disappear while the map is still out of date.**
+  Press **Run** after changing a fit input.
+- **The DLS analysis region reaches the pooled and averaged fits only when its box is ticked.**
+  With **Use the Correlogram tab's delay window and baseline** unticked, they fit each run on its
+  own defaults and can differ from the Correlogram tab's value. Tick the box when the region
+  matters.
+- **A Mode Map Line switch set before any family is added is lost when the session reopens.**
+  Add a family before saving, or check the switch after reopening.
+- **A noise-free synthetic set with *A*₂ of exactly 0 reads its *M*<sub>w</sub> and *A*₂ as
+  unreliable** in the form-factor fits, though the values are right. Give the set any small
+  noise. Real data cannot reach this.
+- **Ethanol's displayed viscosity uncertainty may be too narrow below about −8 °C.** It affects
+  only the displayed band and the suggested rounding, never a fitted result.
+- **DPLS and DDLS have not been tested on real depolarized data**, only on synthetic data.
+- **A session saved by an earlier version is refused, not converted.** **Show Details…** lists
+  what it held, so you can reload its source files and re-enter the values.

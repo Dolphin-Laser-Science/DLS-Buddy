@@ -431,8 +431,9 @@ def _section_sample_times(header: Dict[int, float],
         dt_us[start:start + n] = float(val)
     # The premise every section shares, checked on the channel rather than the count.
     k = np.asarray(delay_us, dtype=float) / dt_us
-    off = np.flatnonzero((np.abs(k - np.round(k)) > _HS_DELAY_RTOL * np.maximum(k, 1.0))
-                         | (k < 1.0 - _HS_DELAY_RTOL))
+    off = np.flatnonzero(
+        (np.abs(k - np.round(k)) > _HS_DELAY_RTOL * np.maximum(np.round(k), 1.0))
+        | (k < 1.0 - _HS_DELAY_RTOL))
     if off.size:
         i = int(off[0])
         return None, Note('parser.delay_not_multiple', ('sample_times_s',),
@@ -808,7 +809,7 @@ class BrookhavenDATParser(BaseDLSParser):
                 f"{file_path!r}: {len(leftover)} non-blank line(s) follow the "
                 f"trailer of record 1. This looks like a multi-record .dat, "
                 f"which is not supported; the documented format holds one "
-                f"measurement per file. First unread line: {leftover[0]!r}."
+                f"run per file. First unread line: {leftover[0]!r}."
             )
 
         # --- consistency checks against the header's own delay bookends ---

@@ -49,7 +49,7 @@ What the user must supply at the confirmation step
 Everything, because the file contains no metadata:
   - polymer_name
   - solvent_name
-  - concentration_g_per_mL  (and its unit)
+  - concentration_g_per_mL  (and its unit; optional, as in DLSMeasurement)
   - temperature_K            (and its unit, C or K)
   - angle_deg
   - wavelength_nm
@@ -100,6 +100,9 @@ _detect_delimiter = detect_delimiter
 # raw correlator counts). Kept under the old private name so the call sites
 # below and the tests that name it read unchanged.
 _apply_data_form = apply_data_form
+
+#: The parent's required arrays that a generic preview holds as raw columns until build().
+_ARRAYS_BUILT_FROM_RAW = ('delay_times_s', 'correlogram')
 
 
 class GenericDLSFilePreview(DLSFilePreview):
@@ -162,18 +165,10 @@ class GenericDLSFilePreview(DLSFilePreview):
             missing.append('baseline_B')
         if self.data_form == 'g1' and self.beta is None:
             missing.append('beta')
-        # Identity and optics (same as parent)
-        for field, value in [
-            ('polymer_name', self.polymer_name),
-            ('solvent_name', self.solvent_name),
-            ('concentration_g_per_mL', self.concentration_g_per_mL),
-            ('temperature_K', self.temperature_K),
-            ('angle_deg', self.angle_deg),
-            ('wavelength_nm', self.wavelength_nm),
-            ('solvent_refractive_index', self.solvent_refractive_index),
-        ]:
-            if value is None:
-                missing.append(field)
+        # Identity and optics: the parent's roster, less the two arrays, which this
+        # preview fills only at build() from the raw columns checked above.
+        missing += [name for name in DLSFilePreview._REQUIRED_FIELDS
+                    if name not in _ARRAYS_BUILT_FROM_RAW and getattr(self, name) is None]
         return missing
 
     def is_ready(self) -> bool:
@@ -299,8 +294,9 @@ class GenericDLSParser(BaseDLSParser):
             If the file violates the two-column no-header contract, or
             more than 5% of rows are malformed.
         """
-        # UTF-8 first; fall back to latin-1 for files with non-UTF-8 characters.
-        raw_lines = read_text_lines(file_path, ('utf-8', 'latin-1'))
+        # UTF-8 first, dropping a leading byte-order mark (Excel's "CSV UTF-8" writes
+        # one); fall back to latin-1 for files with non-UTF-8 characters.
+        raw_lines = read_text_lines(file_path, ('utf-8-sig', 'latin-1'))
 
         # Remove blank lines
         lines = [l for l in raw_lines if l.strip()]

@@ -14,10 +14,11 @@ plus the form-factor P(q) fits). Everything is routed through the controller; no
 analysis or physics here.
 
 Commit model: calibration and parameters are session/working state. "Update"
-commits them (and recomputes k_c); "Run" uses the COMMITTED state. A result's notes
-(each failed precondition, one line in a `NotesBlock` under the result) and its
+commits them; "Run" uses the COMMITTED state, its k_c computed at each SLS sample's
+wavelength. A result's notes (each failed precondition, one line in a `NotesBlock` under
+the result) and its
 qualifiers (words on the row labels: apparent, the ± words) are GUI overlays, never on
-the figure (ui_style_guide §5).
+the figure.
 
 The package holds one module per sub-tab (`analysis_tab.py`, `derived_intensity.py`,
 `mode_resolved.py`), the result-table rows (`rows.py`), what the sub-tabs share

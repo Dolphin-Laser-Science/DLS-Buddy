@@ -21,13 +21,33 @@ The writers that turn a built artifact into a *loadable instrument file*, and th
 orchestrators that regenerate a whole ``test-data/Synthetic`` folder, live in
 :mod:`exporting.instrument_files`: this module performs no file I/O.
 
-Deliberately **no plotting**, and the forward models are **re-derived here rather than
-imported from the analysis engine** — so the generate → analyze round trip stays an
-independent check — with a few documented exceptions where a second implementation
-would add bugs rather than catch them (the Mie and core-shell form factors and the
-core-shell contrast-weighted Rg, each import site saying why). The ground-truth
-round-trip is validated by the test harness, not by this module analyzing its own
-output; preview figures are drawn by the plotting layer from the GUI.
+Deliberately **no plotting**. The analytic SLS-side forward models -- the Zimm and
+Berry ordinates, the sphere / coil / ellipsoid form factors, the Rayleigh and RDG sphere
+intensities behind the composition reweighting, the depolarization closed forms -- are **transcribed
+here rather than imported from the analysis engine**, so a generate → analyze round trip
+checks the engine's version of each against an independent one. Everything else is
+SHARED with the engine, so an error in it cancels in the round trip, which therefore
+does not check it:
+
+* from :mod:`physics.constants`: the scattering vector q, the optical constant K, the
+  toluene Rayleigh ratio behind the calibration, Stokes–Einstein (D and Rh), the optical
+  wavevector, and the rod, ellipsoid and sphere translational and rotational diffusion
+  coefficients with the rod's validity range;
+* every DLS correlogram, through :func:`analysis.utilities.generate_synthetic_correlogram`,
+  which uses those same q and Stokes–Einstein functions and draws its per-channel noise
+  with :mod:`analysis.dls.channel_noise`, the module the DLS fits weight by;
+* from :mod:`analysis.form_factor`: the sphere and Debye series-switch thresholds, and
+  the Mie and core-shell form factors and the core-shell contrast-weighted Rg, where a
+  second implementation would add bugs rather than catch them (each import site says
+  why); and :mod:`analysis.mie` for the Mie sphere intensity;
+* the solvent library's values: water's index and viscosity through
+  :func:`core.sample.library_value` (the defaults below) and the toluene standard's index
+  through :func:`physics.solvents.toluene_standard_index` (`CalibrationSpec`), the lookups
+  the analysis composes and the calibration panel proposes, so a set drawn at them recovers
+  its planted truth whatever the library holds.
+
+This module never analyzes its own output: the round trip is run by loading and
+analyzing what it builds. Preview figures are drawn by the plotting layer from the GUI.
 
 Seeding convention (every builder): one caller-supplied ``seed`` fans out into
 independent streams by ADDITIVE offsets in disjoint bands, so that adding an angle,
@@ -36,17 +56,20 @@ a concentration or a blank later never moves the noise of anything already built
                                              traces of with_intensity_matched_traces too
     + 500 000                                the second run of a pair (VH; the blank) --
                                              also the SLS blank's own noise draw, which
-                                             `blank_seed` overrides outright
-    + 1 000 000 000 + k * 100 000            per-concentration correlograms, k = µg/mL
+                                             `blank_seed` overrides outright (+ r for
+                                             run r of an SLS replicate set)
+    + 1 000 000 000 + k * 100 000            per-concentration correlograms, k = µg/mL;
+                                             the SLS intensities at k too, + r for run r
+                                             of a replicate set (r = 0 a single set's own)
     + 2 000 000 000 + k * 100 000            per-concentration matched traces
     + 30 000                                 the calibrant trace
     + 3 000 000 000 + k * 100 000            replicate k of a repeat set
+    + 4 000 000 000 + round(100 * angle_deg) build_multi_angle_dls's per-angle count-rate
+                                             trace -- never the correlogram's bare offset:
+                                             both draws begin with standard_normal, so each
+                                             trace's noise would repeat its correlogram's
 and the batch writers (:mod:`exporting.instrument_files`) draw one seed per RUN from a
-profile-seeded stream (never the literal profile seed for every run). ONE DOCUMENTED EXCEPTION: build_multi_angle_dls's
-inline count-rate traces walk a single stream over the angle grid (they are ordered by
-the grid, not per-angle seeded), so adding an angle moves the traces built after it.
-Re-seeding them per angle would move every committed synthetic trace; the exception is
-recorded rather than closed (2026-08-26 review).
+profile-seeded stream (never the literal profile seed for every run).
 
 The default constants describe the canonical test system (PEG in water, calibrated
 against a toluene VU standard at 532 nm). They are defaults only: every builder
@@ -57,18 +80,21 @@ user input and nothing system-specific is baked into a generated artifact.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from core.data_models import KCPS_TO_CPS
+from core.sample import library_value
 from physics import constants as phys
+from physics import solvents as _solvents
 # The switch constants only -- a threshold, not a formula, so the models below stay
 # independent transcriptions while the P > 1 cancellation window is closed everywhere.
 from analysis.form_factor import _DEBYE_SERIES_X_MAX, _SPHERE_SERIES_U_MAX
 from analysis.utilities import (
     SyntheticPopulation, SyntheticCorrelogramResult,
-    generate_synthetic_correlogram,
+    draw_seed, generate_synthetic_correlogram, require_noise_level,
 )
 
 
@@ -78,18 +104,17 @@ from analysis.utilities import (
 DEFAULT_WAVELENGTH_NM = 532.0
 DEFAULT_TEMPERATURE_C = 25.0
 DEFAULT_TEMPERATURE_K = 298.15
-# The two refractive indices are the canonical test system's ROUND constants, not the
-# solvent library's values at 532 nm / 25 C (water 1.3348, toluene 1.4996 -- the 1.496
-# is toluene's sodium-D value). Every generated file writes its own n into its header,
-# and the committed test-data/Synthetic corpora regenerate byte-for-byte from these,
-# so an analysis of a generated set is self-consistent as long as the file's n is the
-# one used; a user who accepts the library's proposal instead sees q shift by ~0.4 %
-# and (n/n_std)^2 by ~0.7 %. Retuning them means regenerating every committed corpus
-# (an owner decision, not a tidy-up), so they stay as they are and say what they are.
-DEFAULT_N_SOLVENT = 1.33                   # water (round; library 1.3348 at 532 nm / 25 C)
-DEFAULT_VISCOSITY_CP = 0.89
-DEFAULT_VISCOSITY_PA_S = 0.89e-3
-DEFAULT_N_STANDARD = 1.496                 # toluene n_D (library 1.4996 at 532 nm / 25 C)
+# The canonical test system's water: the solvent library's index and viscosity at the
+# default condition, read through the lookup a measurement composes with
+# (`core.sample.library_value`), never typed. A solvent the library carries takes both
+# values from it always, so a set drawn at these is analysed at these and recovers its
+# planted truth. They are also the builders' default arguments and the fallback for a
+# solvent the library does not carry when the caller gives no values. The toluene
+# standard's index is the library's at each spec's own condition (`CalibrationSpec`).
+DEFAULT_N_SOLVENT = library_value('solvent_refractive_index', 'water', DEFAULT_TEMPERATURE_K,
+                                  DEFAULT_WAVELENGTH_NM).value
+DEFAULT_VISCOSITY_PA_S = library_value('viscosity_Pa_s', 'water', DEFAULT_TEMPERATURE_K).value
+DEFAULT_VISCOSITY_CP = DEFAULT_VISCOSITY_PA_S * 1.0e3
 DEFAULT_GEOMETRY = 'VU'                     # VU: vertical laser, no analyzer
 DEFAULT_DN_DC = 0.135
 DEFAULT_CALIBRANT_INTENSITY = 1.0e5        # toluene count rate at 90° (a.u.)
@@ -144,13 +169,34 @@ class CalibrationSpec:
     (arbitrary-scale Mw). Either way the intensities themselves are generated with
     the same ``k_c`` — "uncalibrated" is a property of how the data is *used*, not
     of the numbers.
+
+    ``n_standard``, the toluene standard's refractive index, is by default the solvent
+    library's at THIS spec's wavelength and temperature, extrapolated outside toluene's
+    validity box: `physics.solvents.toluene_standard_index`, the lookup the calibration
+    panel proposes from, so an injected calibrated set carries exactly the index the
+    panel would propose there. A caller may name its own. ``n_standard_source`` records
+    which, 'library' or 'user', in the calibration panel's own words, because provenance
+    is a stored tag and never an inference from the value
+    (`app.calibration.CalibrationState`).
     """
     wavelength_nm: float = DEFAULT_WAVELENGTH_NM
     temperature_C: float = DEFAULT_TEMPERATURE_C
     geometry: str = DEFAULT_GEOMETRY
-    n_standard: float = DEFAULT_N_STANDARD
+    n_standard: Optional[float] = None
     calibrant_intensity: float = DEFAULT_CALIBRANT_INTENSITY
     include_in_files: bool = True
+    n_standard_source: str = field(init=False, default='user')
+
+    def __post_init__(self) -> None:
+        if self.n_standard is None:
+            form = _solvents.toluene_standard_index(self.wavelength_nm, self.temperature_C)
+            if form.value is None:
+                raise ValueError(
+                    f"The solvent library gives no toluene refractive index at "
+                    f"{self.wavelength_nm!r} nm / {self.temperature_C!r} C for the "
+                    f"calibration standard; pass n_standard.")
+            self.n_standard = form.value
+            self.n_standard_source = 'library'
 
     def rayleigh(self) -> float:
         """Rayleigh ratio of the toluene standard (cm^-1) for this geometry."""
@@ -160,6 +206,84 @@ class CalibrationSpec:
     def k_c(self) -> float:
         """Calibration constant k_c = R_standard / I_calibrant."""
         return self.rayleigh() / self.calibrant_intensity
+
+
+# ===========================================================================
+# SLS noise profiles over angle
+# ===========================================================================
+@dataclass(frozen=True)
+class SLSNoiseProfile:
+    """The shape over angle of an SLS set's relative intensity scatter.
+
+    A generated SLS point's intensity is drawn as I (1 + noise_level f z), z a standard
+    normal draw and f this profile's factor at the point's angle (`factors`). The shape is a
+    relative standard deviation at each of ``angles_deg``, in any one unit since only its
+    ratios are read, taken log-linear in angle between those angles and held at the end
+    values outside them; the factors are scaled to a median of 1 over the set's own angles,
+    so ``noise_level`` stays the set's median relative scatter whatever the shape. A profile
+    with no angles is flat, f = 1 at every angle: equal relative scatter, the generator's
+    default. ``provenance`` says where the shape comes from, for the set's ground truth.
+    """
+    name: str
+    angles_deg: Tuple[float, ...] = ()
+    relative_sd: Tuple[float, ...] = ()
+    provenance: str = ''
+
+    def __post_init__(self) -> None:
+        a = np.asarray(self.angles_deg, dtype=float)
+        s = np.asarray(self.relative_sd, dtype=float)
+        if not (a.ndim == 1 and a.shape == s.shape and np.all(np.isfinite(a))
+                and np.all(np.diff(a) > 0) and np.all(np.isfinite(s)) and np.all(s > 0)):
+            raise ValueError(
+                f"noise profile {self.name!r} needs one positive finite relative standard "
+                f"deviation per angle, at strictly increasing finite angles; got angles "
+                f"{self.angles_deg!r} and relative SDs {self.relative_sd!r}.")
+
+    def factors(self, angles_deg) -> np.ndarray:
+        """Each of ``angles_deg``'s multiplier on a set's noise level: the shape at that
+        angle over its median across ``angles_deg``; 1 everywhere for a flat profile."""
+        angles = np.asarray(angles_deg, dtype=float)
+        if len(self.angles_deg) == 0:
+            return np.ones(angles.shape)
+        shape = np.exp(np.interp(angles, np.asarray(self.angles_deg, dtype=float),
+                                 np.log(np.asarray(self.relative_sd, dtype=float))))
+        return shape / np.median(shape)
+
+
+#: The run-to-run scatter of the mean count rate over angle in the bundled latex
+#: multi-angle set (test-data/Real/ALV/Latex NPs (multi-angle), ten runs of eight angles):
+#: at each angle, the sample standard deviation over the mean of the ten runs' recorded
+#: mean count rates, in percent, measured from the files. A measured shape of that one set,
+#: one sample on one instrument, never an instrument or vendor constant. The instrument is a
+#: SMALS; "ALV" in this name and in the folder's is the files' format (ALV `.ASC`), not the
+#: instrument that measured them.
+ALV_LATEX_REPLICATE_SCATTER = SLSNoiseProfile(
+    name='Bundled latex replicates',
+    angles_deg=(44.0, 50.0, 64.0, 81.0, 99.0, 117.0, 134.0, 147.0),
+    relative_sd=(4.47, 1.76, 1.06, 0.54, 0.38, 0.48, 0.25, 0.33),
+    provenance=('the run-to-run coefficient of variation of the mean count rate at each '
+                'angle over the ten runs of the bundled latex multi-angle set, a '
+                'measured shape of that one set, not an instrument constant'))
+
+#: The SLS noise profiles a generated set may take, by name: equal relative scatter at every
+#: angle, the default, and the bundled latex set's measured shape.
+SLS_NOISE_PROFILES: Dict[str, SLSNoiseProfile] = {
+    'flat': SLSNoiseProfile('flat', provenance='equal relative scatter at every angle'),
+    ALV_LATEX_REPLICATE_SCATTER.name: ALV_LATEX_REPLICATE_SCATTER,
+}
+
+
+def sls_noise_profile(profile=None) -> SLSNoiseProfile:
+    """The noise profile ``profile`` names: a key of `SLS_NOISE_PROFILES`, an
+    `SLSNoiseProfile` as given, or the flat profile for None."""
+    if profile is None:
+        return SLS_NOISE_PROFILES['flat']
+    if isinstance(profile, SLSNoiseProfile):
+        return profile
+    if profile not in SLS_NOISE_PROFILES:
+        raise ValueError(f"no SLS noise profile is named {profile!r}; the presets are "
+                         f"{sorted(SLS_NOISE_PROFILES)}.")
+    return SLS_NOISE_PROFILES[profile]
 
 
 # ===========================================================================
@@ -189,15 +313,16 @@ def _form_factor_P(model: str, q_nm_inv: float, rg_nm: float,
 
     'mie' (full Mie, needs the relative index `m` = n_solute/n_solvent + the optics) is the ONE
     model that does NOT inline an independent copy: a second hand-rolled Mie solver would be far
-    more likely to introduce a bug than to catch one, and analysis/mie.py is already validated
-    against the independent miepython oracle (tests/test_mie.py), so the round-trip independence
-    for Mie is carried there. It uses analysis.mie via analysis.form_factor.mie_P.
+    more likely to introduce a bug than to catch one, so this uses the engine's own solver,
+    analysis.mie via analysis.form_factor.mie_P. A Mie round trip therefore checks the fit, not
+    the solver, whose correctness rests on its cross-check against two independent Mie codes,
+    miepython and PyMieScatt, which the program does not ship.
 
     'core_shell' (coated sphere, needs the two radii `r_core_nm`/`r_outer_nm` and contrasts
     `m1`/`m2` + the optics) follows the SAME reasoned deviation as Mie -- it reuses the vendored
     Aden-Kerker/BHCOAT solver via analysis.form_factor.core_shell_P rather than a second inlined
-    copy; its independence is carried by the PyMieScatt oracle in tests/test_mie.py. `rg_nm` is
-    ignored for this model (the coated P(q) is set by the two radii, not a single Rg).
+    copy, so its round trip likewise checks the fit and not the solver. `rg_nm` is ignored for
+    this model (the coated P(q) is set by the two radii, not a single Rg).
     """
     if model == 'sphere':
         u = q_nm_inv * rg_nm * math.sqrt(5.0 / 3.0)
@@ -255,7 +380,7 @@ def excess_rayleigh(angle_deg: float, c_g_per_mL: float, mw: float, rg_nm: float
 
       - 'guinier' (default): the small-qRg Zimm expansion
             Kc/ΔR = (1/Mw)(1 + q² Rg²/3) + 2 A2 c
-        — the historical generator behaviour (valid only at small qRg).
+        (valid only at small qRg).
       - 'sphere' / 'debye' / 'ellipsoid' / 'mie': the FULL form factor
             Kc/ΔR = 1/(Mw · P(q; Rg)) + 2 A2 c
         so the set carries genuine large-qRg curvature the form-factor fit recovers
@@ -344,14 +469,15 @@ def _sphere_i1_inline(model: str, r_nm: float, q_nm_inv: float, *,
                       n_solvent: Optional[float] = None,
                       m: Optional[float] = None) -> float:
     """Relative per-particle sphere scattering I1(R, q), the forward direction of the
-    Phase-1b/Phase-3 reweighting. The analytic models are inlined here (NOT imported from
-    analysis.optical_model) so the generate->reweight->recover round trip stays an independent
-    check. 'rayleigh': I1 ∝ R^6; 'rdg': I1 ∝ R^6 P(qR). Series limit guards the 0/0.
+    intensity-to-composition reweighting `analysis.optical_model.reweight_distribution`
+    performs. The analytic models are inlined here (NOT imported from analysis.optical_model)
+    so the generate->reweight->recover round trip stays an independent check.
+    'rayleigh': I1 ∝ R^6; 'rdg': I1 ∝ R^6 P(qR). Series limit guards the 0/0.
 
     'mie' (needs wavelength/n_solvent/m) is the exception that does NOT inline an independent
-    copy -- a second Mie solver would be more likely to add a bug than catch one, and
-    analysis/mie.py is validated against the miepython oracle, so the independence for Mie is
-    carried there. It uses analysis.mie directly (|S1(x, m, theta)|^2)."""
+    copy -- a second Mie solver would be more likely to add a bug than catch one, so it uses
+    the engine's analysis.mie directly (|S1(x, m, theta)|^2), and a Mie round trip checks the
+    reweighting, not the solver."""
     r6 = r_nm ** 6
     if model == 'rayleigh':
         return r6
@@ -379,8 +505,8 @@ def intensity_populations_from_composition(
     angle_deg: float, wavelength_nm: float, n_solvent: float,
     model: str = 'rayleigh', m: Optional[float] = None) -> List[SyntheticPopulation]:
     """Forward-model INTENSITY-weighted populations from a known number/volume/surface
-    composition, so the Phase-1b/Phase-3 reweighting inverse can be exercised end-to-end from
-    a specified composition (the DLS-side generator-coverage gap, 2026-07-19 rule).
+    composition, so the reweighting inverse (`analysis.optical_model.reweight_distribution`)
+    can be exercised end-to-end from a specified composition.
 
     ``specs`` is a list of ``(rh_nm, composition_weight)`` in the given ``weighting``
     ('number' | 'surface' | 'volume'). Each is converted to a NUMBER weight
@@ -496,21 +622,34 @@ class SyntheticSLSSet:
     # but with this off the number is withheld, exactly as ``cal.include_in_files``
     # withholds the calibration block: the parser then leaves dn/dc None and the SLS
     # engine runs at K = 1 on a disclosed arbitrary optical scale (CLAUDE.md invariant
-    # 3). It exists so that shipped path is reachable from synthetic ground truth
-    # (owner-ruled 2026-08-26); dn/dc is still never proposed or defaulted by the program.
+    # 3). It exists so that shipped path is reachable from synthetic ground truth;
+    # dn/dc is still never proposed or defaulted by the program.
     dn_dc_in_files: bool = True
     # The blank's own noise realisation. `blank_noise_level` is the
-    # fractional scatter applied to the c = 0 row -- 0.0, the default and the historical
-    # behaviour, makes the blank EXACT, which no instrument's is. `blank_seed`, when set,
+    # fractional scatter applied to the c = 0 row -- 0.0, the default, makes the blank
+    # EXACT, which no instrument's is. `blank_seed`, when set,
     # draws that row from a stream independent of `seed`, so two sets built from one spec
     # differ in the blank alone: one is the blank that was SUBTRACTED, the other the blank
     # that was TRUE. Carried so a generated set says which it is.
     blank_noise_level: float = 0.0
     blank_seed: Optional[int] = None
+    # The scatter the c > 0 rows were drawn with: `noise_level`, the median relative SD over
+    # the angles, shaped over angle by `noise_profile` (None, a hand-built set, reads as
+    # flat), and which run of a replicate set this is (0 for a set built on its own).
+    noise_level: float = 0.0
+    noise_profile: Optional[SLSNoiseProfile] = None
+    replicate: int = 0
 
     @property
     def calibrated(self) -> bool:
         return self.cal.include_in_files
+
+    @property
+    def noise_relative_sd(self) -> np.ndarray:
+        """The relative standard deviation each angle's c > 0 intensities were drawn with,
+        `noise_level` times the profile's factor there (`SLSNoiseProfile.factors`)."""
+        return self.noise_level * sls_noise_profile(self.noise_profile).factors(
+            self.angles_deg)
 
 
 # ===========================================================================
@@ -523,6 +662,10 @@ _EXACT_NOISE_MODELS = ('biganzoli_classical', 'biganzoli_full')
 
 # The multi-angle set's count-rate trace sample, in seconds.
 _MULTI_ANGLE_TRACE_DT_S = 0.05
+
+# The seed band of a multi-angle set's per-angle count-rate traces (the module docstring's
+# seeding convention lists every band and why each is disjoint from the others).
+_TRACE_SEED_BAND = 4_000_000_000
 
 
 def build_correlogram(populations: Sequence[SyntheticPopulation], *, angle_deg: float,
@@ -570,9 +713,13 @@ def build_count_rate_trace(*, duration_s: float = 120.0, dt_s: float = 0.1,
     """A noisy count-rate trace: fractional-CV scatter + optional slow drift + dust spikes.
 
     The scatter is ``trace_cv * mean`` Gaussian, i.e. a FIXED relative width -- not
-    shot noise, whose width would be sqrt(mean). At 300 kHz the two differ by ~30x.
-    The distinction is load-bearing: a Poisson-shaped outlier envelope cannot see the
-    spikes planted here, which is why the trace flagger uses a robust scale instead.
+    shot noise. A Poisson count rate r sampled over dt has SD sqrt(r/dt) (the count
+    in a sample, r*dt, has its mean as its variance), so at the defaults -- 300 kHz,
+    dt = 0.1 s, trace_cv = 0.03 -- the planted scatter of 9 kcps is about 5x the
+    shot-noise SD of 1.7 kcps. The distinction is load-bearing: against scatter
+    wider than shot noise, a Poisson-width outlier envelope flags about half the
+    samples at these defaults rather than the spikes planted here, which is why the trace flagger
+    (`analysis.trace_analysis.flag_outliers`) uses a robust scale instead.
 
     LONG-RESIDENCE OFFSET (``offset_*``). A step that persists for
     ``offset_duration_s`` from ``offset_start_s``, raising the level by
@@ -598,6 +745,7 @@ def build_count_rate_trace(*, duration_s: float = 120.0, dt_s: float = 0.1,
     a real instrument; nothing here prevents that, since a diagnostic that hides
     aliasing would misteach the very thing this generator exists to show.
     """
+    require_noise_level(trace_cv, 'trace_cv')
     rng = np.random.default_rng(seed)
     t = np.arange(0.0, duration_s, dt_s)
     cr = mean_kHz * (1.0 + trace_cv * rng.standard_normal(t.size))
@@ -612,7 +760,7 @@ def build_count_rate_trace(*, duration_s: float = 120.0, dt_s: float = 0.1,
     for _ in range(int(spikes)):
         cr[rng.integers(t.size)] *= rng.uniform(2.0, 3.5)
     cr = np.clip(cr, 1.0, None)
-    return SyntheticTrace(times_s=t, count_rates_cps=cr * 1000.0, label=label)
+    return SyntheticTrace(times_s=t, count_rates_cps=cr * KCPS_TO_CPS, label=label)
 
 
 def build_multi_angle_dls(populations_at_angle, *, angles_deg: Sequence[float],
@@ -632,7 +780,7 @@ def build_multi_angle_dls(populations_at_angle, *, angles_deg: Sequence[float],
     sizes at every angle) or a callable ``angle_deg -> list`` (rarely needed). The
     per-angle seed is offset by the angle in hundredths of a degree (the resolution a
     goniometer reads to) so the curves are independent for any two angles the GUI
-    accepts -- an integer offset collapsed 90.0 and 90.4 onto one noise vector.
+    accepts -- an integer offset would collapse 90.0 and 90.4 onto one noise vector.
 
     The count-rate trace at each angle follows the SAME angular law as the module's
     static forward model (``solvent_intensity``: I proportional to 1/sin(theta), the
@@ -659,7 +807,7 @@ def build_multi_angle_dls(populations_at_angle, *, angles_deg: Sequence[float],
       truth here so the correlograms are drawn at the very intensities their matched
       traces carry. It sets the traces always, and the draw rate only when the anchor is
       also given (a rate is refused under every other noise model).
-    * Neither given: the traces keep the module's historical anchor, 350 kHz at 95 deg,
+    * Neither given: the traces take the module's fixed anchor, 350 kHz at 95 deg,
       and no draw consumes a rate (``noise_rate_cps`` is None).
 
     ``noise_rate_cps`` on the returned set records, per angle, the rate the draw consumed
@@ -687,9 +835,9 @@ def build_multi_angle_dls(populations_at_angle, *, angles_deg: Sequence[float],
     """
     if 'duration_s' in axis_kw:
         raise ValueError(
-            "build_multi_angle_dls: the set's run duration is run_duration_s -- the span of "
+            "build_multi_angle_dls: the set's run duration is run_duration_s — the span of "
             "its count-rate traces and, under an exact-in-Gamma noise model, the T of every "
-            "angle's draw -- so it is not an axis parameter; pass run_duration_s instead "
+            "angle's draw — so it is not an axis parameter; pass run_duration_s instead "
             "of duration_s.")
     if not (math.isfinite(run_duration_s) and run_duration_s > _MULTI_ANGLE_TRACE_DT_S):
         raise ValueError(
@@ -738,32 +886,32 @@ def build_multi_angle_dls(populations_at_angle, *, angles_deg: Sequence[float],
     if not run_duration_s > float(delay[-1]):
         raise ValueError(
             f"build_multi_angle_dls: run_duration_s = {run_duration_s!r} s does not outlast "
-            f"the lag axis, whose longest lag is {float(delay[-1])!r} s. The set states this "
+            f"the delay axis, whose longest delay is {float(delay[-1])!r} s. The set states this "
             f"run duration for every angle, and the exact-in-Gamma weight a fit builds from "
             f"it needs T longer than every lag: lengthen the run or shorten the axis.")
 
-    # count-rate traces: more scattering at low angle; fractional-CV scatter (NOT shot
-    # noise -- see build_count_rate_trace's docstring) + drift/spikes
-    rng = np.random.default_rng(seed)
+    # count-rate traces: more scattering at low angle, each angle's from the shared
+    # `build_count_rate_trace` (fractional-CV scatter, NOT shot noise -- see its
+    # docstring -- plus drift and spikes). Each draws from its own stream, in the module's
+    # per-angle trace band, so adding an angle to the grid never moves another angle's
+    # trace.
     t = np.arange(0.0, run_duration_s, _MULTI_ANGLE_TRACE_DT_S)
     trace_cps: Dict[float, np.ndarray] = {}
     mean_cr: Dict[float, float] = {}
     for a in angles:
         b = _brightness_cps(a)
-        # The historical anchor is kept character-for-character: the committed synthetic
-        # corpora regenerate byte-identical only while this expression and the RNG draw
-        # order below stay as they are (pinned by tests/test_synthetic_generator.py::
-        # test_committed_corpus_regenerates_byte_identical).
-        base = (b / 1000.0 if b is not None
+        # The fixed anchor is written operation-for-operation as it is: the corpora in
+        # test-data/Synthetic regenerate byte-identical only while this expression, and
+        # the shared builder's draw order, stay as they are.
+        base = (b / KCPS_TO_CPS if b is not None
                 else solvent_intensity(a, 350.0 * math.sin(math.radians(95.0))))    # kHz
-        cr = base * (1.0 + trace_cv * rng.standard_normal(t.size))
-        if drift and t.size and t[-1] > 0:           # guard t=[0.0] -> 0/0
-            cr = cr + base * drift * (t / t[-1])
-        for _ in range(int(spikes)):
-            cr[rng.integers(t.size)] *= rng.uniform(2.0, 3.5)
-        cps = np.clip(cr, 1.0, None) * 1000.0
+        cps = build_count_rate_trace(
+            duration_s=run_duration_s, dt_s=_MULTI_ANGLE_TRACE_DT_S, mean_kHz=base,
+            trace_cv=trace_cv, drift=drift, spikes=spikes,
+            seed=(None if seed is None
+                  else seed + _TRACE_SEED_BAND + int(round(100.0 * a)))).count_rates_cps
         trace_cps[a] = cps
-        mean_cr[a] = float(cps.mean() / 1000.0)        # kHz
+        mean_cr[a] = float(cps.mean() / KCPS_TO_CPS)   # kHz
 
     return MultiAngleDLS(
         angles_deg=angles, delay_times_s=delay, signals=signals,
@@ -783,15 +931,14 @@ class SyntheticKWW:
 
     **AT baseline = 0 THIS IS THE MODEL ``analysis.dls.exponentials.fit_kww`` FITS**, so a
     fit of ``signal`` returns ``tau_c_s``, ``stretch`` and ``beta``, and both of its Rh
-    channels return the two carried here. **At a non-zero baseline it is not**:
-    ``_kww_model`` carries no B term, so the offset is absorbed into ``stretch`` and
-    ``tau_c`` and NO field here is recovered. Measured 2026-09-02 on tau_c = 2e-4,
-    s = 0.7: at B = 0.04 the fit returns tau_c 2.51e-4, s 0.640 and Rh 30.4 nm against a
-    planted 24.2 nm (+26 %), and flips ``rh_reliable`` to False. That is not a defect in
-    either half -- it is precisely the condition the baseline knob exists to make
-    reachable, and the open question about what the KWW decay criterion should do with an
-    offset is the register's, under undecayed-mode-propagation. Assert the additive
-    property at a non-zero baseline; assert recovery only at zero.
+    channels return the two carried here. **At a non-zero baseline it is not**: the fit
+    has no free baseline term (``_kww_model`` carries no B; ``fit_kww`` only subtracts an
+    offset its caller pins through its ``baseline`` argument), so an offset it is not
+    handed is absorbed into ``stretch`` and ``tau_c``, NO field here is recovered, and the
+    recovered Rh can move by tens of percent and turn ``rh_reliable`` False. That is the
+    condition the baseline knob exists to make reachable. Assert the additive property at
+    a non-zero baseline; assert recovery only at zero, or with the planted baseline pinned
+    on the fit.
 
     ``stretch = 1`` is a single exponential, which is the degenerate case worth keeping
     reachable: it is the control that says the KWW path agrees with the exponential one
@@ -834,11 +981,10 @@ def build_kww_correlogram(*, tau_c_s: float, stretch: float, angle_deg: float,
 
         g1(tau) = exp(-(tau/tau_c)^s)     ->     g2 - 1 = B + beta * g1^2
 
-    The KWW path has been shipped since 2026-06 with NO synthetic ground truth at all --
-    the correlogram kernel emits sums of exponentials and log-normal-broadened
-    populations only, so there was no stretch exponent input anywhere in the generator
-    -- a pre-rule backlog item, not a rule failure: the KWW path predates CLAUDE.md's
-    generator-coverage rule and nobody went back.
+    The ground truth for the KWW fit: the correlogram kernel
+    (`analysis.utilities.generate_synthetic_correlogram`) emits sums of exponentials
+    and log-normal-broadened populations only, so a stretch exponent can be planted
+    nowhere else in the generator.
 
     ``stretch`` must be in (0, 1]: 1 is a single exponential and values above 1 are
     COMPRESSED, which ``fit_kww``'s own bounds exclude, so generating one would produce
@@ -849,15 +995,21 @@ def build_kww_correlogram(*, tau_c_s: float, stretch: float, angle_deg: float,
     ``baseline`` plants the same flat g2-1 offset as :func:`build_correlogram`; it is
     here because the KWW data-form decay criterion reads an un-baselined correlogram and
     is the analysis most sensitive to one.
+
+    An unseeded call draws its seed and records it on the result, so the curve can be
+    reproduced from it.
     """
     if not (0.0 < stretch <= 1.0):
         raise ValueError(
-            f"stretch must be in (0, 1] -- 1 is a single exponential and fit_kww's own "
+            f"stretch must be in (0, 1] — 1 is a single exponential and fit_kww's own "
             f"bounds exclude a compressed exponent; got {stretch!r}.")
     if not (math.isfinite(tau_c_s) and tau_c_s > 0):
         raise ValueError(f"tau_c_s must be a positive finite number, got {tau_c_s!r}.")
     if not (0.0 < beta <= 1.0):
         raise ValueError(f"beta must be in (0, 1], got {beta!r}.")
+    require_noise_level(noise_level)
+    if seed is None:
+        seed = draw_seed()
     tau = np.geomspace(delay_min_s, delay_max_s, n_points)
     g1 = np.exp(-(tau / tau_c_s) ** stretch)
     signal = baseline + beta * g1 ** 2
@@ -867,9 +1019,8 @@ def build_kww_correlogram(*, tau_c_s: float, stretch: float, angle_deg: float,
         # unlike an instrument's noise (real lag-1 channel correlation +0.27..+0.43
         # against ~0 here; too narrow an SD span) are stated in full on
         # `utilities.generate_synthetic_correlogram`'s `noise_level` parameter and in the
-        # Theory-and-Equations-Guide's noise-model section. They apply here identically,
-        # and this builder feeds a committed corpus -- so read them before drawing a
-        # correctness conclusion from data it produced.
+        # Theory-and-Equations-Guide, "The Per-Channel Noise". They apply here identically,
+        # so read them before drawing a correctness conclusion from data it produced.
         signal = signal + np.random.default_rng(seed).normal(0.0, noise_level,
                                                              size=signal.shape)
     mean_tau = (tau_c_s / stretch) * math.gamma(1.0 / stretch)
@@ -898,9 +1049,8 @@ class ReplicateCorrelograms:
     set of optics and conditions, one population -- differing ONLY in the noise
     realisation. That is the point: the replicate path is the platform's only honest
     dynamic +/- (CLAUDE.md invariant 8 forbids a +/- from a single correlogram,
-    Schaetzel 1990), and until now the generator emitted one artifact per seed, so a
-    caller had to hand-roll the repeat set and could get the identity fields subtly
-    wrong.
+    Schaetzel 1990), and a repeat set built here keeps the identity fields consistent
+    across its runs, where a hand-rolled one can get them subtly wrong.
     """
     runs: List[SyntheticCorrelogramResult]
     rh_nm: float                       # the planted size every run shares
@@ -926,12 +1076,13 @@ def build_replicate_correlograms(populations: Sequence[SyntheticPopulation], *,
     differs only in its noise draw -- so the set passes ``check_replicate_identity`` by
     construction and ``average_replicate_correlograms`` can be driven from ground truth.
     A replicate set with ``noise_level = 0`` is N identical curves and averaging it has
-    nothing to average, so the default is the committed corpus's noise floor, not 0.
+    nothing to average, so the default noise is non-zero (0.01), not 0.
 
     Seeding follows the module convention: replicate k draws from
     ``seed + 3_000_000_000 + k * 100_000``, a band disjoint from the per-angle,
     per-concentration, blank and trace bands, so adding a replicate never moves the
-    noise of the ones already built.
+    noise of the ones already built. An unseeded call draws ``seed`` and records it, so
+    the whole set reproduces from that one value.
     """
     n = int(n_replicates)
     if n < 2:
@@ -939,12 +1090,14 @@ def build_replicate_correlograms(populations: Sequence[SyntheticPopulation], *,
             f"a replicate set needs at least two runs (that is what "
             f"average_replicate_correlograms requires); got "
             f"n_replicates={n_replicates!r}.")
+    if seed is None:
+        seed = draw_seed()
     runs = [generate_synthetic_correlogram(
         list(populations), angle_deg=angle_deg, wavelength_nm=wavelength_nm,
         solvent_refractive_index=solvent_refractive_index, temperature_K=temperature_K,
         viscosity_Pa_s=viscosity_Pa_s, beta=beta, noise_level=noise_level,
         n_points=n_points, output_form='g2m1',
-        seed=(None if seed is None else seed + 3_000_000_000 + k * 100_000),
+        seed=seed + 3_000_000_000 + k * 100_000,
         **axis_kw) for k in range(n)]
     return ReplicateCorrelograms(runs=runs, rh_nm=runs[0].rh_eff_nm,
                                  n_replicates=n, seed=seed)
@@ -1049,7 +1202,7 @@ def build_two_mode_dls(*, rh_fast_nm: float = 20.0, a_fast: float = 0.6,
     if n_specs > 1:
         raise ValueError(
             "Give at most one of gamma_slow_s_inv, rh_slow_nm and "
-            "crossing_angle_deg -- they are three ways to specify the ONE "
+            "crossing_angle_deg — they are three ways to specify the ONE "
             "slow mode."
         )
 
@@ -1120,7 +1273,7 @@ class ConsistencyTuple:
     The generator's other builders parameterise a correlogram set and a static set
     independently, so their numbers are unrelated: ``build_multi_angle_dls`` bases
     its trace on the bare volume law ``1/sin theta`` (anchored at its ``mean_count_rate_cps``
-    at 90 deg when given, else at the historical 350 kHz at 95 deg), while
+    at 90 deg when given, else at a fixed 350 kHz at 95 deg), while
     ``sample_intensity`` builds intensity as ``I_solvent(theta) + dR/(k_c sin theta
     (n/n_std)^2)``. That is fine for exercising each surface alone, and useless for
     the trace-derived static chain, whose whole claim is that the two ARE the same
@@ -1130,7 +1283,8 @@ class ConsistencyTuple:
     static intensities as their means, so `sum` closure and Mw recovery are
     structural rather than asserted. ``dls`` is keyed by concentration and includes
     0.0 (the solvent blank), so injecting it lands the blank in the sample's
-    reference slot through the ordinary c = 0 regrouping, with no special routing.
+    reference slot by the slot rule every membership change applies
+    (`Workspace.attach_run`), with no special routing.
 
     Intensity IS a count rate in cps here, and that is a choice of unit rather than
     a physical claim: k_c = R_standard / I_calibrant, so scaling every intensity --
@@ -1168,18 +1322,16 @@ def with_intensity_matched_traces(
     """A copy of `dls` whose per-angle trace means ARE `intensity_cps`.
 
     Additive by design: `build_multi_angle_dls` is called, not edited, and the set
-    it returns is replaced rather than mutated. Its own trace stream is discarded,
-    which cannot disturb the correlograms it already produced (its trace RNG is
-    constructed after the correlogram loop). Unifying the two builders' noise loops
-    would reorder their draws and move every committed synthetic trace (a known,
-    deliberately unresolved asymmetry).
+    it returns is replaced rather than mutated. Its own traces are discarded, which
+    cannot disturb the correlograms it already produced: they are drawn after the
+    correlograms, each angle's from its own stream.
 
-    The per-angle trace comes from the SHARED `build_count_rate_trace`, so this path
-    cannot drift from the standalone one the way the multi-angle builder's inline
-    copy did. With ``exact_mean`` the finished array is rescaled so its mean is the
-    target to float rounding; the scatter, drift and spikes survive the rescale
-    because it is a positive factor. Without it the mean carries the honest sampling
-    error ``trace_cv / sqrt(n)``.
+    The per-angle trace comes from the SHARED `build_count_rate_trace`, the builder
+    the multi-angle set's own traces come from, so the two paths cannot drift apart
+    in how a trace is drawn. With ``exact_mean`` the finished array is rescaled so its
+    mean is the target to float rounding; the scatter, drift and spikes survive the
+    rescale because it is a positive factor. Without it the mean carries the honest
+    sampling error ``trace_cv / sqrt(n)``.
 
     NOTE ``drift`` with ``exact_mean=False`` biases the mean by ``drift/2`` -- a
     coherent multiplicative error on the derived intensity that no tolerance derived
@@ -1204,27 +1356,27 @@ def with_intensity_matched_traces(
             raise ValueError(
                 'with_intensity_matched_traces: the set\'s correlograms at {0:g} deg '
                 'were drawn at {1!r} cps but the traces are being matched to {2!r} '
-                'cps; a set\'s noise and its brightness are one quantity -- pass the '
+                'cps; a set\'s noise and its brightness are one quantity — pass the '
                 'same intensities to build_multi_angle_dls as intensity_cps.'.format(
                     angle, drawn, target))
         trace = build_count_rate_trace(
-            duration_s=duration_s, dt_s=dt_s, mean_kHz=target / 1000.0,
+            duration_s=duration_s, dt_s=dt_s, mean_kHz=target / KCPS_TO_CPS,
             trace_cv=trace_cv, drift=drift, spikes=spikes,
             seed=(None if seed is None else seed + int(round(100.0 * angle))))
         cps = np.asarray(trace.count_rates_cps, dtype=float)
         if exact_mean:
             # No guard on the divisor: build_count_rate_trace ends in
-            # np.clip(cr, 1.0, None) * 1000.0, so every sample it returns is at
+            # np.clip(cr, 1.0, None) * KCPS_TO_CPS, so every sample it returns is at
             # least 1000 cps and the mean is structurally positive. A predicate
-            # here would be a second boundary policing a gap that does not exist
-            # (CLAUDE.md rule 12) -- and one no test could drive. If that clip
-            # ever goes, this divide is where it will be felt.
+            # here would be a second boundary policing a gap that does not exist,
+            # and no input could reach it. If that clip ever goes, this divide is
+            # where it will be felt.
             cps = cps * (target / float(cps.mean()))
         times = np.asarray(trace.times_s, dtype=float)
         trace_cps[angle] = cps
         # Recomputed from the array that ships, never from the target: the ALV
         # header must describe the block written beside it.
-        mean_cr[angle] = float(cps.mean() / 1000.0)
+        mean_cr[angle] = float(cps.mean() / KCPS_TO_CPS)
     return replace(dls, trace_times_s=times, trace_cps=trace_cps,
                    mean_cr_kHz=mean_cr)
 
@@ -1247,7 +1399,7 @@ def _tuple_multi_angle(*args, **kw):
             raise
         raise ValueError(
             f"trace_duration_s = {kw.get('run_duration_s')!r} s does not outlast this "
-            f"set's lag axis. A linked set states one run duration for its traces, its "
+            f"set's delay axis. A linked set states one run duration for its traces, its "
             f"written files and the T its fits weight by, so a run shorter than the "
             f"longest lag describes a measurement that could not have happened: lengthen "
             f"trace_duration_s or shorten the axis. ({exc})") from exc
@@ -1286,6 +1438,44 @@ def build_consistency_tuple(
     (mw=3e5, rg=27, a2=1.2e-4) keeps every point inside the ordinary working window.
     `max_count_rate_cps` on the returned record makes any excursion visible without
     refusing it -- flags, not filters.
+
+    Parameters
+    ----------
+    mw, rg_nm, a2_mol_mL_per_g2 : float
+        The static truth (g/mol, nm, mol mL/g^2), handed to `build_sls_set`.
+    rh_nm : float
+        The infinite-dilution hydrodynamic radius, in nm. Each concentration's DLS
+        population is `rh_at_concentration(rh_nm, c, kd_mL_g)` unless
+        `populations_at_angle` is given.
+    angles_deg, concentrations_g_per_mL : sequence of float
+        The grid, in degrees and g/mL; the blank, c = 0.0, is added when absent.
+    kd_mL_g : float
+        The diffusion interaction parameter kD, in mL/g, in D(c) = D0 (1 + kD c), so
+        Rh(c) = Rh0 / (1 + kD c). Default `DEFAULT_KD_ML_G`. Unused when
+        `populations_at_angle` is given.
+    populations_at_angle : callable, optional
+        ``(concentration_g_per_mL, angle_deg) -> list of SyntheticPopulation``, called
+        for every c > 0 at every angle. Note the TWO arguments: this is not
+        `build_multi_angle_dls`'s one-argument ``angle_deg -> list``, because the
+        populations here may depend on the concentration as well. None (default)
+        plants one monodisperse population of Rh(c) at every angle.
+    solvent_populations : sequence of SyntheticPopulation, optional
+        The blank's (c = 0) populations, the same at every angle. None (default)
+        plants a 1 nm bookkeeping population, only so the blank loads as a run;
+        pass one to plant a real solvent mode.
+    cal, solvent_intensity_90_cps, form_factor_model
+        The calibration (default a `CalibrationSpec` at this wavelength), the
+        solvent's count rate at 90 deg, and the angular model, for `build_sls_set`.
+    beta, noise_level, n_points, **axis_kw
+        The correlograms', passed to `build_multi_angle_dls`.
+    trace_duration_s, trace_dt_s, trace_cv, drift, spikes, exact_mean
+        The matched count-rate traces', passed to `with_intensity_matched_traces`;
+        `trace_duration_s` is also every set's run duration (`run_duration_s`), so
+        it must outlast the lag axis.
+    include_calibrant_trace : bool
+        Also emit the calibrant's trace, at `cal.calibrant_intensity`.
+    seed : int, optional
+        One seed, fanned out into the module's per-concentration bands.
     """
     cal = cal or CalibrationSpec(wavelength_nm=wavelength_nm)
     sls = build_sls_set(
@@ -1347,7 +1537,7 @@ def build_consistency_tuple(
     if include_calibrant_trace:
         t = build_count_rate_trace(
             duration_s=trace_duration_s, dt_s=trace_dt_s,
-            mean_kHz=cal.calibrant_intensity / 1000.0, trace_cv=trace_cv,
+            mean_kHz=cal.calibrant_intensity / KCPS_TO_CPS, trace_cv=trace_cv,
             seed=(None if seed is None else seed + 30000),
             label='calibrant (toluene)')
         cps = np.asarray(t.count_rates_cps, dtype=float)
@@ -1397,9 +1587,9 @@ class ModeResolvedTuple:
     the association-breaking configuration stays the tested one.
 
     `dls` is keyed by concentration and includes 0.0 (the solvent blank), so
-    injecting it lands the blank in the reference slot through the ordinary
-    c = 0 regrouping. Traces are intensity-matched exactly as in
-    `ConsistencyTuple` (same unit convention: intensity IS a count rate in cps;
+    injecting it lands the blank in the reference slot by the slot rule every
+    membership change applies (`Workspace.attach_run`). Traces are intensity-matched
+    exactly as in `ConsistencyTuple` (same unit convention: intensity IS a count rate in cps;
     the calibrant trace makes the convention self-evidencing).
     """
     dls: Dict[float, MultiAngleDLS]                 # {0.0: blank, c: two-mode}
@@ -1487,7 +1677,7 @@ def build_mode_resolved_tuple(
     if n_specs > 1:
         raise ValueError(
             "Give at most one of gamma_slow_s_inv, rh_slow_nm and "
-            "crossing_angle_deg -- they are three ways to specify the ONE "
+            "crossing_angle_deg — they are three ways to specify the ONE "
             "slow mode's dynamics."
         )
 
@@ -1578,7 +1768,7 @@ def build_mode_resolved_tuple(
 
     # Per-angle populations with PER-ANGLE weights -- the q-dependent slow
     # amplitude is this builder's whole point, so the constant-weight
-    # `two_mode_populations` is not reused (it stays untouched).
+    # `two_mode_populations` is not reused.
     def _pops(angle: float) -> List[SyntheticPopulation]:
         return [SyntheticPopulation(rh_nm=rh_fast_nm, weight=a_fast_map[angle]),
                 SyntheticPopulation(rh_nm=_slow_rh_at(angle),
@@ -1626,7 +1816,7 @@ def build_mode_resolved_tuple(
     if include_calibrant_trace:
         t = build_count_rate_trace(
             duration_s=trace_duration_s, dt_s=trace_dt_s,
-            mean_kHz=cal.calibrant_intensity / 1000.0, trace_cv=trace_cv,
+            mean_kHz=cal.calibrant_intensity / KCPS_TO_CPS, trace_cv=trace_cv,
             seed=(None if seed is None else seed + 30000),
             label='calibrant (toluene)')
         cps = np.asarray(t.count_rates_cps, dtype=float)
@@ -1666,11 +1856,19 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
                   r_core_nm: Optional[float] = None, r_outer_nm: Optional[float] = None,
                   m1: Optional[float] = None, m2: Optional[float] = None,
                   dn_dc_in_files: bool = True,
-                  concentration_form: str = 'first-order') -> SyntheticSLSSet:
+                  concentration_form: str = 'first-order',
+                  noise_profile=None, replicate: int = 0) -> SyntheticSLSSet:
     """Build an SLS intensity set (a Zimm grid or a single-angle/-concentration slice).
 
     The solvent reference (c = 0) is always included as the first concentration; it
     is what the analysis subtracts to form the excess Rayleigh ratio.
+
+    THE NOISE. Each ``c > 0`` intensity is drawn as I (1 + noise_level f z), z a standard
+    normal draw, f the factor ``noise_profile`` gives its angle (`sls_noise_profile`: a
+    preset's name in `SLS_NOISE_PROFILES`, an `SLSNoiseProfile`, or None for flat, f = 1),
+    so ``noise_level`` is the median relative scatter over the set's angles. ``replicate``
+    is which run of a replicate set this is (`build_replicate_sls_sets`): run r draws its
+    concentrations' streams r past the single set's, so run 0 is the single set itself.
 
     ``dn_dc_in_files=False`` builds a dn/dc-LESS set: the intensities still use
     ``dn_dc`` (the physics needs a contrast), but the written file and an injected
@@ -1680,14 +1878,13 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
     ``c > 0`` rows only, so at the defaults the ``c = 0`` solvent reference is EXACT and
     identical across runs -- a sample can then be pushed arbitrarily close to its blank
     and the excess still recovers cleanly, because the blank it subtracts is perfect. No
-    instrument's is: two 1 mm / 5 %T blanks of one cell ten minutes apart differ by
-    -9 % to +19 %, SD 8.3 % (measured on a real 2026-08-21 pair; the maintainer's
-    test-data notes carry the run).
+    instrument's is: two blanks of one cell measured minutes apart can differ by
+    several percent.
     ``blank_noise_level`` is the fractional scatter on that row, and ``blank_seed``
     draws it from a stream INDEPENDENT of ``seed`` -- so two sets from one spec, built
     with two blank seeds, differ in the blank alone: one is the blank that was
-    SUBTRACTED, the other the blank that was TRUE. Both default to the historical
-    behaviour (0.0 / derived), so every committed set is byte-unchanged.
+    SUBTRACTED, the other the blank that was TRUE. The defaults are an exact blank
+    (0.0) on the stream derived from ``seed``.
 
     `form_factor_model` selects the angular model of the generated intensities:
     'guinier' (default, the small-qRg Zimm expansion) or the full form factor
@@ -1700,8 +1897,16 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
     default, or the 'bilinear-squared' planted truth of the four-column Berry fit) is
     `excess_rayleigh`'s.
     """
+    require_noise_level(noise_level)
+    require_noise_level(blank_noise_level, 'blank_noise_level')
+    profile = sls_noise_profile(noise_profile)
+    if not (isinstance(replicate, (int, np.integer)) and 0 <= replicate < 100_000):
+        raise ValueError(
+            f"replicate must be a whole number from 0 to 99999, so its seed offset stays "
+            f"inside its concentration's band; got {replicate!r}.")
     k_c = cal.k_c()
     angles = np.asarray([float(a) for a in angles_deg], dtype=float)
+    factors = profile.factors(angles)
     concs = sorted({float(c) for c in concentrations_g_per_mL})
     if not any(c == 0.0 for c in concs):
         concs = [0.0] + concs
@@ -1720,19 +1925,21 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
             # Per-POINT seeding (the trace path's rule): one stream per concentration,
             # keyed on the concentration value, so editing the ladder never moves the
             # noise of the points already on it.
-            level = noise_level
+            level = noise_level * factors
             stream = (None if seed is None
-                      else seed + 1_000_000_000 + int(round(c * 1e6)) * 100_000)
+                      else seed + 1_000_000_000 + int(round(c * 1e6)) * 100_000
+                      + int(replicate))
         else:
             # The blank is its own measurement, so it gets its own level and its own
             # stream: `blank_seed` when given, else the module's +500_000 blank band
             # (see the seeding convention in the module docstring). Independence is the
             # whole point -- a blank drawn from the sample's stream would move whenever
-            # the ladder moved, which is the opposite of what 5c asks for.
+            # the ladder moved, which defeats a blank measured on its own. The noise
+            # profile shapes the sample rows only; the blank's scatter is flat.
             level = blank_noise_level
             stream = (blank_seed if blank_seed is not None
-                      else (None if seed is None else seed + 500_000))
-        if level:
+                      else (None if seed is None else seed + 500_000 + int(replicate)))
+        if np.any(level):
             rng = np.random.default_rng(stream)
             I = I * (1.0 + level * rng.standard_normal(I.size))
         intensities[c] = np.clip(I, 1.0, None)
@@ -1751,7 +1958,46 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
         temperature_K=temperature_K, wavelength_nm=wavelength_nm, n_solvent=n_solvent,
         dn_dc=dn_dc, cal=cal, kind=kind, solute_refractive_index=solute_ri,
         shell_refractive_index=shell_ri, dn_dc_in_files=bool(dn_dc_in_files),
-        blank_noise_level=float(blank_noise_level), blank_seed=blank_seed)
+        blank_noise_level=float(blank_noise_level), blank_seed=blank_seed,
+        noise_level=float(noise_level), noise_profile=profile, replicate=int(replicate))
+
+
+@dataclass
+class ReplicateSLSSets:
+    """N repeat SLS sets of ONE sample, plus the seed they share.
+
+    Every run has the same optics, conditions, angles, concentration ladder, calibration and
+    noise profile and differs only in its noise draw, so the runs loaded together are the
+    replicate series an SLS shape fit reads directly: each (angle, concentration) group then
+    holds one point per run, and their spread is the noise
+    (`analysis.sls.ellipsoid_form_factor_analysis`).
+    """
+    runs: List[SyntheticSLSSet]
+    n_replicates: int
+    seed: Optional[int]
+
+
+def build_replicate_sls_sets(*, n_replicates: int, seed: Optional[int] = None,
+                             **set_kw) -> ReplicateSLSSets:
+    """``n_replicates`` independent repeats of one SLS set, each `build_sls_set` with the
+    arguments ``set_kw`` and ``seed``.
+
+    Run r is ``build_sls_set(replicate=r)``, its concentration streams r past the single
+    set's (the module's seeding convention), so run 0 is the single set built from the same
+    seed and adding a run never moves the noise of the ones already built. Each run's blank
+    is its own measurement, drawn from its own stream when ``blank_noise_level`` is set, or
+    the one stream ``blank_seed`` names for every run. An unseeded call draws ``seed`` and
+    records it, so the whole set reproduces from that one value.
+    """
+    n = int(n_replicates)
+    if n < 2:
+        raise ValueError(
+            f"a replicate set needs at least two runs, the fewest whose spread is a noise "
+            f"estimate; got n_replicates={n_replicates!r}.")
+    if seed is None:
+        seed = draw_seed()
+    runs = [build_sls_set(seed=seed, replicate=k, **set_kw) for k in range(n)]
+    return ReplicateSLSSets(runs=runs, n_replicates=n, seed=seed)
 
 
 # ===========================================================================
@@ -1761,13 +2007,14 @@ def build_sls_set(*, mw: float, rg_nm: float, a2_mol_mL_per_g2: float,
 # Static: a VV/VH intensity pair from a chosen depolarization ratio rho_v (vertical incident
 # light). rho_v is the ground truth; delta^2 and the Cabannes f are what the static analysis
 # must return for it. Their closed forms (Chu, *Laser Light Scattering* 2nd ed. 1991) are
-# replicated in `_depolarized_derived` rather than imported, deliberately: it keeps this
-# module's no-analysis-engine-import rule and leaves the generate->analyze round trip an
-# independent check. (Their home is physics/constants.py, which this file DOES import.)
+# replicated in `_depolarized_derived` rather than imported, deliberately: it leaves the
+# generate->analyze round trip an independent check of them. (Their home is
+# physics/constants.py, which this file DOES import for the physics it shares.)
 
 # Dynamic (DDLS): paired VV + VH multi-angle correlograms for a rod or an ellipsoid. The VV
-# decay is q^2 D_t; the VH decay carries the extra rotational term 6 D_r (Berne & Pecora
-# 2000 Eqs. 7.3.17-7.3.18; Zero & Pecora 1982 Eqs. III.1/III.2). D_t and D_r come from the dimensions via Tirado & Garcia de
+# correlogram is planted with its isotropic term only, decaying at q^2 D_t (the source's VV
+# also carries an anisotropic term at q^2 D_t + 6 D_r); the VH decay carries the rotational
+# term 6 D_r (Berne & Pecora 2000 Eqs. 7.3.17-7.3.18; Zero & Pecora 1982 Eqs. III.1/III.2). D_t and D_r come from the dimensions via Tirado & Garcia de
 # la Torre 1984 / Tanford 1961 + Koenig 1975 (physics.constants). The VH correlogram runs
 # through the SAME size-based generator via an angle-dependent EFFECTIVE radius chosen so its
 # single exponential has exactly Gamma_VH -- bookkeeping only, never written out.
@@ -1796,8 +2043,8 @@ def _depolarized_derived(rho_v: float) -> Tuple[float, float, float]:
     Each caller passes the quantity IT is responsible for: the intensity form passes the
     ratio it recovered, the strict builder passes the ratio its guard checked. That is the
     whole point of the split: gating these on a re-derived value while the guard checked a
-    different one is rule 12's "guard sized to a different expression than the operation",
-    and it silently NaN-s legal input.
+    different one would size the gate to a different expression than the one the guard
+    validated, and it would silently NaN legal input.
 
     Range-gated, not pole-gated. The poles (rho_v = -1, 3/4) are exact zeros in the two
     denominators, but the NEIGHBOURHOOD is the hazard: past them the closed forms return
@@ -1843,7 +2090,7 @@ def build_depolarized_pair_from_intensities(i_vv: float, i_vh: float, *,
     healthy: I_VV=1e3, I_VH=1.4e3, dark=2e3 gives rho_v = 0.6, delta^2 = 5.0, no flag).
     Non-finite launders a broken input into a clean answer -- an infinite I_VV gives
     rho_v = vh/inf = 0.0, a perfectly isotropic scatterer with no correction and no flag,
-    the exact defect ``depolarization_ratio`` was hardened against (2026-07-31 spec-01).
+    the input ``analysis.depolarization.depolarization_ratio`` refuses for the same reason.
 
     "The caller owns the physics" licenses relaxing PHYSICALITY, never arithmetic
     well-definedness. Note only the DENOMINATOR is guarded: a non-finite or
@@ -1853,7 +2100,7 @@ def build_depolarized_pair_from_intensities(i_vv: float, i_vh: float, *,
     """
     vv, vh, dark = float(i_vv), float(i_vh), float(dark_count)
     # One predicate on one computation: `vv - dark` is the quantity the division uses,
-    # so guarding anything else would be sized to a different expression (rule 12).
+    # so the guard is on it, never on either input alone.
     if not (math.isfinite(vv - dark) and vv - dark > 0.0):
         raise ValueError(
             f"dark-subtracted I_VV must be a positive finite number for rho_v to be "
@@ -1886,9 +2133,9 @@ def build_depolarized_pair(*, rho_v: float,
     spacing of ``dark``, so reading the ratio back carries an error of about
     ``ulp(dark)/(i_vv - dark)`` -- up to 2e-12 at dark_count = 99998.2, and enough at any
     dark_count to push an ``rho_v`` just under 3/4 over the pole. Gating the closed forms
-    on the re-read value therefore NaN-ed input this function had just accepted (round 1,
-    finding 1). So a caller who recomputes the ratio from ``i_vv``/``i_vh`` may see the
-    last bits differ from ``rho_v``; the stored value is the one that was validated.
+    on the re-read value would therefore NaN input this function had just accepted. So a
+    caller who recomputes the ratio from ``i_vv``/``i_vh`` may see the last bits differ
+    from ``rho_v``; the stored value is the one that was validated.
     """
     if not (0.0 <= rho_v < 0.75):
         raise ValueError(
@@ -1917,7 +2164,7 @@ def rod_diffusion(length_m: float, diameter_m: float, temperature_K: float,
     if not phys.rod_aspect_ratio_valid(p):
         raise ValueError(
             f"axial ratio p = L/d = {p:.3g} is outside the rod model's validity "
-            f"range 2 < p < 30 (Theory-and-Equations-Guide §3.6.5); pick different "
+            f"range 2 < p < 30 (Theory Guide §3.6.5); pick different "
             f"L, d.")
     nu, delta_perp = phys.rod_end_corrections(p)
     d_t = phys.rod_translational_diffusion(length_m, diameter_m,
@@ -1936,10 +2183,8 @@ def sphere_diffusion(radius_m: float, temperature_K: float,
     The sphere is the DPLS shape model with ONE unknown, which is what makes it the
     natural control for the other two: R from D_r and R from D_t must agree, so
     ``analysis.depolarization.sphere_dimensions_from_diffusion`` must return a
-    sphericity ratio of 1. The strict builder once took 'rod' and 'ellipsoid' only, so
-    the sphere inverse was reachable no other way than by hand-computing D_r and calling
-    the lower-level ``build_ddls_set_from_diffusion`` -- the one model whose ground truth
-    is exact had no generator path.
+    sphericity ratio of 1. This wrapper is the strict builder's sphere path, so that
+    exact ground truth is reachable without hand-computing D_r.
     """
     d_t = phys.stokes_einstein_diffusion_coefficient(
         radius_m, temperature_K, viscosity_Pa_s)
@@ -1992,9 +2237,9 @@ def vh_effective_population(d_t, d_r, *, wavelength_nm: float,
     carries the rotational term. The effective radius is pure bookkeeping (never written
     out); reading it back as a "size" is meaningless -- DDLS works with decay rates.
 
-    ``d_t`` and ``d_r`` may be scalars (one body: the historical behaviour, unchanged)
-    or EQUAL-LENGTH sequences (a polydisperse body: one rate pair per component, with
-    ``weights``, default equal). The polydisperse form is built component by component
+    ``d_t`` and ``d_r`` may be scalars (one body) or EQUAL-LENGTH sequences (a
+    polydisperse body: one rate pair per component, with ``weights``, default
+    equal). The polydisperse form is built component by component
     rather than by spreading one effective radius, because D_t and D_r do not scale
     with the same power of the dimension -- D_t goes as 1/R and D_r as 1/R^3 for a
     sphere -- so a log-normal spread of the EFFECTIVE radius is not the spread any real
@@ -2029,10 +2274,12 @@ def vh_effective_population(d_t, d_r, *, wavelength_nm: float,
 class DDLSSet:
     """A paired VV + VH multi-angle correlogram set for DDLS (rotational diffusion).
 
-    VV carries only translation (Gamma = q^2 D_t); VH carries the extra 6 D_r rotational
-    term. Ground truth (shape, dimensions, D_t, D_r, axial ratio, Rh_t) is stored for the
-    readout; the analysis recovers D_r = (Gamma_VH - Gamma_VV)/6 and D_t from the VV
-    channel. ``dims_nm`` is (L, d) for a rod and (a, b) for an ellipsoid.
+    VV carries only translation (Gamma = q^2 D_t) unless a rotating share of its amplitude
+    is planted (`build_ddls_set_from_diffusion`'s `vv_rotating_share`); VH carries the
+    extra 6 D_r rotational term. Ground truth (shape, dimensions, D_t, D_r, axial ratio,
+    Rh_t) is stored for the readout; the analysis reads D_t off the VV runs and D_r off
+    the VH runs (`analysis.depolarization.analyze_ddls`). ``dims_nm`` is (L, d) for a rod
+    and (a, b) for an ellipsoid.
     """
     vv: MultiAngleDLS
     vh: MultiAngleDLS
@@ -2066,7 +2313,8 @@ def build_ddls_set_from_diffusion(d_t_m2_s, d_r_rad2_s, *,
                                   concentration_g_per_mL: float = 0.0,
                                   weights: Optional[Sequence[float]] = None,
                                   size_spread_cv: float = 0.0,
-                                  baseline: float = 0.0) -> DDLSSet:
+                                  baseline: float = 0.0,
+                                  vv_rotating_share: float = 0.0) -> DDLSSet:
     """Paired VV/VH multi-angle set from the two diffusion rates directly.
 
     The primitive form. DDLS measures RATES -- Gamma_VV = q^2 D_t and
@@ -2094,15 +2342,14 @@ def build_ddls_set_from_diffusion(d_t_m2_s, d_r_rad2_s, *,
     depends on c. It is settable because the workspace groups a sample WITHOUT
     concentration (core.workspace.sample_group_key), so two sets at two concentrations
     land in one sample, and generating that pair is the only way to exercise the
-    identity refusal in the controller's DDLS averaging. Default 0.0 = the historical
-    value, so an existing call's artifact is unchanged.
+    identity refusal in the controller's DDLS averaging. Default 0.0.
 
     POLYDISPERSE SETS. ``d_t_m2_s`` and ``d_r_rad2_s`` may
     each be a SEQUENCE of equal length -- one rate pair per component of a size
     distribution -- with ``weights`` (default equal). Both channels are then genuine
-    multi-population sums rather than single exponentials, which is the condition every
-    DDLS set lacked: each was one monodisperse body, VV a single population and VH a
-    single effective one. The reported scalar ``d_t_m2_s`` / ``d_r_rad2_s`` on the
+    multi-population sums rather than the single exponentials of a monodisperse body
+    (VV one population, VH one effective one). The reported scalar
+    ``d_t_m2_s`` / ``d_r_rad2_s`` on the
     result are the WEIGHTED MEANS, because both channels' first cumulants are linear in
     the rates (Gamma_VV = q^2 <D_t>; Gamma_VH = q^2 <D_t> + 6 <D_r>), so those means are
     exactly what an ideal analysis of the pair recovers. ``size_spread_cv`` is carried
@@ -2110,8 +2357,16 @@ def build_ddls_set_from_diffusion(d_t_m2_s, d_r_rad2_s, *,
     sets it from the spread it actually applied.
 
     ``baseline`` plants the same flat g2-1 offset as :func:`build_correlogram` on BOTH
-    channels' correlograms (0.0 = none, so an existing call's artifact is unchanged),
-    which is what lets a DDLS run be checked against a user-placed baseline region.
+    channels' correlograms (0.0 = none), which is what lets a DDLS run be checked
+    against a user-placed baseline region.
+
+    ``vv_rotating_share`` plants the VV field correlation of an optically anisotropic
+    particle: a share f of its amplitude decays at q^2 D_t + 6 D_r, the rest at q^2 D_t.
+    Berne & Pecora 2000, Eq. 7.3.17, p. 122, prints the VV function as that sum of two
+    exponentials, weights alpha^2 and (4/45) beta^2; f is given here directly, the second
+    weight's share of the two. The rotating part is the VH channel's own population
+    (`vh_effective_population`), at each component's weight. 0.0 (the default) plants the
+    single VV exponential exactly as before; f must lie in [0, 1).
     """
     dims = ((float('nan'), float('nan')) if dims_nm is None
             else (float(dims_nm[0]), float(dims_nm[1])))
@@ -2131,9 +2386,17 @@ def build_ddls_set_from_diffusion(d_t_m2_s, d_r_rad2_s, *,
     if not (np.all(np.isfinite(w)) and np.all(w > 0)):
         raise ValueError("weights must all be positive and finite.")
     w = w / w.sum()
-    # The reported truth is the weighted mean, which is what each channel's first
-    # cumulant recovers -- both Gammas are linear in the rates. For one component this
-    # is the component itself, bit for bit, so a monodisperse call is unchanged.
+    f_rot = float(vv_rotating_share)
+    if not (0.0 <= f_rot < 1.0):
+        raise ValueError(
+            f"vv_rotating_share is the share of the VV amplitude that decays with the "
+            f"rotation, 0 <= f < 1; got {vv_rotating_share!r}.")
+    # The reported truth is the weighted mean, which is what the VH channel's first
+    # cumulant recovers -- its Gamma is linear in the rates -- and the VV channel's at
+    # f = 0; at f > 0 the VV first cumulant is q^2 D_t + f 6 D_r (derived from Berne &
+    # Pecora 2000, Eq. 7.3.17), whose slope against q^2 is the planted D_t and whose
+    # intercept is f 6 D_r. For one component this is the component itself, bit for bit,
+    # so a monodisperse call is unchanged.
     d_t = float(d_ts[0]) if d_ts.size == 1 else float(np.sum(w * d_ts))
     d_r = float(d_rs[0]) if d_rs.size == 1 else float(np.sum(w * d_rs))
     rh_t_nm = phys.stokes_einstein_rh(d_t, temperature_K, viscosity_Pa_s) * 1e9
@@ -2146,13 +2409,22 @@ def build_ddls_set_from_diffusion(d_t_m2_s, d_r_rad2_s, *,
         rh_nm=phys.stokes_einstein_rh(float(dt_i), temperature_K,
                                       viscosity_Pa_s) * 1e9, weight=float(w_i))
         for dt_i, w_i in zip(d_ts, w, strict=True)]
+    rotating = vh_effective_population(d_ts, d_rs, wavelength_nm=wavelength_nm,
+                                       n_solvent=n_solvent, temperature_K=temperature_K,
+                                       viscosity_Pa_s=viscosity_Pa_s, weights=w)
+    if f_rot == 0.0:
+        vv_at_angle = vv_pops
+    else:
+        def vv_at_angle(angle_deg: float) -> List[SyntheticPopulation]:
+            # Eq. 7.3.17's two terms: the translating share at q^2 D_t, the rotating share
+            # at q^2 D_t + 6 D_r, each component at its own weight.
+            return ([replace(pop, weight=(1.0 - f_rot) * pop.weight) for pop in vv_pops]
+                    + [replace(pop, weight=f_rot * pop.weight)
+                       for pop in rotating(angle_deg)])
     vv = build_multi_angle_dls(
-        vv_pops, noise_level=0.0, label=f'{label} VV', seed=seed, **common)
+        vv_at_angle, noise_level=0.0, label=f'{label} VV', seed=seed, **common)
     vh = build_multi_angle_dls(
-        vh_effective_population(d_ts, d_rs, wavelength_nm=wavelength_nm,
-                                n_solvent=n_solvent, temperature_K=temperature_K,
-                                viscosity_Pa_s=viscosity_Pa_s, weights=w),
-        noise_level=vh_noise_level, label=f'{label} VH',
+        rotating, noise_level=vh_noise_level, label=f'{label} VH',
         seed=(None if seed is None else seed + 500_000), **common)
     poly = d_ts.size > 1
     return DDLSSet(vv=vv, vh=vh, shape=shape, dims_nm=dims,
@@ -2234,16 +2506,15 @@ def _ddls_set_for_shape(*, shape, dims_nm, angles_deg, wavelength_nm, n_solvent,
                         baseline: float) -> DDLSSet:
     """`build_ddls_set`'s body, with the flat offset the rates-first builder plants.
 
-    Private so the strict builder keeps its exact signature
-    (`test_the_strict_builders_kept_their_exact_signature`) while the Depolarized artifact
-    can still carry the generator's Baseline offset: the offset is applied by
+    Private so the strict builder keeps its exact public signature while the Depolarized
+    artifact can still carry the generator's Baseline offset: the offset is applied by
     `build_ddls_set_from_diffusion`, the one place a DDLS set's correlograms are built,
     after the strict shape checks here have run."""
     x_nm, y_nm = float(dims_nm[0]), float(dims_nm[1])
     if shape == 'sphere' and x_nm != y_nm:
         raise ValueError(
             f"a sphere has ONE dimension: pass dims_nm=(R, R); got "
-            f"({x_nm!r}, {y_nm!r}). Two different semi-axes is an ellipsoid -- use "
+            f"({x_nm!r}, {y_nm!r}). Two different semi-axes is an ellipsoid — use "
             f"shape='ellipsoid'.")
     if not (math.isfinite(size_spread_cv) and size_spread_cv >= 0):
         raise ValueError(
@@ -2251,9 +2522,9 @@ def _ddls_set_for_shape(*, shape, dims_nm, angles_deg, wavelength_nm, n_solvent,
     # Refused, not clamped, and refused for the SPREAD as a whole rather than for the
     # array index that happens to break first. The grid spans +/-3 sigma_ln, so a
     # two-point grid is nothing but its own tails and a one-point grid is only the LOWER
-    # tail -- `np.geomspace(lo, hi, 1)` returns `[lo]`, which made a 40 nm sphere at
-    # CV 0.3 report D_t 2.4x its monodisperse value while `component_weights` still said
-    # monodisperse. Below three points there is no interior point to be a median of.
+    # tail -- `np.geomspace(lo, hi, 1)` returns `[lo]`, so the set would report the lower
+    # tail's D_t while `component_weights` still said monodisperse. Below three points
+    # there is no interior point to be a median of.
     if size_spread_cv > 0 and n_size_grid < 3:
         raise ValueError(
             f"n_size_grid must be at least 3 to represent a spread (the grid spans "
@@ -2404,11 +2675,11 @@ ALPHA_SELECTION_CASES = [
 # ===========================================================================
 # Form-factor SETS (SLS form-factor P(q) + paired DLS) for Cross-Sample
 # ===========================================================================
-# Each sample is an SLS form-factor set + a paired multi-angle DLS whose Rh is set
-# from a textbook rho = Rg/Rh for that shape, so loading the pair, fitting the form
-# factor for Rg and a cumulant/Gamma-q2 for Rh, and pairing them on the Cross-Sample
-# tab reproduces a known rho shape verdict. The panel deliberately exercises the
-# different axes of the cross-sample tagging/validation system (see parameters.txt).
+# Each sample is an SLS form-factor set + a paired multi-angle DLS whose Rh is Rg / rho for
+# a target rho, so fitting the form factor for Rg and a cumulant/Gamma-q2 for Rh and pairing
+# them on the Cross-Sample tab reproduces a known rho shape verdict. Two targets are not the
+# body's own rho (build_form_factor_series says which). The panel exercises the cross-sample
+# tagging axes (test-data/Synthetic/Form-Factor/parameters.txt lists them).
 _FF_SPHERE_RG_K = 0.4          # hard-sphere Rg = k * Mw^(1/3) (constant-density sphere), nm
 _FF_SPHERE_RG_NU = 1.0 / 3.0
 _FF_RHO_SPHERE = 0.775         # sqrt(3/5): hard sphere
@@ -2420,16 +2691,34 @@ _FF_RHO_ROD = 2.5              # extended / rod-like
 def build_form_factor_series() -> Dict[str, dict]:
     """``{name: dict(mw, rg, rh, a2, model, params, rho, verdict, role, calibrated,
     single_conc, degenerate)}`` — a panel of form-factor SLS sets, each paired with a DLS
-    Rh chosen for that shape's textbook rho, to drive the Cross-Sample ρ / scaling /
+    Rh set from a target rho, to drive the Cross-Sample ρ / scaling /
     degenerate-selection surfaces from loadable data. ``rh`` is derived (rg / rho) so the
     ρ shape verdict is what's under test. ``params`` holds the model's shape parameters
-    (axial ratio / core+outer radii + contrasts); ``degenerate`` is False, 'divergent'
-    (ellipsoid: per-solution picks, no consensus) or 'consensus' (core-shell: Rg agree).
+    (axial ratio / core+outer radii + contrasts); ``degenerate`` is the fit's expected
+    `degenerate` flag: True for the core-shell, whose shape the data leave ambiguous, so
+    Cross-Sample offers its Rg and Mw across every shape the data allow and each solution as
+    an explicit pick; False elsewhere, the ellipsoid included, whose fit lists several
+    solutions and excludes every rival of its best.
+
+    The target rho is the shape's textbook value for the coil and the spheres. For two
+    samples it is NOT the body's own: they are fixtures that drive a verdict label, not
+    physical bodies, and their Rh is smaller than the body that carries it.
+
+    * 'FF ellipsoid' (axial ratio 3, Rg 120 nm) plants rho = 2.5 for the 'rod / extended'
+      label, so Rh = 48 nm against the body's own 81 nm equatorial semi-axis; the
+      program's ellipsoid translational diffusion
+      (`physics.constants.ellipsoid_translational_diffusion`) gives this body
+      Rh ≈ 130 nm, rho ≈ 0.92.
+    * 'FF core-shell' (outer radius 90 nm) plants rho = 1.0 for the 'dendrimer / soft
+      sphere' label, so Rh equals its contrast-weighted Rg, about 65 nm, inside the
+      90 nm outer radius.
+
+    Making them physical would move their verdicts, which is what they exist to show.
     """
     from analysis.form_factor import core_shell_contrast_weighted_rg
     series: Dict[str, dict] = {}
 
-    # --- shape-verdict panel (one Mw each; rho set to the shape's textbook value) -------
+    # --- shape-verdict panel (one Mw each; rho the verdict each fixture targets) --------
     series['FF coil'] = dict(
         mw=8.0e5, rg=55.0, a2=8.0e-5, model='debye', params={},
         rho=_FF_RHO_COIL, verdict='random (Gaussian) coil', role=None,
@@ -2438,17 +2727,17 @@ def build_form_factor_series() -> Dict[str, dict]:
         mw=3.0e6, rg=120.0, a2=5.0e-5, model='ellipsoid',
         params=dict(ellipsoid_axial_ratio=3.0),
         rho=_FF_RHO_ROD, verdict='rod / extended', role=None,
-        calibrated=True, single_conc=False, degenerate='divergent')
-    # Rc35/Ro90 puts qRg high enough (~2) that the two-radius fit is degenerate, but the
-    # solutions AGREE on the contrast-weighted Rg -> the "size determined, shape ambiguous"
-    # consensus candidate is offered (Part C). (A smaller core-shell resolves to one solution.)
+        calibrated=True, single_conc=False, degenerate=False)
+    # At Rc35/Ro90 (qRg ~2) a second pair of radii fits within one standard error of the
+    # planted one, so the shape is ambiguous: Cross-Sample offers the Rg and Mw across every
+    # shape the data allow, and each solution as an explicit pick.
     _rc, _ro, _m1, _m2 = 35.0, 90.0, 1.20, 1.05
     _cs_rg = float(core_shell_contrast_weighted_rg(_rc, _ro, _m1, _m2))
     series['FF core-shell'] = dict(
         mw=4.0e6, rg=round(_cs_rg, 3), a2=6.0e-5, model='core_shell',
         params=dict(r_core_nm=_rc, r_outer_nm=_ro, m1=_m1, m2=_m2),
         rho=_FF_RHO_SOFT, verdict='dendrimer / soft sphere', role=None,
-        calibrated=True, single_conc=False, degenerate='consensus')
+        calibrated=True, single_conc=False, degenerate=True)
 
     # --- model-dependent scaling series (homologous hard spheres, Rg ~ Mw^(1/3)) --------
     # Tagged Linear so the Cross-Sample scaling plot fits nu ~ 1/3 on a MODEL-DEPENDENT Rg
@@ -2473,13 +2762,13 @@ def build_form_factor_series() -> Dict[str, dict]:
         calibrated=False, single_conc=False, degenerate=False)
 
     # --- large-Mie latex (the wrong-basin regime) ---------------------------------------
-    # A latex sphere (m = 1.585/1.33 ~ 1.19) at Rg 250 nm puts qRg ~ 7.5, past the first Mie
+    # A latex sphere (m = 1.585/1.3348 ~ 1.19) at Rg 250 nm puts qRg ~ 7.5, past the first Mie
     # minimum -- the regime where a single-seed Mie fit can land in a WRONG basin with Mw
     # 50-99% off while still reading reliable. Committed so that regime is reachable from
     # in-app ground truth and any grid/tolerance change is exercised end-to-end. Expect the
     # deep-minimum flag: Rg recovers exactly, Mw/A2 read ill-conditioned. Kept LAST -- the
     # per-sample SLS seeds are drawn sequentially from one RNG stream in dict order, so
-    # appending (never inserting) keeps the earlier committed files byte-identical.
+    # appending (never inserting) leaves the earlier samples' generated files byte-identical.
     series['FF Mie latex'] = dict(
         mw=6.0e5, rg=250.0, a2=2.0e-4, model='mie',
         params=dict(m=1.585 / DEFAULT_N_SOLVENT),

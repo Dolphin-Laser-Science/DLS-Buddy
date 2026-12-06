@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from collections import namedtuple
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import AbstractSet, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
@@ -16,6 +16,7 @@ from matplotlib.figure import Figure
 from plotting.plots import (plot_correlogram_fit_line, plot_correlogram_scaled,
                             display_factor as _disp_factor)
 from core import units as U
+from core.notes import Note
 from core.naming import measurement_display_name, measurement_hover_card, sample_display_name
 from gui.plot_controls import (LazyCanvas, make_split_panels, make_canvas_expanding,
                                make_vertical_plot_stack, pin_under_column, COLUMN_STACK_STRETCH,
@@ -28,7 +29,7 @@ from gui.notes_block import NotesBlock
 from gui.plot_overlays import show_plot_placeholder, PLACEHOLDER_GRAY
 from gui.theme import ThemedLabel
 from gui.widgets import MeasurementPicker, marker_swatch, NAME_COL_MAX_W, RichTextHeaderView
-from gui.worker import BUSY_NOTICE, runner
+from gui.worker import BUSY_NOTICE, finished_notice, runner
 from core.formatting import format_fixed_sig
 
 from gui.dls.region import _region_fit_kwargs
@@ -37,8 +38,9 @@ from gui.dls.fits import (_CORR_METHODS, _FIT_METHODS, _CORR_RESULT_KINDS, _corr
 from gui.dls.common import (_STALE_HINT, _STALE_UNRUNNABLE, _widen_row_gap, _weighting_title,
                             _selection_export_names, _sample_label_of, _sample_prefixes,
                             _PICKER_HELP, _GROUP_FIELD_CONC, _GROUP_FIELD_ANGLE,
-                            _GROUP_PICKER_BULLETS, _left_out_lines)
-from gui.dls.tables import _vtable, _fill_vtable, _repoint_vtable, _reset_vtable, _RESULT_ROWS
+                            _GROUP_PICKER_BULLETS, _left_out_lines, _counted_weightings)
+from gui.dls.tables import (_vtable, _fill_vtable, _repoint_vtable, _reset_vtable, _RESULT_ROWS,
+                            _label_row)
 from gui.dls.legend import (_marker_legend_entries, _method_legend_entries,
                             _measurement_legend_entries, _draw_key, export_legend_dressing)
 from gui.dls.bases import _DeferredRepaint, _ResidualRatioMixin
@@ -105,6 +107,10 @@ def _delay_window_row() -> Tuple[QtWidgets.QWidget, QtWidgets.QLineEdit,
     row.setContentsMargins(0, 0, 0, 0)
     mn = QtWidgets.QLineEdit(); mn.setPlaceholderText('min')
     mx = QtWidgets.QLineEdit(); mx.setPlaceholderText('max')
+    for edit in (mn, mx):
+        edit.setToolTip('The delay window the fits read. Each end applies once you type '
+                        'or drag it; until then, or when left empty, each run uses its own '
+                        'first or last delay time there.')
     unit = QtWidgets.QComboBox(); unit.addItems(U.unit_options('time'))
     for w in (mn, mx, unit):
         row.addWidget(w)
@@ -121,27 +127,25 @@ def _delay_window_row() -> Tuple[QtWidgets.QWidget, QtWidgets.QLineEdit,
 # always-visible Cumulant + KWW tables and the single/double-into-status line.
 #
 # Every Rh row names its kind in the label: one angle at one concentration is APPARENT
-# (invariant 7), said where the number is read (ui_style_guide R5.3), and it is the whole
+# (invariant 7), said where the number is read, and it is the whole
 # qualifier -- WHICH average a cumulant fit reports (the scattered-intensity-weighted
 # harmonic mean) is the Theory-and-Equations Guide's to define (CLAUDE.md invariant 7).
 
 # Passive (nuance) tooltips for the cumulant order control and the μ₃ / μ₄ result rows.
-# They carry the WHOLE caution: the higher moments ship bare, with no per-value validity
+# They carry the caution: the higher moments ship bare, with no per-value validity
 # glyph, because their unreliability is a constant property of the method rather than a
-# per-run precondition (owner-ruled 2026-09-05; the ruling's home, its literature basis and
-# the measured magnitudes are on `CumulantResult`). No citation in the text (ui_style_guide
-# R6.1) -- the guide section is the pointer. Module constants so the GUI tier can assert them.
+# per-run precondition (its literature basis and the measured magnitudes are on
+# `CumulantResult`). No citation in the text, since in-program help points to the PDF
+# guides, never to literature -- the guide section is the pointer. Module constants so
+# the GUI tier can assert them.
 _CUMULANT_ORDER_TOOLTIP = (
     'Cumulant method only.\n'
     '1: the size (D) only.\n'
-    '2: adds the PDI; below PDI ≈ 0.3 order 2 is at least as precise as order 4, '
-    'except on clean data from PDI ≈ 0.2.\n'
-    '3: adds μ₃, a diagnostic; on a broad sample it can report a badly wrong PDI as '
+    '2: adds the PDI. Below PDI ≈ 0.3, order 2 is generally as precise as order 4.\n'
+    '3: adds μ₃, a diagnostic. On a broad sample it can report a badly wrong PDI as '
     'reliable.\n'
-    '4: adds μ₄; better than order 2 in Γ at PDI ≈ 0.6, and in both Γ and the PDI on '
-    'clean data at PDI ≈ 0.2–0.3.\n'
-    'Precision as measured on this program\'s synthetic benchmarks; see the '
-    'Theory-and-Equations-Guide §3.2.6.')
+    '4: adds μ₄. More precise than order 2 in Γ on a broad sample.\n'
+    'See the Theory Guide §3.2.6.')
 
 
 # The HEADLINE quantities of each method -- what the glance table shows, one row per
@@ -193,8 +197,8 @@ def _hide_shared_x(upper_ax):
 
     ONLY where the two panels genuinely share x. Applied to the DLS Distribution tab,
     whose panels are Rh (or Γ) over delay time τ, it strips the distribution's own
-    axis and leaves it above an axis for a different quantity -- which is what it did
-    until round `8fb4` caught it. The caller asserts the shared range; this helper
+    axis and leaves it above an axis for a different quantity. The caller asserts the
+    shared range; this helper
     cannot check it, since an axes carries no record of what its neighbour plots.
     """
     upper_ax.set_xlabel('')
@@ -203,6 +207,23 @@ def _hide_shared_x(upper_ax):
 
 # Columns in the "Fits to show" grid -- see the measurement at its construction.
 _LAYER_COLS = 4
+
+
+def _depolarized(controller, item_id: Optional[str]) -> Tuple[Note, ...]:
+    """The `vh_family` qualifier of one run's sizes when the run is VH-tagged
+    (`Controller.dls_measurement_polarization`), else nothing: read off the run, never
+    minted by its fit, as the pooled tabs read their line's. The Correlogram and
+    Distribution tabs' one reading."""
+    if item_id is None or controller.dls_measurement_polarization(item_id) != 'VH':
+        return ()
+    return (Note('vh_family'),)
+
+
+def _depolarized_title(controller, item_ids) -> Tuple[List[str], List[str]]:
+    """The words and clauses a table of single fits, one per id of `item_ids`, adds to its
+    title for the depolarized runs among them: the word once, "(k of n fits)" after it when
+    not every fit is one, as the table names a residual weighting (`_counted_weightings`)."""
+    return _counted_weightings([_depolarized(controller, iid) for iid in item_ids], 'fits')
 
 
 _GLANCE_COLS = {
@@ -274,26 +295,20 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         self.checklist = MeasurementPicker(
             self.controller, self.selection, kinds=('dls',),
             label_fn=measurement_display_name, header_fn=sample_display_name,
-            tooltip_fn=measurement_hover_card,
+            tooltip_fn=lambda lm: measurement_hover_card(lm, run_name=self.controller.current_run_name),
             help_text=_PICKER_HELP, help_bullets=_GROUP_PICKER_BULLETS,
             group_fields=(_GROUP_FIELD_CONC, _GROUP_FIELD_ANGLE))
         self.checklist.selectionChanged.connect(self._on_selection_changed)
 
         box = QtWidgets.QGroupBox('Parametric Fit')
         add_help_to_groupbox(box, 'Fit the correlogram to get a size (Rh).', bullets=[
-            'Pick a <b>method</b>, set the <b>delay window</b> (the τ range fitted), '
-            'then <b>Run</b>.',
+            'Pick a <b>method</b>, set the <b>delay window</b>, then <b>Run</b>.',
             'Drag the markers or type values: green carets (top) move the window, '
             'purple (bottom) the <b>baseline region</b>.',
-            'Neither applies until you move it; <b>Reset window + baseline</b> stops '
-            'applying both.',
-            '<b>Cumulant order</b>: 2 suits most samples; μ₃ and μ₄ are diagnostics, not '
-            'measurements of the sample.',
-            'A measurement with incomplete Data-tab parameters is left out; the status '
-            'line says what to enter.',
+            'Neither applies until you move it.',
+            '<b>Cumulant order</b>: 2 suits most samples.',
             '<b>Click</b> a ⚠ line or lettered value for what to do.',
-            'The Distribution sub-tab always reads this region, the others only with '
-            'their region box ticked (User-Manual §8.1.2).',
+            'The Distribution sub-tab always reads this region (Manual §8.1.2).',
         ])
         form = QtWidgets.QFormLayout(box)
         self.method_combo = QtWidgets.QComboBox()
@@ -303,12 +318,12 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
             'Cumulant: one average size and its spread (PDI), for a narrow, single '
             'population.\n'
             'Single/Double exponential: one or two distinct decay modes.\n'
+            'The double exponential cannot separate two rates closer than about a decade '
+            '(Theory Guide §3.3.2).\n'
             'Stretched Exponential (KWW): one broadened mode.\n'
-            'For full size distributions use the Distribution sub-tab (NNLS / CONTIN).\n'
-            'A Linear cumulant fit that bends back upward has left its range of validity; '
-            'the sample needs a distribution method.\n'
+            'A Linear cumulant fit that bends back upward has left its range of validity.\n'
             'What each method flags, how it reads the baseline region and how it weights '
-            'its residuals: Theory-and-Equations-Guide §3.1–3.3.')
+            'its residuals: Theory Guide §3.1–3.3.')
         self.method_combo.currentIndexChanged.connect(self._on_method_changed)
         form.addRow('Method:', self.method_combo)
         self.order_spin = QtWidgets.QSpinBox()
@@ -335,10 +350,10 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         # both touched flags, so the fits go back to their own per-file estimates.
         self.reset_region_button = QtWidgets.QPushButton('Reset window + baseline')
         self.reset_region_button.setToolTip(
-            'Put the delay window back to the full lag range and the baseline region '
-            'back to the last quarter of the lags, and stop applying either: until you '
-            'move a handle again each run keeps its own full lag range and each fit runs '
-            'as if no baseline region had been placed (Theory-and-Equations-Guide '
+            'Put the delay window back to the full delay axis and the baseline region '
+            'back to the last quarter of the lag channels, and stop applying either: until '
+            'you move a handle again, every run keeps its own full delay axis and is fitted '
+            'as if no baseline region had been placed (Theory Guide '
             '§3.1.3).')
         self.reset_region_button.clicked.connect(self._on_reset_region)
         form.addRow(self.reset_region_button)
@@ -360,23 +375,18 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         # It rides with the PLOT, not the left control column, and that is MEASURED: at
         # 1280x760 that column's three panes all sit at their floors (picker 200 px, its
         # own minimum; fit 120; results 300; of 636), so a fourth would overlap its
-        # children (R3.2), and in the scrolled fit pane the box sat below the fold.
+        # children, and in the scrolled fit pane the box sat below the fold.
         layers_box = QtWidgets.QGroupBox('Fits to show')
         add_help_to_groupbox(
             layers_box,
             'Draw any stored fit over the data, not just the Method box’s.',
             bullets=[
-                'An entry turns on once its fit <b>exists</b> for a ticked measurement: '
-                'the parametric fits from this tab’s <b>Run</b>, <b>Lognormal / NNLS / '
+                'An entry turns on once its fit <b>exists</b> for something ticked: the '
+                'parametric fits come from this sub-tab’s <b>Run</b>, <b>Lognormal / NNLS / '
                 'CONTIN</b> from the <b>Distribution</b> sub-tab’s.',
-                '<b>Color and point shape</b> are the measurement; <b>line style</b> is '
-                'the method, as on the Distribution sub-tab.',
-                'The <b>residual panel</b> shows the residuals of the fits ticked here.',
-                'A fit whose inputs changed reads <b>(stale)</b> and is not drawn; press '
-                '<b>Run</b> on its own sub-tab.',
-                'The <b>results table</b> follows the <b>Method</b> box, not this list.',
-                'The plot’s key names the methods; the figure <b>Save</b> writes also '
-                'names the measurements.',
+                '<b>Color and point shape</b> are the run; <b>line style</b> is the '
+                'method, as on the Distribution sub-tab.',
+                'More: Manual §8.2.1.',
             ])
         # Two columns: seven checkboxes in one column take ~140 px of a control column
         # whose results section is already floored at 300 px.
@@ -390,10 +400,8 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         for i, (label, key) in enumerate(_FIT_METHODS):
             cb = QtWidgets.QCheckBox(_fit_label(key))
             cb.setToolTip(
-                f'Draw the stored {label} fit of every ticked measurement over the '
-                'data, and its residuals in the panel beneath. Enabled once that fit '
-                'exists; the line style shown is this method’s, on both DLS '
-                'plot sub-tabs.')
+                f'Draw the stored {label} fit of every ticked run over the data, and its '
+                'residuals in the panel beneath.')
             cb.setEnabled(False)               # until a fit of this method exists
             cb.stateChanged.connect(self._on_layer_toggled)
             self.layer_checks[key] = cb
@@ -448,7 +456,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         rlay.addWidget(self.result_table)
         # The notes of the fits both tables show: one line per failed precondition, the
         # runs named or counted, and a marker on each value a line is about. Pinned under
-        # the column right below these results, in the flag's place (R8.6).
+        # the column right below these results, in the flag's place.
         self.notes_block = NotesBlock(what='runs')
         self.notes_block.watch(self.glance_table)
         self.notes_block.watch(self.result_table)
@@ -487,23 +495,23 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         # than floor it, so a literal clearing the content at the shipped font stops
         # clearing it at a larger one (measured: 272 px at 9 pt, 320 px at 18 pt, which
         # 150 % text scaling reaches). `make_vertical_plot_stack` takes the max of the
-        # two. A splitter handed less than a pane needs OVERLAPS its children (R3.2).
+        # two. A splitter handed less than a pane needs OVERLAPS its children.
         vstack = make_vertical_plot_stack(
             [self.checklist, fit_pane, results_section], sizes=[200, 250, 300],
             min_heights=[80, 120, 300], stretch=COLUMN_STACK_STRETCH)
         left.addWidget(vstack, 1)
 
         # Export, the status line and the reliability flag sit UNDER the scrolled
-        # control column, not inside it (style guide R8.6 and the §3 column template):
-        # a flag is an always-visible label (§5), and at the shipped window size the
-        # column is taller than its viewport, so whatever sits last scrolls out of view.
+        # control column, not inside it: a flag is an always-visible label, and at the
+        # shipped window size the column is taller than its viewport, so whatever sits
+        # last scrolls out of view.
         # Pinning also takes the word-wrapping labels out of the scrolled layout, so the
         # scroll area sizes the column to its minimums rather than to the widgets'
         # natural heights.
         self.status = QtWidgets.QLabel('')
         self.status.setWordWrap(True)
         # Operational flags only: a skipped run, a shown fit that failed with no note to
-        # say why (ui_style_guide §5). A fit's failed preconditions are the notes block's.
+        # say why. A fit's failed preconditions are the notes block's.
         self.flag_label = ThemedLabel('', role='error', bold=True)
         self.flag_label.setWordWrap(True)
         pin_under_column(splitter, self.export_button, self.status,
@@ -548,8 +556,11 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         promote_hint.setWordWrap(True)
         right.addWidget(promote_hint)
 
-    def reseed_from_settings(self) -> None:
-        self.order_spin.setValue(self.controller.settings.cumulant_order)
+    def reseed_from_settings(self, moved: Optional[AbstractSet[str]] = None) -> None:
+        """Seed the order box from Settings, when its field moved (`moved`; every field
+        when None)."""
+        if moved is None or 'cumulant_order' in moved:
+            self.order_spin.setValue(self.controller.settings.cumulant_order)
 
     def reshow(self) -> None:
         """Re-read what the controller holds after a Settings apply, whose clear may have
@@ -674,8 +685,8 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
     # ---- the drawable fits: this tab's, plus the ones the Distribution tab owns ----
     def _stored_fits(self) -> Dict[Tuple[str, str], Dict]:
         """Every stored fit available for the TICKED set, keyed `(iid, method)`, each
-        carrying the staleness verdict of the tab that RAN it -- per item 8's rule that
-        staleness is judged by its owner.
+        carrying the staleness verdict of the tab that RAN it: a fit's staleness is judged by
+        that tab, never by this one.
 
         For the four parametric methods that is this tab's per-fit signature comparison.
         For the three distribution methods it is the Distribution tab's own verdict,
@@ -698,8 +709,8 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
 
     def _shown_fits(self, stored: Optional[Dict] = None) -> List[Tuple[str, str, object]]:
         """`[(iid, method, result)]` for every fit the layers list has ticked, in
-        measurement order then method order, skipping the stale ones (item 8: a fit its
-        own tab marks stale is not drawn). The one ordering both the plot and the
+        measurement order then method order, skipping the stale ones (a fit its own tab
+        marks stale is not drawn). The one ordering both the plot and the
         residual panel beneath it iterate, so the two cannot disagree about which curve
         is which."""
         stored = self._stored_fits() if stored is None else stored
@@ -887,6 +898,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         self._redraw()
         self._refresh_tables()
         self._update_status()
+        finished_notice(self, f'{self.method_combo.currentText()} fit')
 
     @QtCore.Slot()
     def _on_export(self) -> None:
@@ -1159,11 +1171,11 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
                 markeredgewidth=0, transform=htrans, clip_on=False, zorder=6)[0]
 
         # Only the first line of each kind carries a legend label, so the legend
-        # shows one "τ window" and one "baseline region" entry.
+        # shows one "delay window" and one "baseline region" entry.
         if r.tau_min_s is not None:
             self._markers['tau_min'] = self.main_ax.axvline(
                 r.tau_min_s * tfac, color=self._WIN_COLOR, ls=':', lw=1.4,
-                label='τ window (fit range)')
+                label='delay window (fit range)')
             self._handle_glyphs['tau_min'] = _caret(
                 r.tau_min_s * tfac, 'v', self._WIN_COLOR, self._WIN_HANDLE_Y)
         if r.tau_max_s is not None:
@@ -1245,7 +1257,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
             self.figure.legends.clear()   # outlives ax.clear(); would float alone
             set_plot_export_dressing(self.canvas, None)   # ... and so does this
             self._placeholder = show_plot_placeholder(
-                self.figure, self.canvas, 'Tick a measurement to plot',
+                self.figure, self.canvas, 'Tick a run to plot',
                 axes=(self.main_ax, self.resid_ax, *self.side_axes))
             return
         for ax in (self.main_ax, self.resid_ax, *self.side_axes):
@@ -1272,7 +1284,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         for iid, key, res in shown:
             fits_by_meas.setdefault(iid, []).append((key, res))
         # main view: every ticked measurement's data ONCE, then each of its ticked fits.
-        # Colour and marker are the MEASUREMENT (item 3); line style is the METHOD.
+        # Colour and marker are the MEASUREMENT; line style is the METHOD.
         for iid, (tau, g2) in self._raw.items():
             col = self.selection.color_for(iid)
             plot_correlogram_scaled(tau, g2, ax=self.main_ax, xscale=xs,
@@ -1351,9 +1363,10 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         key_entries = _method_legend_entries(methods) + _marker_legend_entries(
             self.main_ax)
         # A fit whose own `success` is False drew a SEED estimate, not a fit, and the
-        # saved image must not present it as fitted (module docstring, owner-ruled).
-        # This tab draws the Distribution tab's stored fits now, so it inherits that
-        # duty; `_shown_fits` hands back the result objects, which carry `success`.
+        # saved image must not present it as fitted (the package docstring's one
+        # exception, `gui/dls/__init__.py`). This tab draws the Distribution tab's stored
+        # fits now, so it inherits that duty; `_shown_fits` hands back the result
+        # objects, which carry `success`.
         failed = {}
         for iid, key, res in shown:
             if not getattr(res, 'success', True):
@@ -1385,7 +1398,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         cell is empty by construction, but with nothing to its right the residual axes
         SPILLS into it: measured 1015 px against a cell starting at 1003 px at
         1600x1020, and 1372 against 1351 at 1920x1080, so a key anchored at the cell's
-        left edge printed over the residual plot (owner report, 2026-09-19). It did not
+        left edge printed over the residual plot. It did not
         at 1280x760, which is why the shipped screenshots did not show it. The side
         views never spill -- they have the residual's own row beneath them -- and they
         are the column the key visually belongs to.
@@ -1451,7 +1464,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         g.clear()
         g.setColumnCount(1 + len(cols))
         g.setRowCount(len(ids))
-        g.setHorizontalHeaderLabels(['Measurement', *[h for h, _idx in cols]])
+        g.setHorizontalHeaderLabels(['Run', *[h for h, _idx in cols]])
         for r, iid in enumerate(ids):
             lm = ws[iid]
             name = QtWidgets.QTableWidgetItem(measurement_display_name(lm))
@@ -1459,7 +1472,7 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
             # reader who cannot use the colour (`marker_swatch`, WCAG 1.4.1).
             name.setIcon(marker_swatch(self.selection.color_for(iid),
                                        self.selection.marker_for(iid)))
-            name.setToolTip(measurement_hover_card(lm))
+            name.setToolTip(measurement_hover_card(lm, run_name=self.controller.current_run_name))
             g.setItem(r, 0, name)
             for c in range(1, 1 + len(cols)):
                 g.setItem(r, c, QtWidgets.QTableWidgetItem('—'))
@@ -1506,8 +1519,13 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         # Before the cells, so each cell's marker letter is the line's.
         self.notes_block.show_notes(shown)
         self._block_fits = {id(res) for _name, res in shown}
-        # The fits' residual weighting, when it is not the default, in the table's title.
+        # The fits' residual weighting, when it is not the default, in the table's title,
+        # and the depolarized runs among them, counted as the weighting is.
         words, clauses = _weighting_title([res for _name, res in shown])
+        vh_words, vh_clauses = _depolarized_title(
+            self.controller, [iid for iid, res in fits if res is not None])
+        words = [*words, *vh_words]
+        clauses = '\n'.join(t for t in (clauses, *vh_clauses) if t)
         title = getattr(self, '_results_title', self.results_label.text())
         self.results_label.setText(f'{title}, {", ".join(words)}' if words else title)
         self.results_label.setToolTip(clauses)
@@ -1534,13 +1552,22 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
         else:
             self.focus_label.setText(
                 f'Details — {measurement_display_name(ws[focus])}')
-            self.focus_label.setToolTip(measurement_hover_card(ws[focus]))
+            self.focus_label.setToolTip(
+                measurement_hover_card(ws[focus], run_name=self.controller.current_run_name))
         res = self._fit_for(focus) if focus is not None else None
         if res is None:
             _reset_vtable(self.result_table)
             return
         _fill_vtable(self.result_table, self._result_values(key, res, sig))
+        # A depolarized run's sizes (the rows a whole-fit note reaches, `_value_sources`)
+        # say so on their labels, as a pooled line through VH rates does; any other run's
+        # rows keep the labels `_rebuild_tables` set just before this.
+        vh = _depolarized(self.controller, focus)
+        rows = _RESULT_ROWS.get(key, [])
         for r, source in enumerate(self._value_sources(key, res)):
+            head = self.result_table.item(r, 0)
+            if vh and head is not None and source[2] and r < len(rows):
+                _label_row(head, rows[r], None, (), whole=False, extra=vh)
             it = self.result_table.item(r, 1)
             if it is not None:
                 self._mark(it, *source)
@@ -1577,12 +1604,11 @@ class _CorrelogramTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget):
                 return q(value)
 
             # PDI cell: the value with ✓ when it is valid; 'unmeasured (order 1)' for an
-            # order-1 fit (no mu2 term), 'n/a' for a failed one. A PDI above the limit
-            # takes the notes block's marker (`_fill_tables`); a negative one keeps its
-            # own glyph, a verdict the fit carries with no note.
+            # order-1 fit (no mu2 term), 'n/a' for a failed one. A PDI that fails its
+            # verdict, above the limit or below zero, is the bare value, and the note
+            # naming why adds the notes block's marker (`_fill_tables`).
             if math.isfinite(res.pdi):
-                pdi_cell = (f'{q(res.pdi)} ✓' if res.pdi_valid
-                            else f'{q(res.pdi)} ⚠<0' if res.pdi < 0 else q(res.pdi))
+                pdi_cell = f'{q(res.pdi)} ✓' if res.pdi_valid else q(res.pdi)
             else:
                 pdi_cell = moment_cell(res.pdi, 2)
             # Rh cell: the bare value; a failed precondition about it adds the notes

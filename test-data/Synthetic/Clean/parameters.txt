@@ -6,9 +6,9 @@ System: PEG in water, calibrated against a toluene standard.
 GLOBAL PARAMETERS (the Data-tab confirmation step; the Quickstart Guide walks through it):
   Solvent                 : water   (pick it from the Solvent name dropdown, under
                                      "Measured properties")
-  Solvent refractive index: 1.3348  (proposed by the program when you pick water;
-                                     the set was generated with 1.33 -- either is fine)
-  Viscosity               : 0.891 mPa.s (proposed likewise; generated with 0.89 cP)
+  Solvent refractive index: 1.3348  (the solvent library's, which the program
+                                     supplies when you pick water)
+  Viscosity               : 0.891 mPa.s (likewise)
   Temperature             : 25.0 C  (298.15 K)
   Wavelength              : 532 nm
   dn/dc                   : 0.135 mL/g
@@ -16,7 +16,7 @@ GLOBAL PARAMETERS (the Data-tab confirmation step; the Quickstart Guide walks th
 SLS CALIBRATION (enter in the SLS tab calibration panel):
   Standard                : toluene   (geometry VU)
   Standard refractive index: 1.49956   (the program proposes this from its solvent
-                                        library at 532 nm / 25 C -- accept it)
+                                        library at 532 nm / 25 C — accept it)
   Calibrant intensity     : 100000  at 90 deg
   Dark count rate         : 0
   (the program then computes k_c = 3.1496e-10)
@@ -31,10 +31,16 @@ Notes:
     c=0 plus 5 concentrations x 12 angles). Enter polymer name + temperature.
   - The SLS Guinier file is the SAME data in Brookhaven's other .csv layout:
     one angular scan plus the solvent blank measured beside it. It loads as TWO
-    measurements. That layout records no concentration and no dn/dc, so enter
+    runs. That layout records no concentration and no dn/dc, so enter
     polymer name + temperature AND:
         concentration = 0.6 mg/mL   (for the sample, not the blank)
         dn/dc         = 0.135 mL/g
+  - Load one sample's files at a time, give them a solute name, solvent and
+    temperature, then press Update before loading the next sample's. Each
+    press of a load button makes a sample of its own unless its files state
+    the solute, solvent, temperature and wavelength; to make two samples one,
+    give both the same four and press Update, or right-click one in the
+    sidebar and choose Merge into.
   - To pair rho = Rg/Rh for a sample, give its DLS and SLS files the SAME
     polymer name + solvent + temperature so they group into one sample.
   - The two-column trace loads via the Utilities > Traces tab (time = s,
@@ -55,13 +61,13 @@ GROUND TRUTH (what the analyses should recover):
     (intensity weights ~1 : 2). Use CONTIN or NNLS to resolve them.
 
   rho = Rg/Rh ~ 1.5 for every series sample (the THETA-solvent linear-coil
-    value; a good-solvent coil sits nearer 1.78 -- the series pairs this rho
+    value; a good-solvent coil sits nearer 1.78 — the series pairs this rho
     with a good-solvent size exponent, and the two are not made consistent).
   Rg-Mw scaling exponent nu ~ 0.585; A2-Mw exponent ~ -0.2.
     The SLS sets follow the Zimm form exactly, so a Zimm fit recovers the planted
     Rg at any qRg while a Berry fit is biased past qRg ~ 1. Cross-Sample Scaling
     fits Zimm and switches to Berry where the Zimm Rg is flagged past the qRg
     limit, so on PEG 1M and 3M it reports the smaller Berry Rg and an exponent
-    near 0.5, not the planted 0.585.
+    of about 0.52-0.54 (measured 2026-11-07), not the planted 0.585.
   DLS shows a mild concentration dependence (kD ~ +30 mL/g), so the
   D-vs-c extrapolation has a small positive slope (PEG 1M has 3 concs).

@@ -31,7 +31,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from gui.theme import token
 
 # Qt word-wraps a tooltip only when it is rich text, and its own rich-text width is too narrow
-# to read (ui_style_guide R6.10); so a plain tooltip whose longest line is wider than this is
+# to read; so a plain tooltip whose longest line is wider than this is
 # shown as a block of this width, and a shorter one as it is.
 TOOLTIP_WRAP_PX = 420
 
@@ -222,7 +222,7 @@ def section_header(title: str, help_text: str = '', *,
 def add_help_to_groupbox(box: QtWidgets.QGroupBox, help_text: str = '', *,
                          bullets: Optional[Sequence[str]] = None) -> HelpBadge:
     """Float a "?" `HelpBadge` right after a QGroupBox's title, the place
-    `section_header` puts it (GUI style guide §6). Returns the badge. (Qt group-box
+    `section_header` puts it. Returns the badge. (Qt group-box
     titles can't host child widgets, so the badge is a free child positioned in the
     box's `resizeEvent` shim.) The title's rectangle comes from the style, so the badge
     follows the title's real width and font; a box too narrow for both keeps the badge

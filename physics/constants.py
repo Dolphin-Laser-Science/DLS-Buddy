@@ -2,10 +2,14 @@
 physics/constants.py
 ====================
 
-All physical constants and formulas used by the light scattering analysis
-platform. Every number or equation that has physical meaning lives here and
-nowhere else. Analysis modules call these functions; they do not re-implement
-the physics themselves.
+Physical constants and the core light-scattering formulas, in sections: the
+fundamental constants (BOLTZMANN_K and AVOGADRO_NA, the exact SI values of CODATA
+2022 / NIST SP 961); the scattering vector q; the Stokes-Einstein relation;
+the toluene Rayleigh ratio by scattering geometry; the refractive-index
+correction; the optical constant K; the depolarization ratios, the Cabannes
+factor and the optical anisotropy; and the rod, sphere and ellipsoid diffusion
+models the depolarized analysis inverts. Analysis modules call these functions
+rather than re-implementing them.
 
 The functions in this module are deliberately simple: they take explicit
 numerical arguments and return explicit numerical results. There are no
@@ -14,49 +18,17 @@ etc.) because this platform never assumes anything about the experiment.
 
 Units contract
 --------------
-Functions in this module expect and return values in the canonical internal
-units defined in core/data_models.py. The calling code (parsers, analysis
-functions) is responsible for ensuring inputs have been converted before
-calling these functions. Units are documented explicitly on every function.
-
-Contents
---------
-Physical constants
-    BOLTZMANN_K         Boltzmann constant (J/K)
-    AVOGADRO_NA         Avogadro's number (mol^-1)
-
-Scattering geometry
-    scattering_vector_q         q in nm^-1 from angle, wavelength, n
-    scattering_vector_q_m       q in m^-1 (for Stokes-Einstein chain)
-
-Dynamic light scattering
-    stokes_einstein_rh          Rh from D, T, eta
-    stokes_einstein_diffusion_coefficient   D from Rh, T, eta (inverse)
-
-Static light scattering
-    rayleigh_ratio_toluene      Toluene R_theta (Takahashi 2019 @532; S&K 2021 @660)
-    refractive_index_correction Correction factor when solvent != standard
-    optical_constant_K          K = 4pi^2 n^2 (dn/dc)^2 / (Na lambda^4)
-
-Depolarized light scattering (static)
-    depolarization_ratio_unpolarized   rho_u from rho_v (and inverse)
-    depolarization_ratio_vertical      rho_v from rho_u
-    cabannes_isotropic_factor          V-incident: 1 - (4/3) rho_v (Chu 1991)
-    cabannes_isotropic_factor_natural  natural light: (6-7 rho_u)/(6+6 rho_u)
-    optical_anisotropy_squared         delta^2 from rho_v (Chu 1991)
-
-Change history
---------------
-2026-06-12  Initial implementation. (constants.py v1)
-            Implements: q (nm^-1 and m^-1), Stokes-Einstein, toluene
-            Rayleigh ratio (Sivokhin & Kazantsev 2021), refractive index
-            mismatch correction, optical constant K.
-2026-06-19  Depolarized light scattering (static) helpers. (constants.py v2)
-            Depolarization-ratio conversions (rho_u <-> rho_v), the Cabannes
-            isotropic factor for vertically polarized incident light
-            (R_iso = R_VV (1 - 4/3 rho_v); Chu 1991 Sec. 8.4.1.A) and for
-            natural light ((6-7 rho_u)/(6+6 rho_u); Coumou et al. 1964), and the
-            optical-anisotropy parameter delta^2 = 5 rho_v / (3 - 4 rho_v).
+Inputs follow the canonical internal units of core/data_models.py (wavelength
+in nm, angle in degrees, temperature in K, viscosity in Pa.s, a diffusion
+coefficient D_t in m^2/s and D_r in rad^2/s where a function takes one), with exceptions
+named in each function's signature and docstring: `rayleigh_ratio_toluene` and
+`toluene_temperature_extrapolation_reason` take temperature in degrees Celsius,
+the unit of the toluene tables; `optical_constant_K` takes dn/dc in mL/g; the
+shape models take lengths in m. Outputs carry the unit their use needs: q in
+nm^-1 (`scattering_vector_q`) or m^-1 (`scattering_vector_q_m`), radii and
+lengths in m, D_t in m^2/s, D_r in rad^2/s, Rayleigh ratios in cm^-1, K in
+mol cm^2 / g^2. The calling code converts inputs before calling, and every
+function documents its units.
 """
 
 import math
@@ -73,6 +45,10 @@ BOLTZMANN_K: float = 1.380649e-23
 
 AVOGADRO_NA: float = 6.02214076e23
 """Avogadro's number in mol^-1 (exact, CODATA 2022 / NIST SP 961)."""
+
+KELVIN_AT_ZERO_CELSIUS = 273.15
+"""The offset between the Celsius and kelvin scales, in K: T/K = t/°C + 273.15. The one
+home of the conversion, which `core.data_models` re-exports for the rest of the program."""
 
 
 # ---------------------------------------------------------------------------
@@ -192,15 +168,14 @@ def optical_wavevector_k(
 def _is_positive_finite(value) -> bool:
     """True when a physical scalar is strictly positive AND a real number.
 
-    The bare ``value > 0`` idiom this replaces rejects NaN (every comparison with NaN is
-    False) but ADMITS ``+inf``, and the two failure modes look identical at a glance. That
-    asymmetry is not academic here: these functions divide by their arguments, so an
-    infinite D turns Rh = kT/(6 pi eta D) into a finite, plausible-looking **0.0** rather
-    than an error -- a wrong size reported with no ± to warn anyone.
+    A bare ``value > 0`` rejects NaN (every comparison with NaN is False) but ADMITS
+    ``+inf``, and the two failure modes look identical at a glance. That asymmetry matters
+    here: these functions divide by their arguments, so an infinite D turns
+    Rh = kT/(6 pi eta D) into a finite, plausible-looking **0.0** rather than an error --
+    a wrong size reported with no ± to warn anyone.
 
-    One predicate for the whole module so the guards cannot drift apart per function: the
-    defect was found in `stokes_einstein_rh` and was equally present in every rate<->size
-    inverse beside it (2026-07-31 spec-01; CLAUDE.md rule 10/12).
+    One predicate for the whole module, used by every rate<->size function and its
+    inverse, so their guards cannot drift apart.
     """
     return math.isfinite(value) and value > 0
 
@@ -215,7 +190,11 @@ def stokes_einstein_rh(
     Definition:
         Rh = k_B * T / (6 * pi * eta * D)
 
-    Standard result (the Stokes-Einstein relation); see Berne & Pecora (2000).
+    The Stokes-Einstein relation: the Einstein relation D = k_B T / zeta (Berne &
+    Pecora 2000, p. 86, Eq. 5.9.22) with the Stokes friction of a sphere of radius a,
+    zeta = 6 pi eta a for stick boundary conditions (p. 85; slip boundary conditions
+    give zeta = 4 pi eta a). The 6 pi is therefore the stick value, and Rh is the
+    radius of the sphere that, under stick conditions, diffuses with the measured D.
     (Chu 1991 does not print this relation -- it converts D->size by an empirical
     D=k_D M^-alpha scaling -- so it is not the source of record for it.)
 
@@ -249,9 +228,9 @@ def stokes_einstein_rh(
         If any argument is non-positive or non-finite (all three must be
         strictly positive, finite physical quantities).
     """
-    # Refuse at the OPERATION rather than rely on each caller's gate being sized right,
-    # which is how +inf got through to a reported Rh = 0.0 nm (2026-07-31 spec-01).
-    # All three arguments, not only D: eta = inf gives Rh = 0.0 and T = inf gives Rh = inf.
+    # Refuse at the OPERATION rather than rely on each caller's gate being sized right:
+    # an infinite D would otherwise be reported as Rh = 0.0 nm. All three arguments, not
+    # only D: eta = inf gives Rh = 0.0 and T = inf gives Rh = inf.
     if not _is_positive_finite(diffusion_coefficient_m2_per_s):
         raise ValueError(
             f"diffusion_coefficient_m2_per_s must be a positive finite number, "
@@ -322,39 +301,31 @@ def stokes_einstein_diffusion_coefficient(
 #   VV  vertical incident, vertical analyzer           R_VV
 #   VU  vertical incident, NO analyzer                 R_VU = R_VV (1 + rho_v)
 #   VH  vertical incident, horizontal analyzer         R_VH = R_VV rho_v
-# where rho_v = I_VH/I_VV is the (vertical) depolarization ratio. These follow
-# from R_VU = V_v + H_v with V_v = R_VV and H_v = R_VH = rho_v R_VV
-# (Brookhaven BI-200SM manual Sec. VIII; the R_VU = R_VV(1 + rho_v) identity
-# follows from rho_v = I_VH/I_VV and polarization-intensity additivity -- it is
-# NOT stated by Wu 2010). The geometry MUST match the
-# geometry in which the calibrant intensity was measured, or the absolute scale
-# is wrong by a factor of (1 + rho_v) ~ 1.35 for toluene.
+# where rho_v = I_VH/I_VV is the (vertical) depolarization ratio, so R_VH = rho_v R_VV
+# is its definition. R_VU = R_VV + R_VH = R_VV (1 + rho_v) is the additivity of the
+# detected vertical and horizontal intensities: with no analyzer the detector collects
+# both, and the sum holds on the assumption that the detector's efficiency does not
+# depend on the polarization of the light it collects. The identity is not stated by
+# Wu 2010; it is consistent with Chu 1991, p. 19, Table 2.1.1 footnote (b),
+# R_u = (1/2) R_v (1 + rho_u) = (1/2) R_vv (1 + 3 rho_v), which it satisfies with
+# rho_u = 2 rho_v / (1 + rho_v) (depolarization_ratio_unpolarized below). The Brookhaven
+# BI-200SM goniometer is typically run with a vertically polarized laser and no
+# polarization analyzer (its manual, Sec. VIII, p. 8-5), i.e. in VU. The geometry MUST
+# match the geometry in which the calibrant intensity was measured, or the absolute
+# scale is wrong by a factor of (1 + rho_v) ~ 1.35 for toluene.
 #
-# Base values are the POLARIZED ratio R_VV at 25 °C:
-#   532 nm: 2.34e-5 cm^-1  -- Takahashi, Takano, Kinugasa & Sakurai,
-#           Anal. Sci. 2019, 35, 1045 (metrology redetermination via certified
-#           reference polymers; by its own account the first accurate
-#           determination at 532 nm, p. 1050).
-#   660 nm: 8.456e-6 cm^-1 -- Sivokhin & Kazantsev, ChemistrySelect 2021, 6,
-#           9499 (Table 2; its absolute scale is Wu 2010's correlation, not a
-#           measurement of theirs -- see the exponent note below). Also the
-#           source of the depolarization and temperature data below.
-# Other wavelengths can be added with a properly sourced R_VV; do not interpolate
-# (the wavelength dependence is steep, ~lambda^-4.17 for toluene; Wu, Chem. Phys.
-# 2010, Eq. 4 -- benzene's raw power is 4.38 there, ~4.2 after its refractive-index
-# correction; neither is toluene's).
-_TOLUENE_RVV_25C: dict = {
-    532.0: 2.34e-5,    # cm^-1, Takahashi et al. 2019
-    660.0: 8.456e-6,   # cm^-1, Sivokhin & Kazantsev 2021, Table 2
-}
+# The base quantity is the POLARIZED ratio R_VV at 25 °C, a function of the laser
+# wavelength built from two measured anchors (the anchors, the exponents and the note
+# are defined below the temperature and depolarization data the second anchor's
+# carry needs). Sivokhin & Kazantsev 2021 (ChemistrySelect 6, 9499) is the source of
+# the temperature coefficient and rho_v below; its 25 °C value at 660 nm is not used,
+# since its absolute scale is Wu 2010's correlation (S&K p. 9500), not a measurement.
 
 # Temperature coefficient of R_VV: fractional change per °C. POSITIVE -- the
 # Rayleigh ratio rises with temperature. Value = Sivokhin & Kazantsev 2021 Eq. (9)
 # fitted coefficient (0.00421 /°C, referenced to 25 °C); consistent with their Table 2
 # (Rvv 8.00e-6 @10 °C -> 9.41e-6 @50 °C, ~+0.42 %/°C) and with benzene's +0.368 %/°C
 # (Wu 2010 Eq. 3). S&K assume the same fractional coefficient at all wavelengths.
-# (Was 0.0043, a rough endpoint estimate; corrected to S&K's own fitted 0.00421,
-# owner-approved 2026-07-22.)
 _TOLUENE_RVV_TEMP_COEFFICIENT: float = 0.00421   # per °C  (relative, positive; S&K Eq. 9)
 
 # Vertical depolarization ratio of toluene, rho_v = I_VH / I_VV.
@@ -363,47 +334,98 @@ _TOLUENE_RVV_TEMP_COEFFICIENT: float = 0.00421   # per °C  (relative, positive;
 # at 10 °C to 0.310 at 50 °C). S&K measure one wavelength only. The wavelength
 # independence rests on Wu 2010, p. 45: toluene's rho_u "does not vary significantly"
 # with wavelength (within 7.3 % of its 0.492 average), and rho_v is assumed to share
-# that. So this 660 nm value is used at other wavelengths unless the user supplies one. It is the key uncertain parameter for
-# converting between geometries.
+# that. So this 660 nm value is used at other wavelengths unless the user supplies one.
+# It is the key uncertain parameter for converting between geometries.
 _TOLUENE_DEPOL_V_25C: float = 0.346
 _TOLUENE_DEPOL_V_TEMP_COEFFICIENT: float = -0.00135   # per °C  (absolute)
 
 _TOLUENE_RAYLEIGH_REF_TEMP_C: float = 25.0
 
-# How far a declared laser wavelength may sit from a tabulated one (532 / 660 nm) and
-# still be served that table entry UNSCALED. A house convenience tolerance with no
-# literature source -- a flagged convenience simplification, not a canonical criterion:
-# it exists so a nominal "532" laser typed as 531.9 or 532.5 is not refused, and the
-# canonical alternative is a separately sourced R_VV at the actual wavelength (the
-# do-not-interpolate rule above). Its price is bounded by the wavelength exponent
-# below: at 2 nm from 532 nm the served value is ~1.6 % off (4.17 x 2/532), which is
-# why the substitution is DISCLOSED (`toluene_wavelength_extrapolation_reason`) rather
-# than silent -- a 534 nm laser was served R_VV(532) with nothing said, and since
-# Mw ~ R_std the whole bias landed on Mw and A2.
-_WAVELENGTH_MATCH_TOLERANCE_NM: float = 2.0
-
-# Toluene's Rayleigh-ratio wavelength exponent, R ~ lambda^-4.17 -- Wu, Chem. Phys.
-# 2010, Eq. (4), p. 45: the correlation is for the UNPOLARIZED ratio R_u over 420-700 nm
-# (the depolarization ratio is ~wavelength-independent there, so the same exponent
-# sizes R_VV's disclosure; benzene's raw power is 4.38, not this one). Used ONLY to
-# size the disclosure of a within-tolerance
-# substitution; the value served is never scaled by it (the correlation's own scatter is
-# up to 6 % at 532 nm, so a scaled value would not be a sourced one).
+# --- R_VV(lambda, 25 °C): two measured anchors, scaled between them -----------------
 #
-# S&K 2021 Eqs. (10)-(11) [p. 9501] fold this same Wu exponent (their Eq. 2, cited
-# to Wu 2010 as ref [2]) into a direct R(lambda, T) formula. Its absolute scale is
-# Wu's as well: S&K take the 659 nm value "calculated from equation (2)" as their
-# starting point (p. 9500) and measure only its temperature dependence and rho_v.
-# At 532 nm it evaluates to 2.068e-5 cm^-1 -- an 11.6% deviation
-# from the Takahashi 2019 metrology value this module uses -- which exceeds Wu's
-# own ~6% correlation scatter and is why Eqs. (10)-(11) are not used here either.
-_TOLUENE_RVV_WAVELENGTH_EXPONENT: float = -4.17
+# The wavelength dependence is scaled between measured lines, not read off one
+# correlation curve. Two absolute measurements are the anchors; between them the value
+# follows the power law through both, and beyond them the power law from the nearer
+# anchor with a within-laboratory measured exponent. Outside the anchors' span (with
+# the tolerance below) the value is EXTRAPOLATED and the note says so with its size,
+# never refused: the Theory-and-Equations-Guide §1.6.2 states the rule and its sources.
+#
+# Anchor 1, 532 nm: 2.34e-5 cm^-1 -- Takahashi, Takano, Kinugasa & Sakurai, Anal. Sci.
+# 2019, 35, 1045, Eq. (11), p. 1048 (a redetermination through certified reference
+# polymers with an uncertainty budget; by its own account the first accurate
+# determination at 532 nm, p. 1050).
+#
+# Anchor 2, 632.8 nm -- Pike, Pomeroy & Vaughan, J. Chem. Phys. 1975, 62, 3188, Table I,
+# p. 3191: toluene R_90,V,V+H = 13.59 x 10^-6 at 22 °C and 90°, absolute photon
+# counting against the attenuated direct beam, errors "less than 2%" (abstract,
+# p. 3188). V,V+H is vertically polarized incident light with both scattered
+# polarizations collected (p. 3191), the program's VU. Pike prints "633 nm" for a
+# He-Ne laser (p. 3188), whose red line is 632.8 nm. Pike prints no unit: p. 3188
+# defines the ratio per unit path length into unit solid angle. The unit is cm^-1
+# because Table I sets Pike's values beside Kaye & Havlik 1973's under one "(x10^6)"
+# header (toluene R_90,u 10.31), and Kaye & Havlik print the same 10.31 x 10^-6 in their
+# Table VIII (p. 549) beside the 4° value 13.45 x 10^-6 that their abstract gives in
+# cm^-1 (Appl. Opt. 1973, 12, 541, p. 541).
+# The carry to R_VV at 25 °C inverts this module's own forward map, the geometry
+# conversion and the temperature correction below, at Pike's 22 °C:
+#     R_VV(632.8 nm, 25 °C) = R_VU(22 °C) / { [1 + rho_v(22 °C)] [1 + a_T (22 - 25)] }
+#                           = 13.59e-6 / (1.35005 x 0.98737) = 1.0195e-5 cm^-1,
+# so `rayleigh_ratio_toluene(632.8, 22.0, 'VU')` returns Pike's printed value with the
+# tabulated rho_v. A caller's own `depolarization_ratio_v` rescales VU here as at every
+# wavelength, so the VU value then departs from Pike's by (1 + rho_v) / (1 + rho_v(22 C)).
+_PIKE_TOLUENE_RVU: float = 13.59e-6           # cm^-1, VU, 90°, Pike et al. 1975 Table I
+_PIKE_TEMPERATURE_C: float = 22.0             # Table I, footnote b
+_PIKE_RHO_V: float = (_TOLUENE_DEPOL_V_25C + _TOLUENE_DEPOL_V_TEMP_COEFFICIENT
+                      * (_PIKE_TEMPERATURE_C - _TOLUENE_RAYLEIGH_REF_TEMP_C))
+_TOLUENE_RVV_25C: dict = {
+    532.0: 2.34e-5,                           # cm^-1, Takahashi et al. 2019, Eq. (11)
+    632.8: _PIKE_TOLUENE_RVU / ((1.0 + _PIKE_RHO_V) * (
+        1.0 + _TOLUENE_RVV_TEMP_COEFFICIENT
+        * (_PIKE_TEMPERATURE_C - _TOLUENE_RAYLEIGH_REF_TEMP_C))),
+}
+_TOLUENE_RVV_ANCHOR_LOW_NM: float = min(_TOLUENE_RVV_25C)
+_TOLUENE_RVV_ANCHOR_HIGH_NM: float = max(_TOLUENE_RVV_25C)
+
+# The anchors' own exponent k in R ~ lambda^-k (about 4.79): computed from the two
+# anchor constants, never typed, so it cannot drift from them. Between the anchors the
+# value is the power law through both. It is also the steep bound of the note's size.
+_TOLUENE_RVV_ANCHOR_EXPONENT: float = (
+    math.log(_TOLUENE_RVV_25C[_TOLUENE_RVV_ANCHOR_LOW_NM]
+             / _TOLUENE_RVV_25C[_TOLUENE_RVV_ANCHOR_HIGH_NM])
+    / math.log(_TOLUENE_RVV_ANCHOR_HIGH_NM / _TOLUENE_RVV_ANCHOR_LOW_NM))
+
+# Beyond the anchors: the exponent of Moreels, De Ceuninck & Finsy, J. Chem. Phys. 1987,
+# 86, 618, Table III, p. 621, toluene R_v,v at 25 °C and 90°: 24.2 at 514.5 nm and 8.50
+# at 647.1 nm (in 10^-4 m^-1). Moreels prints no exponent; k = ln(24.2/8.50) /
+# ln(647.1/514.5) = 4.56 is derived from those two printed values, a measurement within
+# one laboratory (a fit to its three lines gives 4.58). Only their ratio is used: their
+# absolute values sit 8-11 % below the anchors' scale at the same lines. This one
+# exponent scales the value outside 532-632.8 nm.
+_MOREELS_TOLUENE_RVV: dict = {514.5: 24.2e-6, 647.1: 8.50e-6}   # cm^-1, Table III
+_TOLUENE_RVV_OUTER_EXPONENT: float = (
+    math.log(_MOREELS_TOLUENE_RVV[min(_MOREELS_TOLUENE_RVV)]
+             / _MOREELS_TOLUENE_RVV[max(_MOREELS_TOLUENE_RVV)])
+    / math.log(max(_MOREELS_TOLUENE_RVV) / min(_MOREELS_TOLUENE_RVV)))
+
+# Wu, Chem. Phys. 2010, 367, 44, Eq. (4), p. 45: R_u = 4.90 x 10^6 lambda^-4.17 for toluene,
+# a power law fitted to averaged literature values over 420-700 nm, the values at one
+# wavelength differing by "from 3% to 17%" between laboratories (p. 45). Its exponent is
+# the shallow bound of the note's size and scales no value. (S&K 2021 Eqs. (10)-(11),
+# p. 9501, fold the same exponent and Wu's absolute scale into an R(lambda, T) formula,
+# 11.6 % below Takahashi at 532 nm, which is why neither is used for the value.)
+_TOLUENE_RVV_WU_EXPONENT: float = 4.17
+
+# How far outside the anchors' span a declared laser wavelength may sit before the note
+# appears. A house convenience tolerance with no literature source: it only suppresses
+# the note, so a nominal "532" laser typed as 531.9 or a "633" one is not told it is
+# extrapolated; the value itself always follows the power law, with no step at the
+# window's edge. Its price on the note's size rule is about 0.2 % at 2 nm.
+_WAVELENGTH_MATCH_TOLERANCE_NM: float = 2.0
 
 # Temperature validity range for the R_VV(T), rho_v(T) corrections: the span of the
 # Sivokhin & Kazantsev 2021 tables (Rvv and rho_v tabulated 10-50 C). Outside this
-# the linear coefficients above are unvalidated extrapolation; we WARN (not raise --
-# owner 2026-07-11) so elevated-temperature calibrations still run, but the
-# extrapolation is never silent.
+# the linear coefficients above are unvalidated extrapolation; we WARN, not raise, so
+# elevated-temperature calibrations still run, but the extrapolation is never silent.
 _TOLUENE_RAYLEIGH_TEMP_MIN_C: float = 10.0
 _TOLUENE_RAYLEIGH_TEMP_MAX_C: float = 50.0
 
@@ -414,9 +436,11 @@ def toluene_temperature_extrapolation_reason(temperature_C: float) -> Optional[s
     """The extrapolation note for a toluene-standard temperature, or None if in range.
 
     Single source of truth for the wording: `rayleigh_ratio_toluene` emits it via
-    `warnings.warn` (headless/stderr + tests), and the GUI surfaces the same string as
-    a neutral note next to the calibration k_c. Glyph-less and
-    self-contained so either surface can lead it with its own preamble/marker.
+    `warnings.warn` (the headless channel), and the GUI surfaces the same string as a
+    neutral note next to the calibration k_c. Glyph-less and self-contained so either
+    surface can lead it with its own preamble/marker.
+
+    `temperature_C` is in degrees Celsius, the unit of the source's table.
 
     Returns None when `temperature_C` is inside the S&K 10-50 C table; otherwise a
     message stating the value is extrapolated (the value is used, not blocked -- so
@@ -425,9 +449,9 @@ def toluene_temperature_extrapolation_reason(temperature_C: float) -> Optional[s
     if _TOLUENE_RAYLEIGH_TEMP_MIN_C <= temperature_C <= _TOLUENE_RAYLEIGH_TEMP_MAX_C:
         return None
     # No author-year citation here: this string is also rendered on-screen (the GUI
-    # calibration note), and house convention keeps citations out of UI prose (in the
-    # Theory guide instead -- doc_style_guide R6.1). The source (Sivokhin & Kazantsev
-    # 2021) is cited in this function's docstring and the Theory-and-Equations-Guide.
+    # calibration note), and citations stay out of on-screen prose; they live in the
+    # Theory-and-Equations-Guide. The source (Sivokhin & Kazantsev 2021) is cited in this
+    # function's docstring and in that guide.
     return (
         f"Temperature {temperature_C:g} C is outside the "
         f"{_TOLUENE_RAYLEIGH_TEMP_MIN_C:g}-{_TOLUENE_RAYLEIGH_TEMP_MAX_C:g} C table of "
@@ -439,35 +463,76 @@ def toluene_temperature_extrapolation_reason(temperature_C: float) -> Optional[s
 def toluene_wavelength_extrapolation_reason(wavelength_nm: float) -> Optional[str]:
     """The extrapolation note for a toluene-standard wavelength, or None.
 
-    The wavelength sibling of `toluene_temperature_extrapolation_reason` (rule 10: the
-    two axes of the same table are disclosed the same way). None when `wavelength_nm`
-    IS a tabulated wavelength, and also None when it is too far from every tabulated
-    one to be served at all -- `rayleigh_ratio_toluene` raises there, and the raise is
-    that case's surface. In between (within `_WAVELENGTH_MATCH_TOLERANCE_NM` of a table
-    entry but not on it) the nearest entry is served UNSCALED, and this names the
-    substitution and its approximate size on toluene's ~lambda^-4.17 dependence.
-    Single source of the wording: `rayleigh_ratio_toluene` emits it via `warnings.warn`
-    and the GUI shows the same string next to k_c.
+    The wavelength counterpart of `toluene_temperature_extrapolation_reason`: the two
+    axes of the standard's value are disclosed the same way. None inside the span of
+    the two measured anchors, 532-632.8 nm, widened by `_WAVELENGTH_MATCH_TOLERANCE_NM`
+    on each side, and None for a wavelength that is not a positive finite number
+    (`rayleigh_ratio_toluene` raises there, and the raise is that case's surface).
+    Outside the span the value is the nearer anchor's, scaled by the exponent of Moreels
+    et al. 1987's values, and this names the extrapolation with its size: the full-width spread of
+    the sourced exponents carried from the nearer anchor,
+    |(lambda/lambda_a)^-4.17 / (lambda/lambda_a)^-k_a - 1|, between Wu 2010's 4.17
+    (Eq. 4) and the anchors' own k_a (about 4.79). Single source of the wording:
+    `rayleigh_ratio_toluene` emits it via `warnings.warn` and the GUI shows the same
+    string next to k_c.
     """
-    if not math.isfinite(wavelength_nm):
+    if not _is_positive_finite(wavelength_nm):
         return None
-    nearest = min(_TOLUENE_RVV_25C, key=lambda w: abs(wavelength_nm - w))
-    d = abs(wavelength_nm - nearest)
-    if math.isclose(wavelength_nm, nearest, abs_tol=1e-9) or d > _WAVELENGTH_MATCH_TOLERANCE_NM:
+    if (_TOLUENE_RVV_ANCHOR_LOW_NM - _WAVELENGTH_MATCH_TOLERANCE_NM
+            <= wavelength_nm
+            <= _TOLUENE_RVV_ANCHOR_HIGH_NM + _WAVELENGTH_MATCH_TOLERANCE_NM):
         return None
-    # Within tolerance implies 530 <= lambda <= 662 nm, so the ratio below is in
-    # (0.99, 1.01) -- no tail of the power can under- or overflow here.
-    pct = abs((wavelength_nm / nearest) ** _TOLUENE_RVV_WAVELENGTH_EXPONENT - 1.0) * 100.0
-    supported = ', '.join(f'{w:g}' for w in sorted(_TOLUENE_RVV_25C))
+    anchor = (_TOLUENE_RVV_ANCHOR_LOW_NM if wavelength_nm < _TOLUENE_RVV_ANCHOR_LOW_NM
+              else _TOLUENE_RVV_ANCHOR_HIGH_NM)
+    # The two exponents differ by about 0.62, so the power stays far inside the float
+    # range for any positive finite wavelength (at 1e-300 nm it is about 1e-188).
+    spread = (wavelength_nm / anchor) ** (_TOLUENE_RVV_ANCHOR_EXPONENT
+                                          - _TOLUENE_RVV_WU_EXPONENT)
+    pct = abs(spread - 1.0) * 100.0
     # No author-year citation here for the same reason as the temperature note (this
-    # string renders on-screen); the exponent's source is on the module constant.
+    # string renders on-screen); the sources are on the module constants and in the
+    # Theory-and-Equations-Guide.
     return (
-        f"Wavelength {wavelength_nm:g} nm is not in the toluene Rayleigh-ratio table "
-        f"({supported} nm); the {nearest:g} nm value was used unscaled, which is "
-        f"EXTRAPOLATED: on toluene's ~lambda^-4.17 wavelength dependence a {d:g} nm "
-        f"difference moves the Rayleigh ratio, and with it k_c, Mw and A2, by about "
-        f"{pct:.1f} %."
+        f"Wavelength {wavelength_nm:g} nm is outside the "
+        f"{_TOLUENE_RVV_ANCHOR_LOW_NM:g}-{_TOLUENE_RVV_ANCHOR_HIGH_NM:g} nm span of the "
+        f"toluene Rayleigh-ratio measurements; the value is EXTRAPOLATED from the "
+        f"{anchor:g} nm one, and the published wavelength exponents disagree enough to "
+        f"move it, and with it k_c, Mw and A2, by about {pct:.2g} %."
     )
+
+
+def _toluene_rvv_25c(wavelength_nm: float) -> float:
+    """R_VV of toluene at 25 °C in cm^-1 at a positive finite wavelength in nm.
+
+    Between the anchors, the power law through both, written as the geometric
+    interpolation R_low^(1-t) R_high^t, t = ln(lambda/lambda_low) / ln(lambda_high/
+    lambda_low), so it returns each anchor's constant exactly at its wavelength; beyond
+    them, the nearer anchor scaled by `_TOLUENE_RVV_OUTER_EXPONENT`. Continuous at both
+    anchors, never snapped to one. Raises ValueError where the value leaves the float
+    range (a wavelength below about 1.5e-65 nm or above about 4e72 nm, a subnormal one
+    included, whose ratio to the anchor underflows to zero), since a Rayleigh ratio of 0 or
+    inf would pass as a calibration.
+    """
+    low, high = _TOLUENE_RVV_ANCHOR_LOW_NM, _TOLUENE_RVV_ANCHOR_HIGH_NM
+    r_low, r_high = _TOLUENE_RVV_25C[low], _TOLUENE_RVV_25C[high]
+    try:
+        if wavelength_nm < low:
+            r = r_low * (wavelength_nm / low) ** (-_TOLUENE_RVV_OUTER_EXPONENT)
+        elif wavelength_nm > high:
+            r = r_high * (wavelength_nm / high) ** (-_TOLUENE_RVV_OUTER_EXPONENT)
+        else:
+            t = math.log(wavelength_nm / low) / math.log(high / low)
+            r = r_low ** (1.0 - t) * r_high ** t
+    except (OverflowError, ZeroDivisionError):
+        # A float ** raises on overflow, and 0.0 ** -k raises when a subnormal wavelength's
+        # ratio to the anchor underflows to zero (underflow of the result gives 0.0).
+        r = math.inf
+    if not _is_positive_finite(r):
+        raise ValueError(
+            f"Wavelength {wavelength_nm!r} nm is too far from the toluene Rayleigh-ratio "
+            f"measurements ({low:g}-{high:g} nm) for the extrapolated value to be a "
+            f"finite positive number.")
+    return r
 
 
 def rayleigh_ratio_toluene(
@@ -478,9 +543,12 @@ def rayleigh_ratio_toluene(
 ) -> float:
     """Rayleigh ratio of toluene in cm^-1, for a chosen scattering geometry.
 
-    Computed from the polarized value R_VV (Takahashi et al. 2019 at 532 nm;
-    Sivokhin & Kazantsev 2021 at 660 nm), temperature-corrected, then converted
-    to the requested geometry using toluene's depolarization ratio. This is the
+    Computed from the polarized value R_VV at 25 °C at the laser wavelength
+    (Takahashi et al. 2019 at 532 nm and Pike et al. 1975 at 632.8 nm, a power law
+    through both between them, beyond them the exponent of Moreels et al. 1987's
+    514.5 and 647.1 nm values),
+    temperature-corrected (Sivokhin & Kazantsev 2021), then converted to the
+    requested geometry using toluene's depolarization ratio. This is the
     value to use for SLS calibration; the value embedded in instrument software
     must NOT be used in its place.
 
@@ -494,9 +562,13 @@ def rayleigh_ratio_toluene(
     Parameters
     ----------
     wavelength_nm : float
-        Laser vacuum wavelength in nm. Supported: 532 and 660 nm (+/- 2 nm).
+        Laser vacuum wavelength in nm, any positive finite value. Outside
+        532-632.8 nm (+/- 2 nm) the value is extrapolated and a warning says so.
     temperature_C : float
-        Measurement temperature in degrees Celsius.
+        Measurement temperature in degrees Celsius, not kelvin. A kelvin value is not
+        detected: 298.15 is read as 298.15 C, the VV value then comes out about 2.15
+        times R_VV(25 C) under an extrapolation warning, and VU and VH raise there
+        (the tabulated rho_v(T) is negative at that temperature).
     geometry : str
         'VV', 'VU', or 'VH' -- REQUIRED (no default). Use 'VU' for an instrument
         with a vertically polarized laser and no polarization analyzer.
@@ -504,11 +576,15 @@ def rayleigh_ratio_toluene(
         explicit, since VV vs VU differ by (1 + rho_v) ~ 1.35 on the absolute
         scale and a wrong default would silently corrupt every calibrated Mw/A2.
     depolarization_ratio_v : float, optional
-        rho_v = I_VH / I_VV for toluene. If omitted, the temperature-dependent
-        value from Sivokhin & Kazantsev 2021 is used (0.346 at 25 C). Supply your
-        own if you have measured it, especially at wavelengths far from 660 nm.
-        Must be in [0, 0.75], the physical range for vertically polarized
-        incident light (see RHO_V_DEPOLARIZATION_LIMIT).
+        rho_v = I_VH / I_VV for toluene, used by the VU and VH geometries only (VV
+        ignores it). If omitted, the temperature-dependent value from Sivokhin &
+        Kazantsev 2021 is used (0.346 at 25 C). A supplied value rescales VU and VH at
+        every wavelength, the 632.8 nm anchor included: that anchor was measured in VU
+        and stored as VV with the tabulated rho_v(22 C) (`_PIKE_TOLUENE_RVU`), so with
+        any other rho_v the VU value there departs from Pike's measurement by
+        (1 + rho_v) / (1 + rho_v(22 C)). For VU and VH it must be in
+        [0, 0.75], the physical range for vertically polarized incident light (see
+        RHO_V_DEPOLARIZATION_LIMIT).
 
     Returns
     -------
@@ -519,8 +595,12 @@ def rayleigh_ratio_toluene(
     ------
     ValueError
         If the geometry is unspecified (None) or not VV/VU/VH, if the wavelength
-        is unsupported, or if a user-supplied depolarization_ratio_v is outside
-        [0, 0.75].
+        is not a positive finite number (or so far from the measurements, below about
+        1.5e-65 nm or above about 4e72 nm, that the value leaves the float range), or,
+        for VU and VH, if rho_v is outside [0, 0.75]: the
+        supplied depolarization_ratio_v, or the tabulated rho_v(T), whose linear form
+        turns negative near 281 C. VV returns before rho_v is read, so it never raises
+        on rho_v.
 
     Warns
     -----
@@ -528,28 +608,29 @@ def rayleigh_ratio_toluene(
         If the temperature is outside the 10-50 C table of the S&K correction (the
         value is extrapolated, not blocked -- so elevated-temperature calibrations
         still work, but the extrapolation is flagged). Likewise if the wavelength is
-        within the +/- 2 nm match tolerance of a tabulated wavelength but not ON it:
-        the tabulated value is served unscaled and the substitution is named, with its
-        approximate size (`toluene_wavelength_extrapolation_reason`).
+        outside 532-632.8 nm by more than 2 nm: the value is extrapolated from the
+        nearer anchor and the warning names it with its approximate size
+        (`toluene_wavelength_extrapolation_reason`).
 
     Notes
     -----
+    R_VV(lambda, 25) = R_VV(lambda_a) (lambda / lambda_a)^-k, with k the anchors' own
+    exponent (about 4.79) between 532 and 632.8 nm and, beyond them, 4.56, the slope
+    between Moreels et al. 1987's 514.5 and 647.1 nm values (they print no exponent).
     R_VV(T) = R_VV(25) * (1 + alpha (T - 25)), alpha = +0.00421 /C (S&K 2021 Eq. 9;
     the coefficient is POSITIVE -- the Rayleigh ratio rises with temperature).
     rho_v(T) = 0.346 - 0.00135 (T - 25) (S&K Table 1) unless overridden.
-    Implements S&K 2021 Eq. (9) (p. 9501) verbatim, anchored at their Table 2
-    value at 25 C; it reproduces Table 2 within 1 % over 10-50 C (the table is
-    slightly convex, so the linear form sits 0.9 % low at 10 C and 0.7 % low at
-    50 C -- the residual of S&K's own linear fit).
-
-    For wavelengths not in the table, add a properly sourced R_VV to
-    _TOLUENE_RVV_25C; do not interpolate (R ~ lambda^-4.17 for toluene, Wu 2010 Eq. 4).
+    The temperature correction is S&K 2021 Eq. (9) (p. 9501) verbatim, applied as the
+    same fractional coefficient at every wavelength, as S&K assume. S&K measured it at
+    660 nm, where its R(T)/R(25) reproduces their Table 2 within 1 % over 10-50 C (the
+    table is slightly convex, so the linear form sits 0.9 % low at 10 C and 0.6 % low
+    at 50 C -- the residual of S&K's own linear fit).
     """
     if geometry is None:
         raise ValueError(
             "geometry must be specified: one of 'VV', 'VU', or 'VH' (VU for a "
             "vertically polarized laser with no analyzer). "
-            "There is no default -- VV vs VU differ by (1 + rho_v) ~ 1.35 on the "
+            "There is no default — VV vs VU differ by (1 + rho_v) ~ 1.35 on the "
             "absolute scale, so a silent default would corrupt calibrated Mw/A2."
         )
     geometry = geometry.upper()
@@ -558,41 +639,32 @@ def rayleigh_ratio_toluene(
             f"geometry must be one of {_RAYLEIGH_GEOMETRIES}, got {geometry!r}."
         )
 
+    # A wavelength that is not a positive finite number is a category error, not an
+    # extrapolation: refused before any note is issued.
+    if not _is_positive_finite(wavelength_nm):
+        raise ValueError(
+            f"wavelength_nm must be a positive finite number, got {wavelength_nm!r}.")
+    r_vv_25 = _toluene_rvv_25c(wavelength_nm)
+
     # The S&K temperature correction is tabulated only over 10-50 C; outside it the
     # linear R_VV(T)/rho_v(T) coefficients are EXTRAPOLATED. WARN (do not raise) so
     # elevated-temperature calibrations still work, but the extrapolation is never
-    # silent (owner 2026-07-11 -- warn, not raise, since reline SLS runs
-    # hot). Keep-both: the same reason string is surfaced in the GUI as a neutral note
-    # next to the calibration k_c via the controller; this warning is
-    # the headless/stderr + pytest.warns channel.
+    # silent. The same reason string is shown in the GUI as a neutral note next to the
+    # calibration k_c; this warning is the headless channel.
     reason = toluene_temperature_extrapolation_reason(temperature_C)
     if reason is not None:
         warnings.warn(reason, stacklevel=2)
 
-    # Nearest supported wavelength within tolerance.
-    best_match, best_distance = None, float('inf')
-    for supported_wl in _TOLUENE_RVV_25C:
-        d = abs(wavelength_nm - supported_wl)
-        if d < best_distance:
-            best_distance, best_match = d, supported_wl
-    if best_distance > _WAVELENGTH_MATCH_TOLERANCE_NM:
-        supported = ', '.join(f'{w} nm' for w in sorted(_TOLUENE_RVV_25C))
-        raise ValueError(
-            f"Wavelength {wavelength_nm} nm is not within "
-            f"{_WAVELENGTH_MATCH_TOLERANCE_NM} nm of a supported value. "
-            f"Supported: {supported}. Add a sourced R_VV to _TOLUENE_RVV_25C "
-            f"to support a new wavelength."
-        )
-    # Within tolerance but not on the table: served unscaled, never silently. The
-    # wavelength sibling of the temperature warning above (same keep-both shape: this
-    # warning is the headless/pytest channel, the GUI renders the same string).
+    # Outside the anchors' span: extrapolated, never silently. The wavelength
+    # counterpart of the temperature warning above, on the same two channels (this
+    # warning headless, the same string in the GUI).
     wl_reason = toluene_wavelength_extrapolation_reason(wavelength_nm)
     if wl_reason is not None:
         warnings.warn(wl_reason, stacklevel=2)
 
     # Temperature-corrected polarized value R_VV(T).
     dT = temperature_C - _TOLUENE_RAYLEIGH_REF_TEMP_C
-    r_vv = _TOLUENE_RVV_25C[best_match] * (1.0 + _TOLUENE_RVV_TEMP_COEFFICIENT * dT)
+    r_vv = r_vv_25 * (1.0 + _TOLUENE_RVV_TEMP_COEFFICIENT * dT)
 
     if geometry == 'VV':
         return r_vv
@@ -600,16 +672,16 @@ def rayleigh_ratio_toluene(
     # Depolarization ratio (temperature-dependent default, or user-supplied).
     if depolarization_ratio_v is None:
         rho_v = _TOLUENE_DEPOL_V_25C + _TOLUENE_DEPOL_V_TEMP_COEFFICIENT * dT
-        origin = (f"the tabulated rho_v(T) evaluated at {temperature_C!r} C -- its "
+        origin = (f"the tabulated rho_v(T) evaluated at {temperature_C!r} C — its "
                   f"linear form turns negative near 281 C, far past the 10-50 C table")
     else:
         rho_v = float(depolarization_ratio_v)
         origin = 'the supplied value'
-    # Same physical-range guard as every other rho_v consumer in this module
+    # Same physical-range guard as the other rho_v functions in this module
     # (depolarization_ratio_unpolarized, cabannes_isotropic_factor,
-    # optical_anisotropy_squared), on BOTH arms: a negative Rayleigh ratio is not an
-    # extrapolation the warn-not-raise rule for the table covers. The
-    # `not (0.0 <= x <= limit)` form also rejects NaN and inf.
+    # optical_anisotropy_squared), on both the tabulated and the supplied value: a
+    # negative Rayleigh ratio is not an extrapolation the warn-not-raise rule for the
+    # table covers. The `not (0.0 <= x <= limit)` form also rejects NaN and inf.
     if not (0.0 <= rho_v <= RHO_V_DEPOLARIZATION_LIMIT):
         raise ValueError(
             f"rho_v must be in [0, {RHO_V_DEPOLARIZATION_LIMIT}] for the toluene "
@@ -659,17 +731,24 @@ def refractive_index_correction(
 
     Notes
     -----
-    When solvent == standard (e.g. toluene in toluene), f = 1 exactly and
-    no correction is needed. The SLS analysis module applies this factor
-    whenever solvent_refractive_index != standard_refractive_index.
+    When solvent == standard (e.g. toluene in toluene), f = 1 exactly, so the
+    factor can be applied whenever the standard's refractive index is known, with
+    no test for a matching solvent.
+
+    The general correction is (n_solvent / n_standard)^x with x between 1 and 2,
+    set by the detection optics (Chu 1991, p. 294, Eq. 8.4.19): x = 1 when the
+    detection optics use a slit that cuts a section of the incident beam, so the
+    scattering volume is the beam cross section times a fixed slit width; x = 2
+    when a pinhole is so small that the beam's intensity profile perpendicular to
+    the scattering plane is constant over its field of view; a larger pinhole
+    gives 1 <~ x <~ 2. This function fixes x = 2 and does not take x as a
+    parameter, so data from slit optics (x = 1) carry an extra factor of
+    n_solvent / n_standard.
 
     The fixed (n/n_std)^2 form is derived from cell-wall refraction of the
     observed scattering volume and solid angle (Helmholtz-Lagrange), and
     Coumou proves it holds regardless of cell shape -- rectangular and
-    cylindrical alike [@coumou1960, Eq. [2a], p. 413]. Chu gives a
-    generalized detection-optics form with an exponent between 1 and 2
-    (Eq. 8.4.19); this platform implements the fixed refraction-derived
-    exponent-2 form.
+    cylindrical alike [@coumou1960, Eq. [2a], p. 413].
     """
     if not _is_positive_finite(standard_refractive_index):
         raise ValueError(
@@ -683,11 +762,9 @@ def refractive_index_correction(
         )
     # `r * r`, not `r ** 2`: both indices are user-supplied and guarded only for
     # positive-finiteness, so their RATIO can reach the edge where a Python float `**`
-    # raises OverflowError while `*` saturates to inf. The sibling square in
-    # `optical_constant_K` is spelled the same way and for the same reason; this one is
-    # reached from the same call in `compute_excess_rayleigh_ratio`, on the same
-    # user-supplied refractive index, so leaving it as `**` would just move the crash
-    # one function over.
+    # raises OverflowError while `*` saturates to inf. The squares in
+    # `optical_constant_K`, which takes the same user-supplied refractive index, are
+    # spelled the same way for the same reason.
     ratio = solvent_refractive_index / standard_refractive_index
     return ratio * ratio
 
@@ -737,21 +814,27 @@ def optical_constant_K(
         K * c / R_theta = [mol*cm^2/g^2] * [g/cm^3] / [cm^-1] = mol/g = 1/Mw,
         with c in g/mL (= g/cm^3) and R_theta in cm^-1.
 
-    The factor of 4 pi^2 (not 2 pi^2) is the standard form for VV
-    (vertically polarized incident and detected) geometry, which is the
-    default for most modern light scattering instruments. If your
-    instrument uses a different polarization geometry, K must be modified.
+    The factor of 4 pi^2 is the optical constant for vertically polarized
+    incident light (Chu 1991, pp. 17-18, Eq. 2.1.6); for unpolarized incident
+    light it is 2 pi^2, with a (1 + cos^2 theta) factor in the Rayleigh ratio
+    (Eq. 2.1.7), "a factor of 2 difference ... because of the nature of the
+    polarization of the incident beam" (p. 18). K is therefore set by the
+    incident polarization, not by an analyzer on the detection side. Chu's form
+    takes the depolarized scattered intensity as negligible (p. 18): for such an
+    isotropic scatterer the light reaching the detector is all vertically
+    polarized, so data taken with no analyzer (VU) and with a vertical analyzer
+    (VV) take this same K. Do not modify K for VU data; the depolarized part of an
+    anisotropic scatterer is removed from the Rayleigh ratio instead
+    (`cabannes_isotropic_factor`).
     """
     # Every square and fourth power is spelled as repeated MULTIPLICATION, never `**`.
     # On a Python float `**` RAISES OverflowError where `*` saturates to inf
     # (`1e300 ** 2` raises; `1e300 * 1e300` is inf), and a raise happens before any
     # caller's guard can run -- so `**` here would make an out-of-range input a crash
     # rather than a flaggable value. All three arguments are user-supplied and only
-    # range-checked for sign/finiteness, so all three can reach the edge: measured,
-    # `dn/dc = 1e200`, `n = 1e200` and `lambda = 1e200` each raised out of this
-    # function before this change. Callers guard the RESULT (see
-    # analysis.sls.compute_excess_rayleigh_ratio), which is the one quantity that
-    # actually has to be usable.
+    # range-checked for sign/finiteness, so all three can reach the edge. Callers guard
+    # the RESULT (analysis.sls.compute_excess_rayleigh_ratio), which is the one
+    # quantity that actually has to be usable.
     wavelength_cm = wavelength_nm * 1.0e-7   # nm -> cm
     n2 = solvent_refractive_index * solvent_refractive_index
     dn_dc2 = dn_dc_mL_per_g * dn_dc_mL_per_g
@@ -783,7 +866,7 @@ def optical_constant_K(
 #   rho_v = I_VH / I_VV   depolarization ratio, vertically polarized incident light
 #                         (I_VH = horizontal analyzer, I_VV = vertical analyzer).
 #                         This is the quantity modern instruments measure and the
-#                         one physics/constants.py already carries for toluene.
+#                         one this module carries for toluene.
 #   rho_u = I_h  / I_v    depolarization ratio, UNPOLARIZED (natural) incident
 #                         light. The older light-scattering literature (Coumou,
 #                         Cabannes) is written in terms of rho_u.
@@ -1171,6 +1254,13 @@ def sphere_radius_from_rotational_diffusion(diffusion_coefficient_rad2_per_s: fl
 
 
 def _require_positive_lengths(length_m, diameter_m, temperature_K, viscosity_Pa_s):
+    """Raise ValueError unless both lengths (m), the temperature (K) and the viscosity
+    (Pa.s) are all positive finite numbers.
+
+    The shared argument check of the rod and ellipsoid forward functions; despite its
+    name it checks the temperature and viscosity as well as the two lengths (for an
+    ellipsoid, the polar semi-axis and the equatorial radius).
+    """
     if not (_is_positive_finite(length_m) and _is_positive_finite(diameter_m)):
         raise ValueError(
             f"length_m and diameter_m must be positive finite numbers, got "
@@ -1207,22 +1297,31 @@ def _require_positive_lengths(length_m, diameter_m, temperature_K, viscosity_Pa_
 #     C2 = 4 C0 (1-rho^4) / {3 rho^2 [aS (2-rho^2) - 2]},  C0 = 8 pi eta a b^2
 #     D_perp = kT/C2   (the Einstein relation applied to it; Koenig prints the
 #                       friction coefficients only, no diffusion coefficient).
-#   Koenig's sign correction is to the *equatorial-axis relaxation* tau_2, NOT to
-#   C2/tau_1 (the tumbling), which Perrin already had right; C2 is used here as
-#   Koenig restates it. Reduces to kT/(8 pi eta R^3) (Stokes-Einstein-Debye) at a=b.
+#   Koenig corrects a sign in Perrin's expression for tau_2, the orientational
+#   relaxation time of the two equatorial axes (his Eq. 11, and Eqs. 13 and 15).
+#   The quantities used here are not affected: C2 (his Eq. 9) and the relaxation of
+#   the symmetry axis it governs, tau_1/tau_0 = C2/C0 (his Eq. 1), the tumbling DDLS
+#   sees, were already right in Perrin; C2 is taken as Koenig restates it.
+#   Reduces to kT/(8 pi eta R^3) (Stokes-Einstein-Debye) at a=b.
 #
-# Validity band: Koenig tabulates/graphs 0.1 <= rho <= 10 (symmetric), i.e.
-# 0.1 <= p <= 10; callers flag results outside it (like the rod's 2 < p < 30).
+# Validity band: Koenig graphs the friction coefficients and relaxation times over
+# 0.1 <= rho <= 10 (his Fig. 1, p. 2422: "for the range 0.1 <= rho <= 10"; symmetric,
+# so 0.1 <= p <= 10). `ellipsoid_aspect_ratio_valid` tests that closed interval, so the
+# two graphed endpoints themselves are inside it.
 
-# Aspect-ratio (p = a/b) range over which Koenig (1975) tabulates the ellipsoid
+# Aspect-ratio (p = a/b) range over which Koenig (1975) graphs the ellipsoid
 # friction factors. A documented validity bound, not a hard domain limit.
 ELLIPSOID_ASPECT_RATIO_MIN: float = 0.1
 ELLIPSOID_ASPECT_RATIO_MAX: float = 10.0
 
 
 def ellipsoid_aspect_ratio_valid(aspect_ratio_p: float) -> bool:
-    """True if p = a/b is in Koenig's (1975) tabulated range 0.1 < p < 10."""
-    return ELLIPSOID_ASPECT_RATIO_MIN < aspect_ratio_p < ELLIPSOID_ASPECT_RATIO_MAX
+    """True if p = a/b is inside Koenig's (1975) graphed range, 0.1 <= p <= 10.
+
+    Closed at both ends, as his Fig. 1 (p. 2422) covers them: p = 0.1 and p = 10 read
+    True.
+    """
+    return ELLIPSOID_ASPECT_RATIO_MIN <= aspect_ratio_p <= ELLIPSOID_ASPECT_RATIO_MAX
 
 
 def _perrin_elliptic_aS(rho: float) -> float:
@@ -1287,13 +1386,18 @@ def ellipsoid_rotational_diffusion(polar_semi_axis_m: float,
 
         D_perp = kT / C2,   C0 = 8 pi eta a b^2,   rho = b/a
         C2 = 4 C0 (1 - rho^4) / {3 rho^2 [aS (2 - rho^2) - 2]}
-        (C2: Koenig 1975 Eq. 9, correcting Perrin 1934; D_perp = kT/C2 is the
+        (C2: Perrin 1934, as Koenig 1975 Eq. 9 restates it; D_perp = kT/C2 is the
         Einstein relation applied to it, which Koenig does not print)
 
     This is the tumbling of the symmetry axis -- the rotation DDLS observes (the
     spin about the symmetry axis is not seen). Reduces to the sphere value
     kT/(8 pi eta R^3) at a = b. Near rho = 1 the closed form is 0/0 (both the
-    numerator 1-rho^4 and the bracket vanish); the sphere value is used there.
+    numerator 1-rho^4 and the bracket vanish); the sphere value is used for
+    |rho - 1| < 1e-4. That cutoff is this program's choice, wider than the 1e-9 of
+    `_perrin_elliptic_aS` and `_ellipsoid_f_ratio`, and it costs little either side:
+    C2/C0 - 1 is about -0.2 (rho - 1) near the sphere, so inside the cutoff the
+    sphere value is within about 2e-5 of the exact C2, and just outside it the
+    closed form's cancellation error is about 1e-12 relative (at most 2e-12).
     """
     a, b = polar_semi_axis_m, equatorial_radius_m
     _require_positive_lengths(a, b, temperature_K, viscosity_Pa_s)

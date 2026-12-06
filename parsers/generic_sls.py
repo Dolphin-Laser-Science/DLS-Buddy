@@ -36,7 +36,8 @@ What the user must supply at the confirmation step
 Everything not in the file:
   - polymer_name
   - solvent_name
-  - concentration_g_per_mL  (and its unit: 'g/mL' or 'mg/mL')
+  - concentration_g_per_mL  (and its unit: 'g/mL' or 'mg/mL'; optional, as in
+                             SLSMeasurement)
   - temperature_K            (and its unit: 'C' or 'K')
   - wavelength_nm
   - solvent_refractive_index
@@ -146,9 +147,10 @@ class GenericSLSParser(BaseSLSParser):
             more than 5% of rows are malformed, if any angle is outside
             (0, 180), or if any intensity is negative.
         """
-        # Try UTF-8 first; fall back to latin-1 for instruments that write
+        # Try UTF-8 first, dropping a leading byte-order mark (Excel's "CSV UTF-8"
+        # writes one); fall back to latin-1 for instruments that write
         # non-ASCII degree symbols or other characters in their output.
-        raw_lines = read_text_lines(file_path, ('utf-8', 'latin-1'))
+        raw_lines = read_text_lines(file_path, ('utf-8-sig', 'latin-1'))
 
         lines = [l for l in raw_lines if l.strip()]
 

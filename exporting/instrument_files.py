@@ -14,7 +14,9 @@ What lives here
 ---------------
 * **Writers**: a built artifact as a file a real parser loads. ALV ``.ASC`` for a
   multi-angle DLS set (:func:`write_alv_asc`); the two Brookhaven SLS ``.csv`` layouts
-  (:func:`write_brookhaven_sls`, :func:`write_brookhaven_sls_scan`); the Brookhaven raw
+  (:func:`write_brookhaven_sls`, :func:`write_brookhaven_sls_scan`), and the in-app
+  generator's SLS artifact, one file or a folder of replicate series with its
+  ``parameters.txt`` (:func:`write_synthetic_sls`); the Brookhaven raw
   ASCII ``.dat`` (:func:`write_brookhaven_dat`); a two-column count-rate trace
   (:func:`write_trace_csv`); the generic DLS parser's two-column correlogram CSV
   (:func:`export_synthetic_correlogram_csv`, with :func:`write_kww_csv` its adapter for a
@@ -36,7 +38,7 @@ the round trip through the real parser, not adjacency to it.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -46,12 +48,15 @@ from analysis.synthetic_dataset import (
     DEFAULT_SLS_CONCS_MG, DEFAULT_SLS_SCAN_MG, DEFAULT_SLS_SCAN_SERIES,
     DEFAULT_SOLVENT_INTENSITY_90, DEFAULT_TEMPERATURE_C, DEFAULT_TEMPERATURE_K,
     DEFAULT_VISCOSITY_CP, DEFAULT_VISCOSITY_PA_S, DEFAULT_WAVELENGTH_NM, PROFILES,
-    CalibrationSpec, DepolarizedPair, ModeResolvedTuple, MultiAngleDLS, SyntheticKWW,
-    SyntheticSLSSet, SyntheticTrace,
+    CalibrationSpec, DepolarizedPair, ModeResolvedTuple, MultiAngleDLS, ReplicateSLSSets,
+    SyntheticKWW, SyntheticSLSSet, SyntheticTrace,
     build_architecture_series, build_count_rate_trace, build_form_factor_series,
     build_mode_resolved_tuple, build_multi_angle_dls, build_sls_set, rh_at_concentration,
+    sls_noise_profile,
 )
 from analysis.utilities import SyntheticCorrelogramResult, SyntheticPopulation
+from core import units
+from core.data_models import KCPS_TO_CPS, KELVIN_AT_ZERO_CELSIUS, MG_PER_ML_TO_G_PER_ML
 
 
 # ===========================================================================
@@ -90,7 +95,7 @@ def write_alv_asc(path: str, dls: MultiAngleDLS, *,
         L.append('  ' + '\t'.join(row))
     L.append('"Count Rate"')
     for k in range(t.size):
-        row = [f'{t[k]:.5f}'] + [f'{dls.trace_cps[a][k] / 1000:.5f}' for a in angles]
+        row = [f'{t[k]:.5f}'] + [f'{dls.trace_cps[a][k] / KCPS_TO_CPS:.5f}' for a in angles]
         L.append('  ' + '\t'.join(row))
     with open(path, 'w', encoding='latin-1', newline='\n') as fh:
         fh.write('\n'.join(L) + '\n')
@@ -140,13 +145,15 @@ def write_brookhaven_sls(path: str, sls: SyntheticSLSSet) -> str:
 
 
 def write_brookhaven_sls_scan(path: str, sls: SyntheticSLSSet,
-                              conc_g_per_mL: float) -> str:
+                              conc_g_per_mL: float, *, with_blank: bool = True) -> str:
     """Write ONE concentration of a SyntheticSLSSet as a Brookhaven angular-scan ``.csv``.
 
     The instrument's second SLS layout (``BrookhavenSLSScanParser``): a single
-    acquisition plus the solvent blank measured in the same run, with no concentration
-    table and no dn/dc. The set's ``c = 0`` column becomes ``Liquid Intensity`` and the
-    column at ``conc_g_per_mL`` becomes ``Sample Intensity``.
+    acquisition plus, by default, the solvent blank measured in the same run, with no
+    concentration table and no dn/dc. The set's ``c = 0`` column becomes ``Liquid
+    Intensity`` and the column at ``conc_g_per_mL`` becomes ``Sample Intensity``.
+    ``with_blank=False`` writes the sample-only form, with no ``Liquid Intensity`` block:
+    the shape most real layout-B exports take, whose blank the user supplies separately.
 
     Deliberately omits the calibration block as well as dn/dc: layout B carries neither,
     so a file that shipped them would exercise a path no real export produces.
@@ -154,10 +161,11 @@ def write_brookhaven_sls_scan(path: str, sls: SyntheticSLSSet,
     Raises
     ------
     ValueError
-        If the set has no ``c = 0`` blank, or no column at ``conc_g_per_mL`` -- either
-        way the caller asked for a file that cannot represent this layout.
+        If the blank is asked for and the set has no ``c = 0`` column, or the set has no
+        column at ``conc_g_per_mL`` -- either way the caller asked for a file that cannot
+        represent this layout.
     """
-    if 0.0 not in sls.intensities:
+    if with_blank and 0.0 not in sls.intensities:
         raise ValueError('layout B needs the set\'s c = 0 blank; this set has none.')
     if conc_g_per_mL not in sls.intensities:
         raise ValueError(
@@ -175,14 +183,143 @@ def write_brookhaven_sls_scan(path: str, sls: SyntheticSLSSet,
         ('Number of Angles Measured', str(len(angles))),
     ]
     rows += [(f'Angle {i} (degrees)', f'{a:g}') for i, a in enumerate(angles, 1)]
-    blank = sls.intensities[0.0]
     sample = sls.intensities[conc_g_per_mL]
-    rows += [(f'Liquid Intensity - Angle {i + 1}', f'{blank[i]:.1f}')
-             for i in range(len(angles))]
+    if with_blank:
+        blank = sls.intensities[0.0]
+        rows += [(f'Liquid Intensity - Angle {i + 1}', f'{blank[i]:.1f}')
+                 for i in range(len(angles))]
     rows += [(f'Sample Intensity - Angle {i + 1}', f'{sample[i]:.1f}')
              for i in range(len(angles))]
     with open(path, 'w', encoding='latin-1', newline='\n') as fh:
         fh.write('\n'.join(f'{k},{v}' for k, v in rows) + '\n')
+    return path
+
+
+def sls_runs(sls: Union[SyntheticSLSSet, ReplicateSLSSets]) -> List[SyntheticSLSSet]:
+    """The SLS sets a generated SLS artifact holds, in replicate order: each run of a
+    `ReplicateSLSSets`, else the one `SyntheticSLSSet`."""
+    return list(sls.runs) if isinstance(sls, ReplicateSLSSets) else [sls]
+
+
+def sls_replicate_name(base: str, replicate: int, n_replicates: int) -> str:
+    """The name of replicate ``replicate`` (counted from 1) of an SLS set of
+    ``n_replicates`` series: ``base`` itself for one series, else
+    ``'<base> (replicate r of N)'``. A saved series' file stem and an injected run's label
+    both take it, so each replicate reads as itself wherever it is listed."""
+    if n_replicates == 1:
+        return base
+    return f'{base} (replicate {replicate} of {n_replicates})'
+
+
+def write_synthetic_sls(path: str, sls: Union[SyntheticSLSSet, ReplicateSLSSets]) -> str:
+    """Write a generated SLS artifact where ``path`` names its file; return what was written.
+
+    One series drawn with the same relative scatter at every angle (a flat noise profile,
+    the generator's default) is the one Brookhaven ``.csv`` at ``path``
+    (:func:`write_brookhaven_sls`), and ``path`` is returned. Any other set, replicate
+    series (`ReplicateSLSSets`) or a noise profile that varies over angle, is written into
+    a folder beside ``path`` named after its stem, and the folder's path is returned: one
+    ``.csv`` per series, each the whole concentration ladder with its own solvent blank and
+    named by its replicate (:func:`sls_replicate_name`), and a ``parameters.txt`` stating
+    the noise they were drawn with (:func:`write_sls_noise_parameters`).
+    """
+    import os
+    runs = sls_runs(sls)
+    if len(runs) == 1 and not sls_noise_profile(runs[0].noise_profile).angles_deg:
+        return write_brookhaven_sls(path, runs[0])
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = os.path.join(os.path.dirname(path), stem)
+    os.makedirs(folder, exist_ok=True)
+    names = [f'{sls_replicate_name(stem, r, len(runs))}.csv'
+             for r in range(1, len(runs) + 1)]
+    for name, run in zip(names, runs, strict=True):
+        write_brookhaven_sls(os.path.join(folder, name), run)
+    write_sls_noise_parameters(folder, runs, names,
+                               seed=sls.seed if isinstance(sls, ReplicateSLSSets) else None)
+    return folder
+
+
+def write_sls_noise_parameters(out_dir: str, runs: Sequence[SyntheticSLSSet],
+                               file_names: Sequence[str], *,
+                               seed: Optional[int] = None) -> str:
+    """Write the ``parameters.txt`` of a generated SLS set's folder (:func:`write_synthetic_sls`).
+
+    It lists the files, the conditions to enter on loading them, and the noise the
+    ``c > 0`` intensities were drawn with: the noise level; the noise profile's name, where
+    its shape comes from, and that shape at the angles it is defined at; the relative
+    standard deviation at each of the set's angles (`SyntheticSLSSet.noise_relative_sd`);
+    the number of replicate series, with their ``seed`` when it is known; and the blank's
+    scatter. ``runs`` are the series in replicate order and ``file_names`` their files.
+    """
+    import os
+    import textwrap
+    first = runs[0]
+    profile = sls_noise_profile(first.noise_profile)
+    n = len(runs)
+    cal = first.cal
+    T_K = float(first.temperature_K)
+    if n == 1:
+        held = 'one series of an SLS set, its scatter shaped over angle by the noise profile below'
+    else:
+        held = (f'{n} replicate series of one SLS set, one file each: the same sample, optics '
+                f'and concentrations, differing only in their noise draw')
+    lines = [f'DLS Buddy — synthetic SLS set: {first.label or "generated"}', '=' * 50, '']
+    lines += textwrap.wrap(f'The files beside this one hold {held}. Each file is the whole '
+                           f'concentration ladder with its own solvent blank at c = 0.',
+                           width=88)
+    if n > 1:
+        lines += textwrap.wrap('Load the files in one press, which makes them one sample: '
+                               'the ellipsoid and '
+                               'core-shell fits then read the noise over angle from the '
+                               "series' spread.", width=88)
+    lines += ['', 'FILES'] + [f'  {name}' for name in file_names]
+    lines += ['', 'CONDITIONS (the Data tab and the SLS calibration panel):',
+              f'  Solute name              : {first.polymer_name or "(not named)"}',
+              f'  Solvent                  : {first.solvent_name or "(not named)"}',
+              f'  Solvent refractive index : {first.n_solvent:.6g}',
+              f'  Temperature              : {T_K - KELVIN_AT_ZERO_CELSIUS:g} C  ({T_K:g} K); '
+              f'the files carry none, so enter it',
+              f'  Wavelength               : {first.wavelength_nm:g} nm',
+              f'  dn/dc                    : {first.dn_dc:g} mL/g'
+              + ('' if first.dn_dc_in_files else
+                 '  (withheld from the files: the analysis runs on an arbitrary optical scale)')]
+    if first.calibrated:
+        lines += [f'  Calibration standard     : toluene, geometry {cal.geometry}, '
+                  f'n = {cal.n_standard:.5f}',
+                  f'  Calibrant intensity      : {cal.calibrant_intensity:g} at 90 deg, '
+                  f'dark count rate 0']
+    else:
+        lines.append('  Calibration              : none in the files (uncalibrated: Mw and A2 '
+                     'on an arbitrary scale)')
+    lines += ['  Concentrations (mg/mL)   : '
+              + ', '.join(f'{c / MG_PER_ML_TO_G_PER_ML:g}' for c in first.concentrations_g_per_mL),
+              '  Angles (deg)             : '
+              + ', '.join(f'{float(a):g}' for a in first.angles_deg)]
+    lines += ['', 'NOISE (the c > 0 intensities; the ground truth of their scatter):',
+              f'  Noise level              : {first.noise_level:g}, the median relative standard '
+              f'deviation over the angles',
+              f'  Noise profile            : {profile.name}']
+    if profile.provenance:
+        lines += textwrap.wrap(profile.provenance, width=88, initial_indent=' ' * 29,
+                               subsequent_indent=' ' * 29)
+    lines.append(f'  Replicate series         : {n}'
+                 + ('' if seed is None else f'  (seed {seed})'))
+    lines.append('  Relative standard deviation of each c > 0 intensity, by angle:')
+    lines += [f'    {float(a):>7g} deg : {s:.4g}'
+              for a, s in zip(first.angles_deg, first.noise_relative_sd, strict=True)]
+    if profile.angles_deg:
+        lines += ["  The profile's shape, its relative standard deviation at each angle it is "
+                  'defined at',
+                  '  (only the ratios are read; log-linear in angle between them, held at the '
+                  'ends beyond):']
+        lines += [f'    {a:>7g} deg : {s:g}'
+                  for a, s in zip(profile.angles_deg, profile.relative_sd, strict=True)]
+    blank = float(first.blank_noise_level)
+    lines.append(f'  Solvent blank (c = 0)    : relative standard deviation {blank:g}'
+                 + ('  (exact)' if blank == 0 else ''))
+    path = os.path.join(out_dir, 'parameters.txt')
+    with open(path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write('\n'.join(lines) + '\n')
     return path
 
 
@@ -192,8 +329,8 @@ def write_trace_csv(path: str, trace: SyntheticTrace, *, count_rate_unit: str = 
     The default writes kcps (matching the bundled trace test file); load it via the
     generic trace parser, choosing time = s and the matching count-rate unit.
     """
-    factor = {'cps': 1.0, 'kcps': 1e-3, 'Mcps': 1e-6}[count_rate_unit]
-    cps = np.asarray(trace.count_rates_cps, dtype=float) * factor
+    cps = units.from_canonical('intensity', np.asarray(trace.count_rates_cps, dtype=float),
+                               count_rate_unit)
     t = np.asarray(trace.times_s, dtype=float)
     with open(path, 'w', encoding='utf-8', newline='\n') as fh:
         fh.write('\n'.join(f'{ti:.2f},{ci:.3f}' for ti, ci in zip(t, cps, strict=True)) + '\n')
@@ -310,10 +447,10 @@ def _fmt_dat_scalar(value: float) -> str:
 
 
 #: The run duration a synthetic file states when its draw names none -- a TYPICAL DLS
-#: acquisition (owner, 2026-09-12). Consumed by `write_brookhaven_dat`, whose format
-#: cannot express "no duration": items 4 and 25 are always written, and since 2026-09-12
-#: the parser reads them as Eq. (9)'s T. The builders' own `run_duration_s` default is
-#: `analysis.synthetic_dataset.build_multi_angle_dls`'s.
+#: acquisition, this program's choice with no published source. Consumed by
+#: `write_brookhaven_dat`, whose format cannot express "no duration": items 4 and 25 are
+#: always written, and the parser reads them as Eq. (9)'s T. The builders' own
+#: `run_duration_s` default is `analysis.synthetic_dataset.build_multi_angle_dls`'s.
 _DEFAULT_SYNTHETIC_RUN_S = 60.0
 
 
@@ -364,8 +501,8 @@ def write_brookhaven_dat(path: str, corr: SyntheticCorrelogramResult, *,
     parses back with that field at 0.0 rather than at a real index, which is honest --
     the generator has no solute index to state -- but it is a READING, not an absent
     value, so do not treat a parsed 0.0 there as "the file said nothing". Everything else
-    written as ``0.0`` is a slot the parser never looks at, and that half is the sheet's
-    scope line: a writer emits what its parser reads, and inventing plausible values for
+    written as ``0.0`` is a slot the parser never looks at, and that half is the writer's
+    scope: a writer emits what its parser reads, and inventing plausible values for
     fields whose meaning we have not established would be a fabrication dressed as
     fidelity.
 
@@ -379,18 +516,19 @@ def write_brookhaven_dat(path: str, corr: SyntheticCorrelogramResult, *,
     something did: it implied a 54-minute acquisition whatever the draw actually was, so a
     correlogram drawn with ``duration_s=60`` round-tripped back claiming 3250 s. Left at
     ``None`` the count is derived from ``corr.duration_s``; a draw that states none takes
-    ``_DEFAULT_SYNTHETIC_RUN_S``, a typical DLS run rather than a long one (owner,
-    2026-09-12: a typical measurement is never half an hour). Passing a count explicitly
-    still works and is not second-guessed.
+    ``_DEFAULT_SYNTHETIC_RUN_S``, a typical DLS run rather than a long one (a typical
+    measurement is never half an hour). Passing a count explicitly still works and is not
+    second-guessed.
 
     A default that does not cover the drawn lag axis is NOT refused here, because the
     reader already owns that boundary: a header disagreeing with its own data is exactly
     what ``base_parser.carried_run_duration`` withholds ``T`` for, with a note. A second
-    predicate policing the same edge is the gap rule 12 says to remove, not to double.
+    predicate policing the same edge would be a second boundary kept in step with the
+    first only by reasoning, so the one check stays in the reader.
     """
     if corr.output_form != 'g2m1':
         raise ValueError(
-            f"write_brookhaven_dat needs a 'g2m1' correlogram -- the .dat's "
+            f"write_brookhaven_dat needs a 'g2m1' correlogram — the .dat's "
             f"contents/B - 1 normalization IS g2-1, so any other form would be written "
             f"as data it is not; got output_form={corr.output_form!r}.")
     if not (math.isfinite(baseline) and baseline > 0):
@@ -463,8 +601,8 @@ def write_depolarized_pair_csv(path: str, pair: DepolarizedPair) -> str:
         VV,<I_VV>
         VH,<I_VH>
 
-    DPLS has no instrument file format -- the BI-200SM is VU, with no analyzer -- so
-    there is nothing to be byte-faithful TO. This two-line shape is the convention the
+    No depolarized instrument file is in the corpus, so there is nothing to be
+    byte-faithful TO. This two-line shape is the convention the
     committed corpus already uses for its two adversarial pairs
     (``Synthetic/Stress/2 - Unphysical/dpls-*.csv``), and writing it from the generator
     is what gives the static Cabannes path an end-to-end synthetic case built from known
@@ -531,7 +669,8 @@ def generate_full_dataset(out_dir: str, profile_name: str, *,
     for name, p in series.items():
         sls = build_sls_set(
             mw=p['mw'], rg_nm=p['rg'], a2_mol_mL_per_g2=p['a2'],
-            angles_deg=DEFAULT_SLS_ANGLES, concentrations_g_per_mL=[c * 1e-3 for c in DEFAULT_SLS_CONCS_MG],
+            angles_deg=DEFAULT_SLS_ANGLES,
+            concentrations_g_per_mL=[c * MG_PER_ML_TO_G_PER_ML for c in DEFAULT_SLS_CONCS_MG],
             wavelength_nm=DEFAULT_WAVELENGTH_NM, temperature_K=DEFAULT_TEMPERATURE_K,
             n_solvent=DEFAULT_N_SOLVENT, dn_dc=DEFAULT_DN_DC, cal=cal,
             solvent_intensity_90=DEFAULT_SOLVENT_INTENSITY_90, noise_level=prof['sls_noise'],
@@ -545,7 +684,7 @@ def generate_full_dataset(out_dir: str, profile_name: str, *,
         if name == DEFAULT_SLS_SCAN_SERIES:
             written.append(write_brookhaven_sls_scan(
                 os.path.join(out_dir, f'SLS Guinier - {name}.csv'), sls,
-                DEFAULT_SLS_SCAN_MG * 1e-3))
+                DEFAULT_SLS_SCAN_MG * MG_PER_ML_TO_G_PER_ML))
 
     # DLS: a full concentration series for one sample, one concentration for the rest.
     # One seed per RUN, drawn from the profile stream exactly as the SLS half above
@@ -555,7 +694,7 @@ def generate_full_dataset(out_dir: str, profile_name: str, *,
     for name, p in series.items():
         concs = DEFAULT_DLS_CONCS_MG.get(name, [DEFAULT_DLS_SINGLE_MG])
         for c_mg in concs:
-            c = c_mg * 1e-3
+            c = c_mg * MG_PER_ML_TO_G_PER_ML
             pops = [SyntheticPopulation(rh_nm=rh_at_concentration(p['rh'], c), weight=1.0)]
             dls = build_multi_angle_dls(
                 pops, angles_deg=DEFAULT_DLS_ANGLES, wavelength_nm=DEFAULT_WAVELENGTH_NM,
@@ -576,7 +715,8 @@ def generate_full_dataset(out_dir: str, profile_name: str, *,
         solvent_refractive_index=DEFAULT_N_SOLVENT, temperature_K=DEFAULT_TEMPERATURE_K,
         viscosity_Pa_s=DEFAULT_VISCOSITY_PA_S, noise_level=prof['corr_noise'],
         trace_cv=prof['trace_cv'], drift=prof['drift'], spikes=prof['spikes'],
-        label='Bimodal latex mix in Water', concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * 1e-3,
+        label='Bimodal latex mix in Water',
+        concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * MG_PER_ML_TO_G_PER_ML,
         seed=int(rng.integers(1 << 31)))
     written.append(write_alv_asc(
         os.path.join(out_dir, 'DLS - Bimodal 20nm + 200nm.ASC'), bimodal,
@@ -597,34 +737,30 @@ def write_parameters_txt(out_dir: str, profile_name: str,
                          series: Optional[Dict[str, dict]] = None) -> str:
     """Write the human-readable parameters.txt (what to enter + ground truth)."""
     import os
-    from physics import solvents as solvent_lib
     series = series or DEFAULT_SERIES
     messy = 'Messy' in profile_name
     cal = CalibrationSpec()
     # The text follows the Quickstart's path through the Data tab (its reader picks the
-    # solvent and accepts what the program proposes), so the proposed values are the
-    # library's at the set's wavelength and temperature, printed as the program shows
-    # them, beside the round values the set was generated with. The committed Clean file
-    # is pinned byte-for-byte to this writer (tests/test_synthetic_generator.py).
-    n_water = solvent_lib.refractive_index_solvent('water', DEFAULT_WAVELENGTH_NM, DEFAULT_TEMPERATURE_C)
-    eta_water_mpas = solvent_lib.viscosity_solvent('water', DEFAULT_TEMPERATURE_C) * 1e3
-    n_toluene = solvent_lib.refractive_index_solvent('toluene', DEFAULT_WAVELENGTH_NM, DEFAULT_TEMPERATURE_C)
+    # solvent and the program supplies its values), so water's values are printed as the
+    # program shows them; the set was drawn at the same library values, unrounded
+    # (DEFAULT_N_SOLVENT, DEFAULT_VISCOSITY_CP). The committed Clean file is this writer's
+    # output, byte for byte.
     lines = [
         f'DLS Buddy — {profile_name} test data', '=' * 50, '',
         'System: PEG in water, calibrated against a toluene standard.', '',
         'GLOBAL PARAMETERS (the Data-tab confirmation step; the Quickstart Guide walks through it):',
         '  Solvent                 : water   (pick it from the Solvent name dropdown, under',
         '                                     "Measured properties")',
-        f'  Solvent refractive index: {n_water:.4f}  (proposed by the program when you pick water;',
-        f'                                     the set was generated with {DEFAULT_N_SOLVENT} -- either is fine)',
-        f'  Viscosity               : {eta_water_mpas:.3f} mPa.s (proposed likewise; generated with {DEFAULT_VISCOSITY_CP} cP)',
+        f'  Solvent refractive index: {DEFAULT_N_SOLVENT:.4f}  (the solvent library\'s, which the program',
+        '                                     supplies when you pick water)',
+        f'  Viscosity               : {DEFAULT_VISCOSITY_CP:.3f} mPa.s (likewise)',
         f'  Temperature             : {DEFAULT_TEMPERATURE_C} C  ({DEFAULT_TEMPERATURE_K} K)',
         f'  Wavelength              : {DEFAULT_WAVELENGTH_NM:g} nm',
         f'  dn/dc                   : {DEFAULT_DN_DC} mL/g', '',
         'SLS CALIBRATION (enter in the SLS tab calibration panel):',
         f'  Standard                : toluene   (geometry {cal.geometry})',
-        f'  Standard refractive index: {n_toluene:.5f}   (the program proposes this from its solvent',
-        f'                                        library at {DEFAULT_WAVELENGTH_NM:g} nm / {DEFAULT_TEMPERATURE_C:g} C -- accept it)',
+        f'  Standard refractive index: {cal.n_standard:.5f}   (the program proposes this from its solvent',
+        f'                                        library at {DEFAULT_WAVELENGTH_NM:g} nm / {DEFAULT_TEMPERATURE_C:g} C — accept it)',
         f'  Calibrant intensity     : {cal.calibrant_intensity:g}  at 90 deg',
         '  Dark count rate         : 0',
         f'  (the program then computes k_c = {cal.k_c():.4e})', '',
@@ -638,10 +774,16 @@ def write_parameters_txt(out_dir: str, profile_name: str,
         '    c=0 plus 5 concentrations x 12 angles). Enter polymer name + temperature.',
         "  - The SLS Guinier file is the SAME data in Brookhaven's other .csv layout:",
         '    one angular scan plus the solvent blank measured beside it. It loads as TWO',
-        '    measurements. That layout records no concentration and no dn/dc, so enter',
+        '    runs. That layout records no concentration and no dn/dc, so enter',
         '    polymer name + temperature AND:',
         f'        concentration = {DEFAULT_SLS_SCAN_MG:g} mg/mL   (for the sample, not the blank)',
         f'        dn/dc         = {DEFAULT_DN_DC} mL/g',
+        "  - Load one sample's files at a time, give them a solute name, solvent and",
+        "    temperature, then press Update before loading the next sample's. Each",
+        "    press of a load button makes a sample of its own unless its files state",
+        "    the solute, solvent, temperature and wavelength; to make two samples one,",
+        "    give both the same four and press Update, or right-click one in the",
+        "    sidebar and choose Merge into.",
         '  - To pair rho = Rg/Rh for a sample, give its DLS and SLS files the SAME',
         '    polymer name + solvent + temperature so they group into one sample.',
         '  - The two-column trace loads via the Utilities > Traces tab (time = s,',
@@ -663,14 +805,14 @@ def write_parameters_txt(out_dir: str, profile_name: str,
               '  Bimodal DLS sample: two populations at Rh = 20 nm and 200 nm',
               '    (intensity weights ~1 : 2). Use CONTIN or NNLS to resolve them.', '',
               '  rho = Rg/Rh ~ 1.5 for every series sample (the THETA-solvent linear-coil',
-              '    value; a good-solvent coil sits nearer 1.78 -- the series pairs this rho',
+              '    value; a good-solvent coil sits nearer 1.78 — the series pairs this rho',
               '    with a good-solvent size exponent, and the two are not made consistent).',
               '  Rg-Mw scaling exponent nu ~ 0.585; A2-Mw exponent ~ -0.2.',
               '    The SLS sets follow the Zimm form exactly, so a Zimm fit recovers the planted',
               '    Rg at any qRg while a Berry fit is biased past qRg ~ 1. Cross-Sample Scaling',
               '    fits Zimm and switches to Berry where the Zimm Rg is flagged past the qRg',
               '    limit, so on PEG 1M and 3M it reports the smaller Berry Rg and an exponent',
-              '    near 0.5, not the planted 0.585.',
+              '    of about 0.52-0.54 (measured 2026-11-07), not the planted 0.585.',
               '  DLS shows a mild concentration dependence (kD ~ +30 mL/g), so the',
               '  D-vs-c extrapolation has a small positive slope (PEG 1M has 3 concs).']
     path = os.path.join(out_dir, 'parameters.txt')
@@ -699,7 +841,7 @@ def generate_alpha_selection_dataset(out_dir: str) -> List[str]:
             solvent_refractive_index=DEFAULT_N_SOLVENT, temperature_K=DEFAULT_TEMPERATURE_K,
             viscosity_Pa_s=DEFAULT_VISCOSITY_PA_S, noise_level=noise, trace_cv=0.03,
             drift=0.0, spikes=0, label=label,
-            concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * 1e-3, seed=seed)
+            concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * MG_PER_ML_TO_G_PER_ML, seed=seed)
         written.append(write_alv_asc(
             os.path.join(out_dir, stem + '.ASC'), dls, viscosity_cp=DEFAULT_VISCOSITY_CP))
     written.append(_write_alpha_selection_parameters(out_dir))
@@ -717,8 +859,8 @@ def _write_alpha_selection_parameters(out_dir: str) -> str:
         'analyze the ~90 deg angle). Enter polymer name + solvent (water); temperature,',
         'viscosity, refractive index and wavelength are read from the file.', '',
         'GLOBAL PARAMETERS (Data-tab confirmation step):',
-        f'  Solvent refractive index: {DEFAULT_N_SOLVENT}',
-        f'  Viscosity               : {DEFAULT_VISCOSITY_CP} cP',
+        f'  Solvent refractive index: {DEFAULT_N_SOLVENT:.5f}',
+        f'  Viscosity               : {DEFAULT_VISCOSITY_CP:.5f} cP',
         f'  Temperature             : {DEFAULT_TEMPERATURE_C} C',
         f'  Wavelength              : {DEFAULT_WAVELENGTH_NM:g} nm', '',
         'CASES (ground truth — what the distribution methods should recover):', '',
@@ -736,7 +878,7 @@ def _write_alpha_selection_parameters(out_dir: str) -> str:
         'Use CONTIN and compare the GCV (default), L-curve, and F-test selectors',
         '(DLS tab -> Distribution -> CONTIN alpha selection). GCV is the robust default;',
         'the L-curve tends to smooth more heavily on this kernel. See the',
-        'Theory-and-Equations-Guide (CONTIN) for the methods.',
+        'Theory Guide (CONTIN) for the methods.',
     ]
     path = os.path.join(out_dir, 'parameters.txt')
     with open(path, 'w', encoding='utf-8', newline='\n') as fh:   # LF, as committed
@@ -777,13 +919,14 @@ def save_mode_resolved_dataset(tup: ModeResolvedTuple, out_dir: str, *,
 
     d = tup.dls[conc]
     lines = [
-        'Mode-Resolved synthetic set -- ground truth and how it was established',
+        'Mode-Resolved synthetic set — ground truth and how it was established',
         '=' * 70, '',
         'One linked truth, three faces: two-mode correlograms whose per-angle',
         'amplitude fractions ARE the static partition fractions; count-rate',
         'traces whose means ARE the static intensities (exact-mean matched);',
-        'and the per-mode excess Rayleigh ratios below. Load both .ASC files,',
-        'commit, run the mode map, pick the two families, record the mode set,',
+        'and the per-mode excess Rayleigh ratios below. Load both .ASC files in',
+        'one press, so they make one sample, commit, run the mode map, pick the',
+        'two families, record the mode set,',
         'derive the static series from the traces, and the partition must',
         'reproduce the table (the amplitude-Guinier recovers the slow Rg).', '',
         'Deliberately NO pre-derived SLS file: derive the static points in-app',
@@ -842,8 +985,8 @@ def generate_mode_resolved_dataset(out_dir: str, seed: int = 23) -> List[str]:
     """Regenerate the committed ``test-data/Synthetic/Mode-Resolved/`` set.
 
     Fixed recipe and seed, so re-running reproduces the same bytes: this function
-    IS the committed set's recipe, and ``tests/test_synthetic_generator.py`` pins
-    that the folder regenerates byte-identical from it. The in-app save path
+    IS the committed set's recipe, and the folder regenerates byte-identical from
+    it. The in-app save path
     (``controller.save_synth_mode_resolved``) reaches ``build_mode_resolved_tuple``
     + ``save_mode_resolved_dataset`` directly with the user's own recipe, and no
     developer script wraps this one. The angle grid spans the 82-degree crossing
@@ -875,7 +1018,7 @@ def generate_architecture_dataset(out_dir: str, seed: int = 17) -> List[str]:
         sls = build_sls_set(
             mw=p['mw'], rg_nm=p['rg'], a2_mol_mL_per_g2=p['a2'],
             angles_deg=DEFAULT_SLS_ANGLES,
-            concentrations_g_per_mL=[c * 1e-3 for c in DEFAULT_SLS_CONCS_MG],
+            concentrations_g_per_mL=[c * MG_PER_ML_TO_G_PER_ML for c in DEFAULT_SLS_CONCS_MG],
             wavelength_nm=DEFAULT_WAVELENGTH_NM, temperature_K=DEFAULT_TEMPERATURE_K,
             n_solvent=DEFAULT_N_SOLVENT, dn_dc=DEFAULT_DN_DC, cal=cal,
             solvent_intensity_90=DEFAULT_SOLVENT_INTENSITY_90, noise_level=0.005,
@@ -904,7 +1047,7 @@ def _write_water_dls(out_dir: str, name: str, rh_nm: float,
         solvent_refractive_index=DEFAULT_N_SOLVENT, temperature_K=DEFAULT_TEMPERATURE_K,
         viscosity_Pa_s=DEFAULT_VISCOSITY_PA_S, noise_level=0.005, trace_cv=0.03,
         drift=0.0, spikes=0, label=f'{name} in water',
-        concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * 1e-3,
+        concentration_g_per_mL=DEFAULT_DLS_SINGLE_MG * MG_PER_ML_TO_G_PER_ML,
         seed=int(rng.integers(1 << 31)))       # one seed per run, like the SLS half
     return write_alv_asc(
         os.path.join(out_dir, f'DLS - {name}.ASC'), dls,
@@ -925,11 +1068,17 @@ def _write_architecture_parameters(out_dir: str, series: Dict[str, dict],
         'Its reading depends on the selected branching model:',
         '  * regular star            -> f_eff  (arm number, from g = (3f-2)/f^2)',
         '  * random tri / tetra      -> n      (branch units/molecule; '
-        'Theory-and-Equations-Guide §5.3.1)', '',
+        'Theory Guide §5.3.1)', '',
+        "Load one sample's files at a time, give them a solute name, solvent and",
+        "temperature, then press Update before loading the next sample's. Each press",
+        "of a load button makes a sample of its own unless its files state the solute,",
+        "solvent, temperature and wavelength; to make two samples one, give both the",
+        "same four and press Update, or right-click one in the sidebar and choose",
+        "Merge into.", '',
         'GLOBAL PARAMETERS (enter at the Data-tab confirmation step):',
         '  Solvent                 : water',
-        f'  Solvent refractive index: {DEFAULT_N_SOLVENT}',
-        f'  Viscosity               : {DEFAULT_VISCOSITY_CP} cP',
+        f'  Solvent refractive index: {DEFAULT_N_SOLVENT:.5f}',
+        f'  Viscosity               : {DEFAULT_VISCOSITY_CP:.5f} cP',
         f'  Temperature             : {DEFAULT_TEMPERATURE_C} C ({DEFAULT_TEMPERATURE_K} K)',
         f'  Wavelength              : {DEFAULT_WAVELENGTH_NM:g} nm',
         f'  dn/dc                   : {DEFAULT_DN_DC} mL/g', '',
@@ -988,7 +1137,7 @@ def generate_form_factor_dataset(out_dir: str, seed: int = 23) -> List[str]:
         sls = build_sls_set(
             mw=p['mw'], rg_nm=p['rg'], a2_mol_mL_per_g2=p['a2'],
             angles_deg=DEFAULT_SLS_ANGLES,
-            concentrations_g_per_mL=[c * 1e-3 for c in concs_mg],
+            concentrations_g_per_mL=[c * MG_PER_ML_TO_G_PER_ML for c in concs_mg],
             wavelength_nm=DEFAULT_WAVELENGTH_NM, temperature_K=DEFAULT_TEMPERATURE_K,
             n_solvent=DEFAULT_N_SOLVENT, dn_dc=DEFAULT_DN_DC, cal=cal,
             solvent_intensity_90=DEFAULT_SOLVENT_INTENSITY_90, noise_level=0.005,
@@ -1008,26 +1157,35 @@ def _write_form_factor_parameters(out_dir: str, series: Dict[str, dict],
                                   cal: CalibrationSpec) -> str:
     """Human-readable parameters.txt (ground truth + what each sample exercises)."""
     import os
-    _degen_disp = {False: 'no', 'divergent': 'yes (Rg-divergent)',
-                   'consensus': 'yes (Rg-agree)'}
+    _degen_disp = {False: 'no', True: 'yes (ambiguous)'}
     lines = [
         'DLS Buddy — Synthetic Form-factor SETS (SLS P(q) + paired DLS) test data',
         '=' * 76, '',
         'Each sample is an SLS form-factor set PLUS a paired multi-angle DLS whose Rh is',
-        'set from a textbook rho = Rg/Rh for that shape. Load a pair, fit the Form factor',
+        'set from a target rho = Rg/Rh: the textbook value for the coil and the spheres,',
+        'while the ellipsoid and core-shell fixtures plant a rho chosen to drive a verdict',
+        "label, not their bodies' own. Load a pair, fit the Form factor",
         'P(q) for Rg (SLS tab) and a cumulant / Gamma-q^2 for Rh (DLS tab), pick the',
         'form-factor Rg on the Cross-Sample tab, and rho = Rg/Rh reproduces the shape',
         'verdict below. The panel exercises the cross-sample tagging / validation axes:',
         '  * rho shape verdict          -> sphere / soft-sphere / coil / rod',
         '  * model-dependent flag        -> a form-factor Rg is flagged (neutral i) everywhere',
-        '  * degenerate selection        -> ellipsoid (Rg-divergent) + core-shell (Rg-agree)',
+        '  * degenerate selection        -> core-shell (shape ambiguous: Rg, Mw across shapes)',
+        '  * several zones, one in play  -> ellipsoid (every rival out of play, its zone offered)',
         '  * model-dependent scaling     -> the FF sphere ladder fits nu ~ 1/3 (tag Linear)',
         '  * apparent vs thermodynamic   -> FF sphere apparent is single-concentration',
         '  * uncalibrated                -> FF sphere uncal (Mw arbitrary scale; Rg/rho survive)',
+        '',
+        "Load one sample's files at a time, give them a solute name, solvent and",
+        "temperature, then press Update before loading the next sample's. Each press",
+        "of a load button makes a sample of its own unless its files state the solute,",
+        "solvent, temperature and wavelength; to make two samples one, give both the",
+        "same four and press Update, or right-click one in the sidebar and choose",
+        "Merge into.",
         '', 'GLOBAL PARAMETERS (enter at the Data-tab confirmation step):',
         '  Solvent                 : water',
-        f'  Solvent refractive index: {DEFAULT_N_SOLVENT}',
-        f'  Viscosity               : {DEFAULT_VISCOSITY_CP} cP',
+        f'  Solvent refractive index: {DEFAULT_N_SOLVENT:.5f}',
+        f'  Viscosity               : {DEFAULT_VISCOSITY_CP:.5f} cP',
         f'  Temperature             : {DEFAULT_TEMPERATURE_C} C ({DEFAULT_TEMPERATURE_K} K)',
         f'  Wavelength              : {DEFAULT_WAVELENGTH_NM:g} nm',
         f'  dn/dc                   : {DEFAULT_DN_DC} mL/g', '',
@@ -1057,13 +1215,14 @@ def _write_form_factor_parameters(out_dir: str, series: Dict[str, dict],
     lines += [
         '', 'WHAT TO EXPECT ON THE CROSS-SAMPLE TAB:',
         '  * FF coil        -> rho ~ 1.5  -> "random (Gaussian) coil"',
-        '  * FF ellipsoid   -> rho ~ 2.5  -> "rod / extended"; the ellipsoid fit is DEGENERATE',
-        '      and Rg-divergent, so each admissible solution is an explicit pick (no consensus).',
-        '  * FF core-shell  -> rho ~ 1.0  -> "dendrimer / soft sphere"; DEGENERATE but the',
-        '      solutions AGREE on Rg, so a "size determined, shape ambiguous" consensus is offered.',
+        '  * FF ellipsoid   -> rho ~ 2.5  -> "rod / extended"; the ellipsoid fit lists several',
+        '      zones and the data put every one but the best out of play; its zone is offered.',
+        '  * FF core-shell  -> rho ~ 1.0  -> "dendrimer / soft sphere"; the shape is AMBIGUOUS,',
+        '      so its Rg and Mw across every shape the data allow are offered, and each',
+        '      zone in play as an explicit pick.',
         '  * FF Mie latex   -> rho ~ 0.78 "hard sphere" (a solid latex sphere); qRg ~ 7.5 sits',
         '      past the first Mie minimum, so Rg recovers while Mw/A2 carry the deep-minimum',
-        '      ill-conditioning flag -- expected physics, not a defect.',
+        '      ill-conditioning flag — expected physics, not a defect.',
         '  * FF sphere 0.5M/1M/2M -> rho ~ 0.78 "hard sphere"; tagged Linear, the scaling plot',
         '      fits nu ~ 1/3 (Rg-Mw and Rh-Mw), carrying the MODEL-DEPENDENT flag.',
         '  * FF sphere apparent -> a single-concentration form-factor Rg -> flagged APPARENT.',

@@ -5,7 +5,7 @@ user-picked mode families, their Γ-vs-q² fits and the recorded mode sets.
 from __future__ import annotations
 
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Dict, List, Optional, Tuple
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -13,21 +13,24 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from plotting.plots import (plot_mode_map, plot_mode_family_fit, plot_amplitude_vs_q,
                             cycle as _plot_cycle, marker_cycle as _marker_cycle,
                             display_factor as _disp_factor, display_unit as _disp_unit)
+from core.naming import sample_display_name
 from core.notes import WEIGHTING_PREFIX, Note, find_notes, render
 from gui.plot_controls import (make_split_panels, make_vertical_plot_stack, pin_under_column,
                                scrolling_notes, COLUMN_STACK_STRETCH, set_plot_export_name)
 from gui.export_helper import export_to_csv, sample_suggested_name
 from gui.field_labels import humanize_field_names
 from gui.help import add_help_to_groupbox, section_header
-from gui.notes_block import NotesBlock
+from gui.notes_block import NotesBlock, with_absent_pm
 from gui.plot_overlays import reissue_legend_preserving_title, show_plot_placeholder
-from gui.distribution_fit_fields import DistributionFitFields
+from gui.distribution_fit_fields import DistributionFitFields, add_amplitude_floor_row
 from gui.theme import ThemedLabel, set_flag
-from gui.widgets import make_plot_pane
+from gui.widgets import SELECTION_CHANGED_HINT, make_plot_pane, mark_stale, put_line_first
 from gui.worker import BACKGROUND_RUN_TOOLTIP, BUSY_NOTICE, RunSlot, runner
-from core.formatting import format_fixed_sig, format_pm
+from core.formatting import format_fixed_sig, format_pm_display
 
 from gui.dls.region import RegionCheckBox
+from gui.dls.rate_line import (INTERCEPT_RELATIVE_LABEL, RateLineChoice, intercept_label,
+                               tip_intercept_row)
 from gui.dls.common import (_STALE_HINT, _STALE_UNRUNNABLE, _FOCUSED, _RESULTS_TITLE,
                             _title_weightings, _left_out_lines, _union_missing, _needs_lines)
 from gui.dls.tables import _vtable, _label_row
@@ -59,9 +62,9 @@ class _ModeMapTab(_SampleRunTab):
     No association machinery: which points form a family is the USER's pick,
     made by clicking map points into the active family (the SLS mask
     click-to-toggle pattern; picks are value-keyed, so a re-extraction orphans
-    a pick rather than re-aiming it). The through-origin verdict is a
-    tolerance-carrying LABEL — a slow mode failing it is the interesting
-    finding, not an error — and every family's Rh is apparent + mode-resolved.
+    a pick rather than re-aiming it). Every family is fitted on the map's one
+    line of rates, through the origin or with a free intercept (the switch,
+    `ModeMapPicks.line`), and every family's Rh is apparent + mode-resolved.
     The map facets by polarization state, one state shown at a time, so a
     family can never span states.
     """
@@ -115,17 +118,10 @@ class _ModeMapTab(_SampleRunTab):
             'Mode Map', 'Extract every relaxation mode of every run, then click '
             'points into families to fit each mode separately.',
             bullets=[
-                '<b>Run</b> extracts each ticked run\'s modes with the chosen source and '
-                'plots them in (q², Γ) space.',
-                'A source no ticked measurement can use is <b>grayed</b>, its tooltip '
-                'naming what to enter.',
                 'Add a family, select it, then click map points to assign them; clicking '
                 'again removes, clicking another family\'s point moves it.',
-                'Each family with points at ≥ 2 angles is fitted on the spot '
-                '(Theory-and-Equations-Guide §3.5.4).',
-                '<b>Hollow</b>: below the amplitude floor; <b>square</b>: undecayed, or '
-                'its peak on the Rh grid\'s end; the legend names which.',
-                'More: User-Manual §8.5.']))
+                'Each family with points at ≥ 2 angles is fitted on the spot.',
+                'More: Manual §8.5.']))
         srow = QtWidgets.QWidget()
         sl = QtWidgets.QFormLayout(srow); sl.setContentsMargins(0, 0, 0, 0)
         self.source_combo = QtWidgets.QComboBox()
@@ -133,17 +129,21 @@ class _ModeMapTab(_SampleRunTab):
             self.source_combo.addItem(label, code)
         self.source_combo.setToolTip(
             'Which fit supplies each run\'s modes: the two-mode double exponential '
-            '(fast), or the resolved peaks of a CONTIN or NNLS distribution, inverted on '
-            'the Inversion Settings below (slower per run, steeply so on a finer Rh '
-            'grid). See the Theory-and-Equations-Guide §3.5.4.')
+            '(fast), or the resolved peaks of a CONTIN or NNLS distribution (slower per '
+            'run). See the Theory Guide §3.5.4.')
         self.source_combo.currentIndexChanged.connect(self._on_source_changed)
         sl.addRow('Source:', self.source_combo)
         self.facet_combo = QtWidgets.QComboBox()
         self.facet_combo.setToolTip(
-            'The polarization state shown (and pickable); states are never pooled on one '
-            'map (Theory-and-Equations-Guide §3.6.1).')
+            'States are never pooled on one map (Theory Guide §3.5.3).')
         self.facet_combo.currentIndexChanged.connect(self._on_facet_changed)
         sl.addRow('Polarization:', self.facet_combo)
+        # The amplitude floor each point is judged against, for every source -- the double
+        # exponential's modes included -- so it sits here and not in the Inversion
+        # Settings, which that source hides. Built at the engine's default and set by the
+        # user and the copy button alone; no Settings path reseeds it.
+        self.amplitude_floor = add_amplitude_floor_row(sl)
+        self.amplitude_floor.valueChanged.connect(lambda _v: self._on_fit_input_moved())
         cl.addWidget(srow)
         self.region_box = RegionCheckBox(self._region)
         self.region_box.toggled.connect(self._on_region_toggled)
@@ -156,15 +156,8 @@ class _ModeMapTab(_SampleRunTab):
             self.inversion_box,
             'What the CONTIN and NNLS sources invert each ticked run on.',
             bullets=[
-                'They start from the Settings tab’s DLS Distribution Defaults and can be '
-                'changed here; a change marks a shown map out of date.',
-                'A Settings-tab Update that changes any setting, or Restore defaults, sets '
-                'them back to the Settings values.',
-                'The α rows are CONTIN’s alone and hide for NNLS.',
-                '<b>Copy from the Distribution tab</b> fills every field once; a later '
-                'change there does not follow.',
-                'The α range, the F-test level and each point’s α, selector, γ and grid '
-                'are recorded with the map and its export.',
+                'They start from the Settings tab’s DLS Distribution Defaults.',
+                'More: Manual §8.5.1.',
             ])
         ibox_form = QtWidgets.QFormLayout(self.inversion_box)
         self.fit_fields = DistributionFitFields(self)
@@ -173,10 +166,8 @@ class _ModeMapTab(_SampleRunTab):
         self.fit_fields.changed.connect(self._on_fit_input_moved)
         self.copy_fields_button = QtWidgets.QPushButton('Copy from the Distribution tab')
         self.copy_fields_button.setToolTip(
-            'Fill every field above once with the Distribution sub-tab’s current '
-            'values. A one-time copy: a later change on the Distribution sub-tab does '
-            'not follow, and a Settings-tab Update that changes any setting sets the '
-            'fields back to the Settings values.')
+            'Fill every field above, and the amplitude floor, once with the Distribution '
+            'sub-tab’s current values: a later change there does not follow.')
         self.copy_fields_button.clicked.connect(self._on_copy_fit_fields)
         self.copy_fields_button.setVisible(self._distribution_fit_values is not None)
         ibox_form.addRow(self.copy_fields_button)
@@ -195,21 +186,18 @@ class _ModeMapTab(_SampleRunTab):
         self.bounds_button.setEnabled(False)
         self.bounds_button.setToolTip(
             'Set manual Rh integration intervals per run for the CONTIN/NNLS '
-            'sources, replacing the automatic lobe split where peaks overlap; for '
-            'genuine overlap the double exponential\'s model amplitudes are the better '
-            'route, since a manual split strains the decomposition\'s wide-separation '
-            'condition (Theory-and-Equations-Guide §4.2). Bounds apply at the next Run '
-            'and travel as provenance; the parametric source ignores them.')
+            'sources, replacing the automatic lobe split where peaks overlap. A manual '
+            'split strains the decomposition\'s wide-separation condition (Theory Guide '
+            '§4.2). Bounds apply at the next Run (Manual §8.5.1).')
         self.bounds_button.clicked.connect(self._on_bounds)
         cl.addWidget(self.bounds_button)
         self.record_set_button = QtWidgets.QPushButton('Record mode set…')
         self.record_set_button.setEnabled(False)
         self.record_set_button.setToolTip(
             'Record the picked families — their amplitudes, decay rates, '
-            'regularization and integration bounds — as a mode set, which the SLS '
-            'tab\'s Mode-Resolved sub-tab can partition any SLS intensity series of '
-            'this sample by. A recorded set never follows later re-fits; record again '
-            'for a fresh one.')
+            'regularization and integration bounds — as a mode set. The SLS tab\'s '
+            'Mode-Resolved sub-tab can then split this sample\'s SLS series measured at '
+            'the same concentrations (Manual §8.5.3).')
         self.record_set_button.clicked.connect(self._on_record_set)
         # Record mode set… acts on the families, so it sits in their pane below.
         self.status = QtWidgets.QLabel('')
@@ -219,16 +207,14 @@ class _ModeMapTab(_SampleRunTab):
         tsec = QtWidgets.QWidget()
         tl = QtWidgets.QVBoxLayout(tsec); tl.setContentsMargins(0, 0, 0, 0)
         tl.addWidget(section_header(
-            'Measurements (tick to include in the map)',
-            'Tick which runs are extracted when you press Run.',
+            'Runs (tick to include in the map)',
+            'Tick what <b>Run</b> extracts.',
             bullets=[
-                'Only this sample\'s DLS measurements appear.',
-                'Grayed rows can\'t be ticked — hover a row to see why.',
-                'A replicate average next to its own source runs starts unticked, and '
-                '<b>Select all</b> leaves it so; a family fit that picks its modes '
-                'beside theirs says so.',
-                'A run whose extraction fails contributes no points; the '
-                'reason appears under the results.']))
+                'Only this sample\'s DLS runs appear.',
+                'Hover a grayed row to see why.',
+                '<b>Select all</b> leaves a replicate average next to its own source runs '
+                'unticked.',
+                'More: Manual §8.5.1.']))
         self.table_note = ThemedLabel('', role='hint', size=10, hide_when_empty=True)
         self.table_note.setWordWrap(True); tl.addWidget(self.table_note)
         helper = QtWidgets.QWidget()
@@ -244,7 +230,7 @@ class _ModeMapTab(_SampleRunTab):
         self.table.setEditTriggers(
             QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
-        self.table.setMinimumHeight(120)  # ~4 rows + header at the shipped 760 px height (R3.2)
+        self.table.setMinimumHeight(120)  # ~4 rows + header at the shipped 760 px height
         self.table.itemChanged.connect(self._on_table_changed)
         tl.addWidget(self.table, 1)
 
@@ -255,12 +241,12 @@ class _ModeMapTab(_SampleRunTab):
             'Families', 'The selected family is the one your clicks assign '
             'points to.',
             bullets=[
-                'Add creates a family; double-click renames it.',
-                'The color/marker chip matches the family\'s map points.',
+                'Double-click renames a family.',
                 'Role (fast/slow) feeds the amplitude report; at most one '
                 'family holds each role.',
-                'Delete removes the family and its results.',
-                '<b>Click</b> a ⚠ line or lettered value for what to do.']))
+                'Delete also drops the family\'s results.',
+                '<b>Click</b> a ⚠ line or lettered value for what to do.',
+                'More: Manual §8.5.2.']))
         frow = QtWidgets.QWidget()
         fr = QtWidgets.QHBoxLayout(frow); fr.setContentsMargins(0, 0, 0, 0)
         self.add_family_btn = QtWidgets.QPushButton('Add family')
@@ -271,8 +257,6 @@ class _ModeMapTab(_SampleRunTab):
         self.role_combo.addItem('—', '')
         self.role_combo.addItem('fast', 'fast')
         self.role_combo.addItem('slow', 'slow')
-        self.role_combo.setToolTip('Designate the selected family for the '
-                                   'amplitude report.')
         self.role_combo.currentIndexChanged.connect(self._on_role_changed)
         fr.addWidget(self.add_family_btn); fr.addWidget(self.del_family_btn)
         fr.addWidget(QtWidgets.QLabel('Role:')); fr.addWidget(self.role_combo)
@@ -283,6 +267,11 @@ class _ModeMapTab(_SampleRunTab):
         self.family_list.currentRowChanged.connect(self._on_family_selected)
         self.family_list.itemChanged.connect(self._on_family_renamed)
         fl.addWidget(self.family_list)
+        # The map's one line of rates, every family fitted on it (`ModeMapPicks.line`): an
+        # input of the family fits, which follow it at once, as they follow a pick.
+        self.rate_line_box = RateLineChoice(refits=True)
+        self.rate_line_box.changed.connect(self._on_rate_line_changed)
+        fl.addWidget(self.rate_line_box)
         # The selected family's results; the title names a residual weighting other than
         # the default (`_title_weightings`), so it wraps rather than widen the column.
         self.results_label = QtWidgets.QLabel(_RESULTS_TITLE)
@@ -292,9 +281,9 @@ class _ModeMapTab(_SampleRunTab):
         fl.addWidget(self.result_table)
         # The notes of the map, the selected family's fit and the amplitude report: one
         # line per failed precondition, a marker on each value it is about; pinned under
-        # the column right below the family results (R8.6). Their records leave the tab
+        # the column right below the family results. Their records leave the tab
         # but for the fallback weight's plain line (`gui/notes_block.py::SHOWN_RECORDS`).
-        self.notes_block = NotesBlock(what='angles')
+        self.notes_block = NotesBlock(what='angles', run_name=self.controller.current_run_name)
         self.notes_block.watch(self.result_table)
         fl.addWidget(self.record_set_button)
         # Pinned under the column for an operational flag; none is raised today.
@@ -344,9 +333,8 @@ class _ModeMapTab(_SampleRunTab):
         self.view_combo.addItem('Mode map', 'map')
         self.view_combo.addItem('Amplitude vs q', 'amplitude')
         self.view_combo.setToolTip(
-            'Amplitude vs q needs a "fast" and a "slow" family (Role above): '
-            'it plots A_f/A_s against sin²(θ/2). No ± anywhere — single-run '
-            'amplitudes carry no uncertainty.')
+            'Amplitude vs q needs a "fast" and a "slow" family (Role above). '
+            'Single-run amplitudes carry no uncertainty (Manual §8.5.2).')
         self.view_combo.currentIndexChanged.connect(lambda _i: self._draw())
         vl.addWidget(self.view_combo); vl.addStretch(1)
         rl.addWidget(vrow)
@@ -362,17 +350,24 @@ class _ModeMapTab(_SampleRunTab):
     def _result_spec(self):
         df, du = _disp_factor('diffusion'), _disp_unit('diffusion')
 
-        def pm(v, se):
-            return format_pm(v * df, (se * df) if se is not None else None)
-        sig = lambda x: format_fixed_sig(  # noqa: E731 — tiny local formatter
-            x, self.controller.settings.no_uncertainty_sig_figs)
+        def knob():
+            # Read at render time, so a row function kept across a Settings change follows it.
+            return self.controller.settings.no_uncertainty_sig_figs
+
+        def pm(v, se, factor=1.0):
+            return format_pm_display(v * factor, (se * factor) if se is not None else None,
+                                     knob())
+        sig = lambda x: format_fixed_sig(x, knob())  # noqa: E731 — tiny local formatter
+        gf = _disp_factor('decay_rate')
         return [
-            (f'D ({du})', lambda r: pm(r.d_m2_s, r.d_se)),
-            ('R<sub>h</sub> (nm)', lambda r: format_pm(r.rh_nm, r.rh_se)),
+            (f'D ({du})', lambda r: pm(r.d_m2_s, r.d_se, df)),
+            ('R<sub>h</sub> (nm)', lambda r: pm(r.rh_nm, r.rh_se)),
             ('R²', lambda r: sig(r.r_squared)),
-            ('Through origin?', lambda r: '✓' if r.is_diffusive else '⚠ no'),
-            (f'a ({du})', lambda r: pm(r.a_m2_s, r.a_se)),
-            ('b (m⁴/s)', lambda r: format_pm(r.b_m4_s, r.b_se)),
+            # The free line's, in either position of the switch.
+            (intercept_label(), lambda r: pm(r.intercept_s_inv, r.intercept_se, gf)),
+            (INTERCEPT_RELATIVE_LABEL, lambda r: sig(r.intercept_relative)),
+            (f'a ({du})', lambda r: pm(r.a_m2_s, r.a_se, df)),
+            ('b (m⁴/s)', lambda r: pm(r.b_m4_s, r.b_se)),
             ('modes fitted', lambda r: str(r.angles_deg.size)),
         ]
 
@@ -398,6 +393,10 @@ class _ModeMapTab(_SampleRunTab):
         ckey = self._ckey(sid) if sid is not None else None
         if ckey != self._last_ckey:      # (sample, fraction), like the Γ-q² tab
             self._run_epoch += 1
+            # What the status line said was the last view's (a busy notice, its gate), so
+            # this view starts from an empty line, as the pooled tabs' does.
+            self.status.clear()
+            self._gate_status = ''
         self._last_ckey = ckey
         self.region_box.set_checked_silently(self._use_region.get(ckey, False))
         if not (self._runnable and sid is not None):
@@ -420,6 +419,10 @@ class _ModeMapTab(_SampleRunTab):
         # run at every focus, the widgets the one record of the view.
         self._refresh_facets(sid)
         self._refresh_families(sid)
+        # The switch shows the line the map's families are fitted in now: the map's own once
+        # the user has set it, else the Settings seed as it is now (`mode_map_line`).
+        self.rate_line_box.set_line_silently(
+            self.controller.mode_map_line(sid, self._fraction()))
         self._update_run_enabled(sid)
         if self._map_result(sid) is not None:
             self._on_fit_input_moved()        # the stale mark, beside the gate's lines
@@ -434,10 +437,10 @@ class _ModeMapTab(_SampleRunTab):
             self.bounds_button.setEnabled(False)
             self.record_set_button.setEnabled(False)
             self.table_note.setText(
-                'Select a DLS measurement in the sidebar to build this '
+                'Select a DLS run in the sidebar to build this '
                 'sample\'s mode map.')
             self._clear_results()
-            self._clear('Select a DLS measurement.')
+            self._clear('Select a DLS run.')
             return
         fresh = {r['item_id'] for r in self._points[sid] if r['ok']}
         self._refresh_table(sid)
@@ -446,10 +449,10 @@ class _ModeMapTab(_SampleRunTab):
         self.record_set_button.setEnabled(has_map)
         self.bounds_button.setEnabled(bool(fresh))
         if not self._points[sid]:
-            self.table_note.setText('This sample has no DLS measurements.')
+            self.table_note.setText('This sample has no DLS runs.')
         elif not fresh:
             self.table_note.setText(
-                'No measurements have confirmed parameters yet — set them in '
+                'No runs have confirmed parameters yet — set them in '
                 'the Data tab and press Update, then return here.')
         else:
             self.table_note.clear()
@@ -458,27 +461,47 @@ class _ModeMapTab(_SampleRunTab):
             self._draw()
         else:
             self._clear_results()
-            self._clear('Tick measurements, then Run to extract this '
+            self._clear('Tick rows, then Run to extract this '
                         'sample\'s modes.')
 
     def _run_signature(self, ckey: tuple) -> tuple:
         """Everything a mode-map extraction for (sample, fraction) reads beyond its raw
         data: the committed params of the ticked measurements, the source, the settings
-        the engine seeds (skip_initial_channels, for every source) and, for a
-        distribution source, the Inversion Settings fields the Run hands it. Stored at
-        dispatch, compared on redisplay and on every edit of those fields (the Γ-q²
-        tab's shape)."""
+        the engine seeds (skip_initial_channels, for every source), the amplitude floor
+        box (every source) and, for a distribution source, the Inversion Settings fields
+        the Run hands it. Stored at dispatch, compared on redisplay and on every edit of
+        those fields (the Γ-q² tab's shape). The map's line of rates is not among them: no
+        extraction reads it, and the switch that moves it re-fits the families at once
+        (`_on_rate_line_changed`); a family fit left in another line by a change of the
+        Settings seed is `_map_stale`'s other half."""
         s = self.controller.settings
         source = self.source_combo.currentData()
         # `se_estimator` too: the Run ends by refitting the families, whose ± it routes,
         # and a switch clears those fits -- so a map shown across one needs a re-Run.
-        seeds: tuple = (s.skip_initial_channels, s.se_estimator)
+        seeds: tuple = (s.skip_initial_channels, s.se_estimator,
+                        self.amplitude_floor.floor())
         if source != 'double':
             seeds += tuple(sorted(self._inversion_kwargs(source).items()))
         # The region choice (the Γ-q² tab's reasoning): toggling the box, or moving the
         # region while it is ticked, flags a shown map stale; an unticked one is left be.
         return (self.controller.committed_signature(self._included.get(ckey, set())),
                 source, seeds, self.region_box.key(self._use_region.get(ckey, False)))
+
+    def _map_stale(self, sid: str) -> bool:
+        """Whether the map shown for `sid` is out of date: an input its Run reads has moved
+        since the Run (`_run_signature`), or a family fit on show is in another line than
+        the one the map's families are fitted in now (`Controller.mode_map_line`). The
+        second follows a change of the Settings seed on a map whose switch the user has not
+        set, which, like a change of the map's other Settings inputs, re-fits nothing: the
+        next Run, pick or switch click fits the families in the line shown."""
+        if self._map_result(sid) is None:
+            return False
+        ckey = self._ckey(sid)
+        if self._run_sig(ckey) != self._run_signature(ckey):
+            return True
+        line = self.controller.mode_map_line(*ckey)
+        return any(fit is not None and fit.line != line
+                   for fit in self._family_fits(sid).values())
 
     def _region_moved(self) -> None:
         """The region choice is one of the map's fit inputs: re-check it as one."""
@@ -516,27 +539,28 @@ class _ModeMapTab(_SampleRunTab):
             return
         if self._map_result(sid) is None:
             return
-        ckey = self._ckey(sid)
-        if self._run_sig(ckey) != self._run_signature(ckey):
-            self.status.setText(_STALE_HINT)
-        elif self.status.text() == _STALE_HINT:
-            self.status.clear()
+        mark_stale(self.status, self._map_stale(sid))
 
     def _on_copy_fit_fields(self) -> None:
-        """Fill the fields ONCE from the Distribution sub-tab's current values. A copy,
-        never a link: after it the map runs on what these fields show, so no value
-        changes behind the Mode Map's back."""
+        """Fill the fields, and the amplitude floor box, ONCE from the Distribution
+        sub-tab's current values. A copy, never a link: after it the map runs on what
+        these fields show, so no value changes behind the Mode Map's back."""
         if self._distribution_fit_values is None:
             return
-        self.fit_fields.seed(self._distribution_fit_values())
-        copied = 'Copied the Distribution tab’s fit settings.'
-        stale = self.status.text() == _STALE_HINT
-        self.status.setText(f'{copied} {_STALE_HINT}' if stale else copied)
+        values = self._distribution_fit_values()
+        self.fit_fields.seed(values)
+        self.amplitude_floor.set_floor(values['amplitude_floor'])
+        # The fields' move has marked a shown map out of date or cleared its mark
+        # (`_on_fit_input_moved`); the copy's line replaces the rest, the mark kept.
+        stale = _STALE_HINT in self.status.text().split('\n')
+        self.status.setText('Copied the Distribution tab’s fit settings.')
+        mark_stale(self.status, stale)
 
-    def reseed_from_settings(self) -> None:
-        """(Re)seed the Inversion Settings from the Settings defaults -- the cascade the
-        shell runs after a Settings Update, as for the Distribution sub-tab."""
-        self.fit_fields.seed_from_settings(self.controller.settings)
+    def reseed_from_settings(self, moved: Optional[AbstractSet[str]] = None) -> None:
+        """(Re)seed the Inversion Settings fields whose Settings field moved (`moved`;
+        every field when None) -- the cascade the shell runs after a Settings Update, as
+        for the Distribution sub-tab."""
+        self.fit_fields.seed_from_settings(self.controller.settings, moved)
 
     # ---- measurements table ----
     def _refresh_table(self, sid: str) -> None:
@@ -568,10 +592,9 @@ class _ModeMapTab(_SampleRunTab):
                                    'in the Data tab and press Update.')
                 elif row.get('reason') == 'other_fraction':
                     chk.setToolTip('A different Mw fraction than the focused '
-                                   'measurement — one map never mixes '
-                                   'fractions.')
+                                   'run — one map never mixes fractions.')
                 else:
-                    chk.setToolTip('Ticked runs are extracted when you Run.')
+                    chk.setToolTip('Ticked rows are extracted when you press Run.')
                 t.setItem(r, 0, chk)
                 ang = '—' if row['angle_deg'] is None else f"{row['angle_deg']:g}"
                 conc = ('—' if row['concentration_g_per_mL'] is None
@@ -599,7 +622,7 @@ class _ModeMapTab(_SampleRunTab):
         self.selectionChanged.emit()
         self._run_epoch += 1
         if self._map_result(sid) is not None:
-            self.status.setText('Selection changed — press Run to refresh.')
+            self.status.setText(SELECTION_CHANGED_HINT)
         self._update_run_enabled(sid)
 
     @QtCore.Slot()
@@ -646,7 +669,7 @@ class _ModeMapTab(_SampleRunTab):
             _left_out_lines(self.controller, [(iid, v[key].missing)
                                               for iid, v in verdicts.items()
                                               if not v[key].ok])
-            if ticked else ['Tick at least one measurement to run.'])
+            if ticked else ['Tick at least one row to extract.'])
         self._show_gate(sid)
         return can_run
 
@@ -668,18 +691,17 @@ class _ModeMapTab(_SampleRunTab):
     def _show_gate(self, sid: str) -> None:
         """Write the Run gate onto the status line: its lines, then the stale mark when a
         map is shown whose inputs have moved. With no lines, the gate's own text is
-        cleared, and only while the status line still shows it, leaving a shown map's
-        stale mark."""
-        ckey = self._ckey(sid)
-        stale = (self._map_result(sid) is not None
-                 and self._run_sig(ckey) != self._run_signature(ckey))
+        taken off the status line wherever it still stands there, a landing's line put
+        above it kept, and a shown map's stale mark takes its place."""
+        stale = self._map_stale(sid)
         if self._gate_lines:
             mark = _STALE_HINT if self._gate_runnable else _STALE_UNRUNNABLE
             self._gate_status = '\n'.join([*self._gate_lines, *([mark] if stale else [])])
             self.status.setText(self._gate_status)
             return
-        if self._gate_status and self.status.text() == self._gate_status:
-            self.status.setText(_STALE_HINT if stale else '')
+        if self._gate_status and self._gate_status in self.status.text():
+            self.status.setText(self.status.text().replace(self._gate_status, ''))
+            mark_stale(self.status, stale)
         self._gate_status = ''
 
     # ---- polarization facet ----
@@ -816,15 +838,42 @@ class _ModeMapTab(_SampleRunTab):
             QtWidgets.QMessageBox.warning(self, 'Rename', str(exc))
         else:
             # The item still keys the OLD label; re-key it before `_refresh_families`
-            # reads the selection back by label, or the rebuild lands on row 0 (round 1
-            # f2). Suppressed: setData fires itemChanged into this very handler.
+            # reads the selection back by label, or the rebuild lands on row 0.
+            # Suppressed: setData fires itemChanged into this very handler.
             self._suppress_family = True
             try:
                 item.setData(QtCore.Qt.ItemDataRole.UserRole, new)
             finally:
                 self._suppress_family = False
         self.controller.run_mode_family_fits(sid, self._fraction())
+        self._on_fit_input_moved()        # the families now stand in the line in force
         self._refresh_families(sid)
+        self._draw()
+
+    def _on_rate_line_changed(self, line: str) -> None:
+        """The user moved the switch: it sets the map's line and re-fits every family on
+        it at once (`Controller.run_mode_family_fits`), as a pick edit re-fits them; a
+        refused re-fit says so first on the status line. While a fit runs the switch goes
+        back to the map's line, since the map the families are fitted against may be the
+        one landing."""
+        sid = self._sample_id()
+        if sid is None:
+            return
+        if runner().is_busy:
+            self.rate_line_box.set_line_silently(
+                self.controller.mode_map_line(sid, self._fraction()))
+            self.status.setText(BUSY_NOTICE)
+            return
+        refusal = ''
+        try:
+            self.controller.run_mode_family_fits(sid, self._fraction(), line=line)
+        except ValueError as exc:
+            refusal = str(exc)
+        # The families now stand in the line shown, so a mark a seed change left goes.
+        self._on_fit_input_moved()
+        put_line_first(self.status, refusal)
+        self._refresh_families(sid)
+        self._fill_results(self._selected_family_fit(sid))
         self._draw()
 
     def _on_role_changed(self, _i) -> None:
@@ -850,7 +899,7 @@ class _ModeMapTab(_SampleRunTab):
         if sid is None:
             QtWidgets.QMessageBox.warning(
                 self, 'No sample',
-                'This measurement is not assigned to a sample.')
+                'This run is not assigned to a sample.')
             return
         if self._update_run_enabled(sid):
             self._recompute(sid)
@@ -868,6 +917,7 @@ class _ModeMapTab(_SampleRunTab):
         # Read from the widgets HERE, on the main thread; the thunk below runs on the
         # worker and touches only the controller.
         inversion_kw = self._inversion_kwargs(source)
+        floor = self.amplitude_floor.floor()
         region = self.region_box.region_for_run(self._use_region.get(ckey, False))
         sig = self._run_signature(ckey)
         # A deferred Run of a target no longer shown is extracted but never painted here.
@@ -876,7 +926,15 @@ class _ModeMapTab(_SampleRunTab):
         def done(res, token) -> None:
             self.controller.record_shown_run(('mode_map', *ckey), res, sig)
             self.run_button.setEnabled(self._gate_runnable)   # the worker re-enabled it
-            if not self._run_slot.current(token):
+            # Not view-gated: the Run left those picks without their family fit whatever
+            # is shown now, and the line names the sample.
+            disclosure = orphaned_line(res)
+            # A tick change since the Run left the view on this run's (sample, fraction):
+            # the landed map is drawn, marked out of date by the signature it ran under,
+            # so the plot and Export show one map. Only a re-point drops the display.
+            if not (self._run_slot.current(token) or ckey == self._last_ckey):
+                # Above the shown view's own lines, which say why its Run is off.
+                put_line_first(self.status, disclosure)
                 return
             self.export_button.setEnabled(True)
             self.record_set_button.setEnabled(True)
@@ -888,20 +946,46 @@ class _ModeMapTab(_SampleRunTab):
             # The fields stay editable while the run is in flight, so compare the key the
             # run was dispatched under against the live one rather than assume a match.
             self._on_fit_input_moved()
+            put_line_first(self.status, disclosure)   # the out-of-date mark kept under it
+
+        def orphaned_line(res) -> str:
+            """The line naming each picked Rh whose family row the Run's rows no longer
+            hold, its family removed since the pick (a rename carries the pick; the Run
+            refreshes a pick of a family it refits and clears none, so the user re-picks;
+            `ModeMapRun.orphaned_picks`), '' when there is none."""
+            orphaned = getattr(res, 'orphaned_picks', ()) or ()
+            if not orphaned:
+                return ''
+            sample = self.controller.workspace.samples.get(sid)
+            who = sample_display_name(sample, frac) if sample is not None else sid
+            labels = '; '.join(label for _quantity, label in orphaned)
+            return (f'The mode map on {who} no longer fits the family your picked Rh '
+                    f'came from ({labels}); re-pick in Cross-Sample if needed.')
 
         def fail(exc: BaseException, token) -> None:
+            # The controller withdrew the map this run would have replaced
+            # (`Controller._withdraw_on_refusal`), so what the tab drew of it goes too,
+            # whatever is shown; the view is redrawn empty whenever it shows this run's
+            # (sample, fraction), as with no map. The status line keeps the `done` guard.
+            self.controller.forget_shown_run(('mode_map', *ckey))
             QtWidgets.QMessageBox.critical(
                 self, 'Analysis failed',
                 f'Could not build the mode map for sample {sid}.\n\n'
                 f'{humanize_field_names(str(exc))}')
             self.run_button.setEnabled(self._gate_runnable)   # the worker re-enabled it
+            if ckey == self._last_ckey:
+                self._clear_results()
+                self._clear('Tick rows, then Run to extract this '
+                            'sample\'s modes.')
+                self.export_button.setEnabled(False)
+                self.record_set_button.setEnabled(False)
             if self._run_slot.current(token):  # the `done` guard: never paint a late
                 self.status.setText('Analysis failed — see dialog.')   # failure elsewhere
 
         if self._run_slot.submit(
                 lambda: self.controller.run_mode_map(
                     sid, fraction=frac, source=source, include_ids=include_ids,
-                    region=region, **inversion_kw),
+                    region=region, amplitude_floor=floor, **inversion_kw),
                 done, fail, target=ckey, queue=True, busy_widgets=(self.run_button,),
                 notice=lambda: self.status.setText(BUSY_NOTICE),
                 description='Mode map extraction', paint=on_screen) and on_screen:
@@ -969,30 +1053,35 @@ class _ModeMapTab(_SampleRunTab):
         except ValueError as exc:
             self.status.setText(str(exc))
             return
+        refusal = ''
         try:
             self.controller.run_mode_family_fits(sid, self._fraction())
         except ValueError as exc:
-            self.status.setText(str(exc))
+            refusal = str(exc)
         verb = {'added': 'added to', 'removed': 'removed from',
                 'moved': 'moved to'}[what]
         self.status.setText(f'Point at {angle:g}° {verb} “{label}”.')
+        put_line_first(self.status, refusal)      # a refused re-fit says so, first
         self._refresh_families(sid)
         self._fill_results(self._selected_family_fit(sid))
         self._draw()
 
     # ---- results + drawing ----
-    def _row_about(self) -> Dict[str, Tuple[Tuple[str, ...], bool]]:
+    def _row_about(self) -> Dict[str, Tuple[Tuple[str, ...], bool, bool]]:
         """What each Results row is ABOUT, keyed by its `_result_spec` label (never by
         position): the attributes a note or a qualifier must name to reach that row --
-        its value and its ± -- and whether the whole fit's do too, the size row only
-        (apparent, mode-resolved: invariant 7)."""
+        its value and its ± -- then whether the whole fit's qualifiers reach its label,
+        the diffusion, size and deviation-form rows (apparent, mode-resolved: invariant 7;
+        the other pooled tabs' rows read the same), and whether the whole fit's
+        preconditions mark its value cell, the size row only."""
         du = _disp_unit('diffusion')
-        return {f'D ({du})': (('d_m2_s', 'd_se'), False),
-                'R<sub>h</sub> (nm)': (('rh_nm', 'rh_se'), True),
-                'R²': (('r_squared',), False),
-                'Through origin?': (('is_diffusive',), False),
-                f'a ({du})': (('a_m2_s', 'a_se'), False),
-                'b (m⁴/s)': (('b_m4_s', 'b_se'), False)}
+        return {f'D ({du})': (('d_m2_s', 'd_se'), True, False),
+                'R<sub>h</sub> (nm)': (('rh_nm', 'rh_se'), True, True),
+                'R²': (('r_squared',), False, False),
+                intercept_label(): (('intercept_s_inv', 'intercept_se'), False, False),
+                INTERCEPT_RELATIVE_LABEL: (('intercept_relative',), False, False),
+                f'a ({du})': (('a_m2_s', 'a_se'), True, False),
+                'b (m⁴/s)': (('b_m4_s', 'b_se'), True, False)}
 
     def _show_notes(self, sid, fit, rep=None) -> None:
         """Feed the notes block the map's, the selected family fit's and, in the amplitude
@@ -1017,9 +1106,9 @@ class _ModeMapTab(_SampleRunTab):
         label = self._active_family_label()
         fam = self._store(sid).family(label) if (sid and label) else None
         about = self._row_about()
-        # A VH family's slope carries rotation (the `vh_family` qualifier), so every row
-        # read from the slope says so; the polarization is the family's, which no field of
-        # the fit records.
+        # A VH family's rows read from its slope carry the `vh_family` qualifier, whose
+        # clause says what a depolarized rate holds; the polarization is the family's,
+        # which no field of the fit records.
         is_vh = fit is not None and fam is not None and fam.polarization_state == 'VH'
         # The fit records no weighting of its own: the title names the ones its picked
         # points ran under, read off those points, as the pooled lines read theirs.
@@ -1032,17 +1121,20 @@ class _ModeMapTab(_SampleRunTab):
                 txt = fn(fit) if fit is not None else '—'
             except Exception:  # noqa: BLE001 — cell shows a dash
                 txt = '—'
-            attrs, whole = about.get(row, ((), False))
+            attrs, label_whole, mark_whole = about.get(row, ((), False, False))
             vh = ((Note('vh_family'),) if is_vh and set(attrs) & _SLOPE_ATTRS else ())
             head = self.result_table.item(r, 0)
             if head is not None:
-                _label_row(head, row, fit, attrs, whole=whole, extra=vh)
+                _label_row(head, row, fit, attrs, whole=label_whole, extra=vh)
+                tip_intercept_row(head, row)
             it = self.result_table.item(r, 1)
             if it is not None:
                 it.setText(txt)
-                if fit is None or not self.notes_block.mark_item(it, fit, attrs,
-                                                                 whole=whole):
-                    it.setToolTip(txt)
+                marked = fit is not None and self.notes_block.mark_item(it, fit, attrs,
+                                                                        whole=mark_whole)
+                it.setText(with_absent_pm(it.text(), fit, attrs))
+                if not marked:
+                    it.setToolTip(it.text())
 
     def _clear_results(self) -> None:
         _title_weightings(self.results_label, _RESULTS_TITLE, ())
@@ -1050,6 +1142,7 @@ class _ModeMapTab(_SampleRunTab):
             head, it = self.result_table.item(r, 0), self.result_table.item(r, 1)
             if head is not None:
                 _label_row(head, row, None, (), whole=False)
+                tip_intercept_row(head, row)
             if it is not None:
                 it.setText('—')
                 it.setToolTip('')
@@ -1203,7 +1296,7 @@ class _ModeMapTab(_SampleRunTab):
             cell = QtWidgets.QTableWidgetItem(text)
             lobes = auto.get(row['item_id'], [])
             if lobes:
-                cell.setToolTip('Automatic lobes of the last run: '
+                cell.setToolTip('Automatic lobes at the last Run: '
                                 + '; '.join(f'{lo:g}:{hi:g}'
                                             for lo, hi in lobes))
             table.setItem(i, 1, cell)

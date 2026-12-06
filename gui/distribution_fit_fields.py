@@ -1,21 +1,24 @@
 """
 The distribution-fit controls the Settings tab and the DLS Distribution and Mode Map sub-tabs
-share (`DistributionFitFields`), their choices and seed fields, and the combo seeding helper.
+share (`DistributionFitFields`), their choices and seed fields, and the combo seeding helper;
+and the amplitude floor box the two DLS sub-tabs alone hold (`add_amplitude_floor_row`).
 """
 from __future__ import annotations
 
 import math
+from typing import AbstractSet, Optional
 
 from PySide6 import QtCore, QtWidgets
 
-from app.controller import distribution_weighting_request
+from app.controller_dls import DEFAULT_AMPLITUDE_FLOOR, distribution_weighting_request
+from gui.help import HelpBadge
 from gui.widgets import first_selectable_index
 
 
 # The residual-weighting forms the CONTIN / NNLS / lognormal distribution fits offer, as
 # (label, policy token) pairs. ONE roster: the seed combo below and the DLS Distribution
 # tab's per-run combo are both populated from it, so the same choice cannot be worded two
-# ways (style guide §9). The tokens are the keys of the controller's
+# ways: one name per concept. The tokens are the keys of the controller's
 # DISTRIBUTION_WEIGHTING_POLICIES, which maps each to an engine request; a further form is
 # one row here plus one policy there, and nothing reads this roster by position or length.
 RESIDUAL_WEIGHTING_CHOICES = (
@@ -27,13 +30,12 @@ RESIDUAL_WEIGHTING_CHOICES = (
 # The calculation-nuance tooltip both those combos carry, in one place for the same reason
 # the roster is: two surfaces for one choice must say the same thing about it.
 RESIDUAL_WEIGHTING_TOOLTIP = (
-    'The residual weight of the distribution fits (CONTIN, NNLS, lognormal).\n'
-    "• Sourced variance (default): a correlator's variance at each lag, from the run's "
-    'committed count rate (its infinite-count-rate limit without one); each fit takes '
+    'For the distribution fits.\n'
+    "• Sourced variance (default): a correlator's variance at each lag; each fit takes "
     'about twice as long.\n'
     '• g₁² (older form): equal noise on every channel, to reproduce a result reported '
     'under it.\n'
-    'See Theory-and-Equations-Guide §3.4.2.'
+    'See Theory Guide §3.4.2.'
 )
 
 
@@ -74,7 +76,7 @@ class DistributionFitFields(QtCore.QObject):
     back, and every row stays shown, since each is a seed in its own right. A per-run copy
     seeds such a token's first row instead -- the controller refuses the token by name on
     any path this widget does not fill -- and shows only the selected α selector's own
-    control (owner: show/hide, not gray-out).
+    control: the others are hidden, never greyed out.
     """
 
     #: Any field moved -- by the user or by `seed`, which emits once per call.
@@ -105,12 +107,10 @@ class DistributionFitFields(QtCore.QObject):
         self.rh_max = QtWidgets.QDoubleSpinBox()
         self.rh_max.setRange(0.01, 1.0e5); self.rh_max.setDecimals(1)
         self.rh_points = QtWidgets.QSpinBox(); self.rh_points.setRange(10, 1000)
-        # A cost hint, not a cap: the range stays 10-1000 (owner-ruled 2026-08-26).
+        # A cost hint, not a cap: the range stays 10-1000, the grid size the user's choice.
         self.rh_points.setToolTip(
-            'Grid resolution of the inversion. CONTIN’s automatic α selection solves a '
-            'dense system of this size about 40 times, so the cost climbs steeply: on a '
-            'laptop under GCV, about 0.5 s at 100 points, 5 s at 300 and 30 s at 1000. '
-            'The fit runs in the background, so the window stays usable.')
+            'With CONTIN’s automatic α selection, the cost climbs steeply with the '
+            'number of grid points.')
         self._grid_holder = QtWidgets.QWidget()
         grow = QtWidgets.QHBoxLayout(self._grid_holder); grow.setContentsMargins(0, 0, 0, 0)
         for w in (self.rh_min, self.rh_max, self.rh_points):
@@ -127,12 +127,12 @@ class DistributionFitFields(QtCore.QObject):
         self.alpha_method.setToolTip(
             'How CONTIN chooses α automatically.\n'
             '• GCV (default): robust generalized cross-validation, for correlated channel '
-            'noise (γ = 0.1; γ = 1 is classical GCV).\n'
+            'noise.\n'
             '• L-curve corner: the corner of the fit-vs-size trade-off curve, insensitive '
-            'to any α range spanning it; a sweep-edge note says when one does not.\n'
+            'to any α range spanning it. A sweep-edge note says when one does not.\n'
             '• F-test: the smoothest solution not significantly worse than the best fit, '
             'for comparison with legacy CONTIN output.\n'
-            'See Theory-and-Equations-Guide §3.4.5.')
+            'See Theory Guide §3.4.5.')
         self.alpha_min = QtWidgets.QLineEdit()
         self.alpha_max = QtWidgets.QLineEdit()
         self._alpha_range_holder = QtWidgets.QWidget()
@@ -147,16 +147,14 @@ class DistributionFitFields(QtCore.QObject):
         self.gcv_gamma.setSingleStep(0.01)
         self.gcv_gamma.setDecimals(2)
         self.gcv_gamma.setToolTip(
-            'Robustness parameter γ of robust GCV. 0.1, the default, is the value its '
-            'sources use; 1 is classical GCV. Below 1 the selector weighs the '
-            'solution’s variance and smooths more, the repair for correlated channel '
-            'noise. See Theory-and-Equations-Guide §3.4.7.')
+            'Robustness parameter γ of robust GCV. The default is 0.1, and 1 is '
+            'classical GCV. Below 1 the selector smooths more. See Theory Guide §3.4.7.')
         self.ftest_prob = QtWidgets.QDoubleSpinBox()
         self.ftest_prob.setRange(0.01, 0.99)
         self.ftest_prob.setSingleStep(0.05)
         self.ftest_prob.setDecimals(2)
         self.ftest_prob.setToolTip(
-            'F-test significance level (default 0.50). A HIGHER value '
+            'Default 0.50. A HIGHER value '
             'accepts more fit degradation and so selects a SMOOTHER, more parsimonious '
             'distribution; a LOWER value keeps a rougher, more-detailed one.')
         self._fields = {
@@ -230,8 +228,9 @@ class DistributionFitFields(QtCore.QObject):
             combo.setCurrentIndex(j if j >= 0 else 0)
 
     def seed(self, values: dict) -> None:
-        """Set every field from `values` (`DISTRIBUTION_SEED_FIELDS` names), remembering
-        each exact value so an untouched field reads back unchanged. Emits `changed` once."""
+        """Set each field `values` names (`DISTRIBUTION_SEED_FIELDS` names), leaving the
+        others as they are and remembering each exact value so an untouched field reads
+        back unchanged. Emits `changed` once."""
         self._seeding = True
         try:
             for name, box in (('rh_grid_min_nm', self.rh_min),
@@ -239,24 +238,32 @@ class DistributionFitFields(QtCore.QObject):
                               ('rh_grid_points', self.rh_points),
                               ('contin_ftest_prob_reject', self.ftest_prob),
                               ('contin_gcv_gamma', self.gcv_gamma)):
-                self._loaded[name] = values[name]
-                box.setValue(values[name])
-                self._shown[name] = box.value()
+                if name in values:
+                    self._loaded[name] = values[name]
+                    box.setValue(values[name])
+                    self._shown[name] = box.value()
             for name, edit in (('lcurve_alpha_min', self.alpha_min),
                                ('lcurve_alpha_max', self.alpha_max)):
-                self._loaded[name] = float(values[name])
-                edit.setText(f'{float(values[name]):g}')
-                self._shown[name] = edit.text()
-                self._accepted_alpha[edit] = edit.text()
-            self._seed_token(self.residual_weighting, values['distribution_weighting'])
-            self._seed_token(self.alpha_method, values['contin_alpha_method'])
+                if name in values:
+                    self._loaded[name] = float(values[name])
+                    edit.setText(f'{float(values[name]):g}')
+                    self._shown[name] = edit.text()
+                    self._accepted_alpha[edit] = edit.text()
+            for name, combo in (('distribution_weighting', self.residual_weighting),
+                                ('contin_alpha_method', self.alpha_method)):
+                if name in values:
+                    self._seed_token(combo, values[name])
         finally:
             self._seeding = False
         self._update_row_visibility()
         self.changed.emit()
 
-    def seed_from_settings(self, settings) -> None:
-        self.seed({name: getattr(settings, name) for name in DISTRIBUTION_SEED_FIELDS})
+    def seed_from_settings(self, settings, moved: Optional[AbstractSet[str]] = None) -> None:
+        """Seed the fields whose Settings field is in `moved` from `settings`, every one
+        when `moved` is None; nothing when none of them moved."""
+        names = [n for n in DISTRIBUTION_SEED_FIELDS if moved is None or n in moved]
+        if names:
+            self.seed({name: getattr(settings, name) for name in names})
 
     def _number(self, name: str, box):
         """The box's value, unless it still shows what the seed made it show -- then
@@ -353,6 +360,70 @@ class DistributionFitFields(QtCore.QObject):
                       ftest_prob_reject=v['contin_ftest_prob_reject'],
                       gcv_gamma=v['contin_gcv_gamma'])
         return kw
+
+
+#: The amplitude floor the box starts from, as the percentage it shows: the engine's
+#: default, never restated.
+_FLOOR_DEFAULT_PCT = DEFAULT_AMPLITUDE_FLOOR * 100.0
+
+#: The floor box's calculation nuance (its passive tooltip) and how to use it (its `?`
+#: badge), one text for both DLS sub-tabs, so one control is worded one way. The default
+#: they name is built from `DEFAULT_AMPLITUDE_FLOOR`, as the box's start is.
+AMPLITUDE_FLOOR_TOOLTIP = (
+    'A share of the run’s scattered intensity, judged for each peak or mode. '
+    f'{_FLOOR_DEFAULT_PCT:g} % is the default the program starts from. '
+    'See Theory Guide §3.4.1.')
+AMPLITUDE_FLOOR_BULLETS = [
+    'A peak or mode below the floor is <b>marked</b>, never dropped.',
+    f'Starts at {_FLOOR_DEFAULT_PCT:g} % on each sub-tab; 0 % marks none.',
+    'More: Manual §8.3.1.',
+]
+
+
+class AmplitudeFloorBox(QtWidgets.QDoubleSpinBox):
+    """The amplitude floor a distribution fit records and judges its peaks against
+    (`DistributionResult.amplitude_floor`, `ModePoint.amplitude_floor`), shown as a
+    percentage and read as the fraction the engine takes. A per-run control with no
+    Settings entry: built at the engine's default, then set only by the user and by the
+    Mode Map's one-time copy from the Distribution sub-tab."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setRange(0.0, 100.0)
+        self.setDecimals(1)
+        self.setSingleStep(0.5)
+        self.setSuffix(' %')
+        # A typed value commits on Enter or focus-out, as the Traces tab's window boxes do,
+        # so a half-typed entry never marks a shown fit out of date.
+        self.setKeyboardTracking(False)
+        self.setValue(_FLOOR_DEFAULT_PCT)
+        self.setToolTip(AMPLITUDE_FLOOR_TOOLTIP)
+
+    def floor(self) -> float:
+        """The floor as the intensity fraction the engine takes (0.02 for 2 %)."""
+        return self.value() / 100.0
+
+    def set_floor(self, floor: float) -> None:
+        """Show `floor`, an intensity fraction."""
+        self.setValue(float(floor) * 100.0)
+
+
+def add_amplitude_floor_row(form: QtWidgets.QFormLayout) -> AmplitudeFloorBox:
+    """Add the amplitude floor's row, the box and its `?` badge, to `form` and return the
+    box: the one builder the Distribution sub-tab and the Mode Map call, so the two hold
+    one control with one range, default and help."""
+    box = AmplitudeFloorBox()
+    holder = QtWidgets.QWidget()
+    row = QtWidgets.QHBoxLayout(holder)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.addWidget(box, 1)
+    row.addWidget(HelpBadge('The amplitude floor of this sub-tab’s fits.',
+                            bullets=AMPLITUDE_FLOOR_BULLETS))
+    form.addRow('Amplitude floor:', holder)
+    label = form.labelForField(holder)
+    if label is not None:
+        label.setToolTip(AMPLITUDE_FLOOR_TOOLTIP)
+    return box
 
 
 def _seed_combo(combo: QtWidgets.QComboBox, value, *, use_data: bool,

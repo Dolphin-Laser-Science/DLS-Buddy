@@ -10,16 +10,15 @@ correlograms can still yield a full static analysis. Schaertl 2007 states the
 identity outright, in the Fig. 1.12 discussion (printed p. 18): "For static light
 scattering experiments, the average scattered intensity <I(q,t)>_T, as indicated
 by the dotted line, is measured." And Sedlak and Amis (1992, J. Chem. Phys.
-96:817) did exactly this on a Brookhaven BI-200SM -- "Measurements of integrated
-intensities (static light scattering) were done using the same setup by counting
-the total number of counts per a defined time interval" (p. 819) -- so the
-practice is standard, not a house invention.
+96:817) measured their static intensities on the same setup as their DLS --
+"Measurements of integrated intensities (static light scattering) were done using
+the same setup by counting the total number of counts per a defined time interval"
+(p. 819) -- so reading the static intensity on the DLS goniometer has precedent.
 
-(The Schaertl locus was recorded, then dropped as unconfirmed, then restored on
-the owner's word once the page was re-opened: the check that rejected it had read
-the book's PDF index 18, which is printed p. 7, because the reference index
-carried one page offset for a book whose offset is piecewise. Printed p. 18 is
-PDF index 29 and prints the sentence above.)
+What the module holds: `derive_static_series` (the collation, returning a
+`DerivedStaticSeries` of `DerivedPoint`s from `DerivedIntensityInput`s), the
+polarization partition it refuses across (`require_one_polarization_state`), and the
+same-angle repeats' count-rate spread (`pairwise_rate_spread`), reported as a value.
 
 What this module does NOT do
 ----------------------------
@@ -85,10 +84,9 @@ class DerivedIntensityInput:
 
     ``display_name`` is the run's name as the rest of the program shows it, supplied
     by the CALLER for the same reason: a pure analysis function may not look anything
-    up (invariant 1), and a note naming runs by internal id -- this module's own
-    count-rate-disagreement note reaches the Derived sub-tab and the exported Comments
-    cell, outliving the session -- names them by something no reader can resolve. It
-    defaults to the id, so a caller that has no name still gets a well-formed note.
+    up (invariant 1), and a refusal naming a run by internal id names it by something no
+    reader can resolve. It defaults to the id, so a caller that has no name still gets a
+    well-formed message.
     """
     item_id: str
     measurement: DLSMeasurement
@@ -109,16 +107,22 @@ class DerivedPoint:
     ``intensity_se_cps`` is the standard error of the mean over the runs averaged
     into this point, from their spread (the repeat-measurement uncertainty, GUM
     sec. 4.2.3, :func:`analysis.uncertainty.replicate_mean_se` -- the platform's
-    one licensed single-sample DLS-side +/-). It is ``None`` for a single run,
+    repeat-measurement +/-, the one a single angle admits). It is ``None`` for a single run,
     where no spread exists and none is invented (invariant 8), and ``None`` for a
-    zero spread, by that function's own rule. It is a RECORD of the point's
-    precision: nothing downstream weights a fit by it.
+    zero spread, by that function's own rule. With the point's run count it is the
+    replicate record the ellipsoid and core-shell fits read for their noise model; no
+    other fit weights by it.
+
+    ``rate_spread`` is how far apart the averaged runs' count rates lie,
+    :func:`pairwise_rate_spread`'s (max - min) / min, reported as a value with no limit
+    (no light-scattering source gives one); ``None`` for a single run.
     """
     angle_deg: float
     intensity_cps: float
     source_item_ids: Tuple[str, ...]
     source_tags: Tuple[str, ...]
     intensity_se_cps: Optional[float] = None
+    rate_spread: Optional[float] = None
 
     @property
     def is_replicate_mean(self) -> bool:
@@ -151,7 +155,7 @@ class DerivedStaticSeries:
     mw_fraction: Optional[str]
     points: Tuple[DerivedPoint, ...] = ()
     # Defaults to the empty tuple like every other result dataclass carrying notes,
-    # so the warnings bridge can read the family uniformly (tests/test_notes_bridge.py).
+    # so the warnings bridge reads every result's notes the same way.
     notes: Tuple[Note, ...] = ()
 
     @property
@@ -170,17 +174,11 @@ class DerivedStaticSeries:
         return tuple(seen)
 
 
-#: How far apart repeats' mean count rates may lie, in `pairwise_rate_spread`'s form,
-#: and still be read as one intensity scale: `derive_static_series`' `rate_rel_tol`
-#: default (its docstring holds the rationale).
-RATE_REL_TOL = 0.05
-
-
 def pairwise_rate_spread(rates) -> float:
     """(max - min) / min of a set of positive count rates: the highest against the lowest,
-    the pairwise relative difference. Kept pairwise rather than a half-range about the mean,
-    which is about half as sensitive, so `RATE_REL_TOL` keeps the sensitivity it was set at.
-    Every rate must be positive (`core.data_models.usable_rate`), so the minimum divides."""
+    the pairwise relative difference, the form the Data tab's `mean_count_rate_status`
+    computes between a committed rate and its trace. Every rate must be positive
+    (`core.data_models.usable_rate`), so the minimum divides."""
     lo, hi = min(rates), max(rates)
     return (hi - lo) / lo
 
@@ -225,7 +223,7 @@ def _require_usable_rate(entry: DerivedIntensityInput) -> float:
     value = usable_rate(entry.mean_count_rate_cps)
     if value is None:
         raise ValueError(
-            "Measurement {0!r} has a mean count rate of {1!r} cps, which cannot be a "
+            "The run {0!r} has a mean count rate of {1!r} cps, which cannot be a "
             "scattered intensity. Commit a positive mean count rate on the Data "
             "tab, or leave this run out of the derivation.".format(
                 entry.name, entry.mean_count_rate_cps)
@@ -235,7 +233,7 @@ def _require_usable_rate(entry: DerivedIntensityInput) -> float:
 
 def derive_static_series(
     entries: Sequence[DerivedIntensityInput],
-    *, rtol: float = 1e-6, rate_rel_tol: float = RATE_REL_TOL,
+    *, rtol: float = 1e-6,
 ) -> DerivedStaticSeries:
     """Collate DLS runs' committed mean count rates into one static series.
 
@@ -248,19 +246,13 @@ def derive_static_series(
         Relative tolerance handed to :func:`check_replicate_identity` for the
         same-angle averaging. Documented and overridable rather than a magic
         number (invariant 4).
-    rate_rel_tol
-        How far apart a same-angle group's mean count rates may lie -- the highest
-        against the lowest, (max - min) / min, the pairwise relative difference
-        `mean_count_rate_status` computes between a committed rate and its trace --
-        before the averaged point is DISCLOSED as built from runs that disagree.
-        The identity check compares the runs' parameters,
-        not their intensities; this is the sibling comparison the Data tab's
-        `mean_count_rate_status` makes between a committed rate and its own trace, at
-        the same default. The failures it is set to catch are gross (a changed pinhole
-        or attenuator is a factor of several; a kHz/cps slip a factor of 1000), but
-        repeats at one angle can differ by more than it (0.8-13 % pairwise on the
-        bundled ALV ten-run set), so the note states the spread and names no cause. A
-        disclosure, never a refusal; the value is unchanged.
+
+    The identity check compares the runs' parameters, not their intensities, so an
+    averaged point also reports how far apart the runs' count rates lie
+    (`DerivedPoint.rate_spread`, on the point's `runs_averaged` record): a value with no
+    limit, since a changed pinhole or attenuator, dust and drift between runs all read
+    the same and no light-scattering source gives a tolerance. The value is the plain
+    mean whatever the spread.
 
     Raises
     ------
@@ -286,8 +278,8 @@ def derive_static_series(
     if len(concs) > 1:
         shown = sorted(str(c) for c in concs)
         raise ValueError(
-            "These runs carry more than one concentration ({0} g/mL). A static "
-            "measurement holds exactly one, so derive each concentration "
+            "These runs carry more than one concentration ({0} g/mL). A derived "
+            "run holds exactly one, so derive each concentration "
             "separately.".format(', '.join(shown))
         )
 
@@ -327,13 +319,12 @@ def derive_static_series(
         values = [rates[e.item_id] for e in group]
         intensity = float(np.mean(values))
         se: Optional[float] = None
+        rate_spread: Optional[float] = None
         if len(group) > 1:
             # Averaging, not collating -- so the strict shared check governs, and a
             # non-replicate set raises rather than being silently meaned. Recording
             # every member id is what keeps this order-independent: a first-wins
-            # rule would make the result depend on load order -- the same defect
-            # shape a first-loaded solvent blank has been measured to produce
-            # elsewhere in the program.
+            # rule would make the result depend on load order.
             # Temperature is recorded, not refused (combination doctrine rule 2): a
             # nonzero span joins the averaging note below.
             identity = check_replicate_identity(
@@ -345,8 +336,14 @@ def derive_static_series(
             # the record the guides describe is one the user can read; a nonzero
             # temperature span is its own record.
             se = replicate_mean_se(values).sem
+            # The intensities, compared: two runs that share angle, temperature and fraction
+            # but not a pinhole or attenuator pass every identity field and are not on one
+            # scale. Reported as a value, never against a limit; every rate is positive
+            # (`_require_usable_rate`), so the minimum divides.
+            rate_spread = pairwise_rate_spread(values)
             notes.append(Note('runs_averaged', ('intensities',),
-                              {'n': len(group), 'angle': float(angle)}))
+                              {'n': len(group), 'angle': float(angle),
+                               'spread': float(rate_spread)}))
             if se is not None:
                 notes.append(Note('averaged_point_sem', ('intensities',),
                                   {'sem': float(se), 'angle': float(angle)}))
@@ -355,28 +352,13 @@ def derive_static_series(
                           float(max(identity.temperatures_K)))
                 notes.append(Note('temperature_span', (),
                                   {'lo': lo, 'hi': hi, 'span': hi - lo}))
-            # The identity check passed on the PARAMETERS; now the INTENSITIES: two
-            # runs that share angle, temperature and fraction but not a pinhole or
-            # attenuator pass every identity field and are not on one scale
-            # (measured 5.6x apart on one real pair), and nothing else in the chain
-            # compares the numbers being meaned. The pairwise form the Data tab uses,
-            # so the shared default keeps the sensitivity it was calibrated on (a
-            # half-range about the mean is about half as sensitive); every rate is
-            # positive (`_require_usable_rate`), so the minimum is a valid divisor.
-            spread = pairwise_rate_spread(values)
-            if spread > rate_rel_tol:
-                # The fact, named by run, never a cause (ui_style_guide R5.7): a changed
-                # pinhole, dust or drift between runs all read the same. The averaged
-                # point is used as is.
-                notes.append(Note('rate_spread', ('intensities',), {
-                    'runs': tuple(e.name for e in group), 'angle': float(angle),
-                    'spread': float(spread), 'limit': float(rate_rel_tol)}))
         points.append(DerivedPoint(
             angle_deg=float(angle),
             intensity_cps=intensity,
             source_item_ids=tuple(e.item_id for e in group),
             source_tags=tuple(e.source for e in group),
             intensity_se_cps=se,
+            rate_spread=rate_spread,
         ))
 
     # --- disclosure: the unit, on every series (doctrine rule 2) ---

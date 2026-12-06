@@ -37,8 +37,8 @@ from gui.theme import ThemedLabel
 
 class _WhiteSaveToolbar(NavigationToolbar2QT):
     """A matplotlib navigation toolbar whose Save button always writes a WHITE figure,
-    regardless of the on-screen "match app theme" setting (locked export policy, style
-    guide R10.3). The recolour/save/restore lives in `plotting.plots.save_figure_via`
+    regardless of the on-screen "match app theme" setting (the locked export policy).
+    The recolour/save/restore lives in `plotting.plots.save_figure_via`
     (the policy's single implementation, shared with `save_figure_white`); this class
     only wraps matplotlib's own save dialog in it. When the plot is already white (the
     default) the recolour is a harmless no-op.
@@ -202,7 +202,7 @@ def make_split_panels(parent, left_min_width: Optional[int] = None,
 def pin_under_column(splitter, *widgets):
     """Pin `widgets` under the control column's scroll area, outside it, so they never
     scroll out of view: a tab's primary action, its Export, its status line and its
-    reliability flag (style guide R7.1, R8.6 and the §3 column template).
+    reliability flag.
 
     `splitter` is the one `make_split_panels` returned. The column scroll area is
     re-parented into a new pane with the widgets stacked below it, in order, and that
@@ -248,7 +248,7 @@ def scrolling_notes(*labels, min_height: int = 40):
 
 
 # Stretch factors for a control column's three-pane stack (picker, settings, results;
-# the §3 column template in the GUI style guide): extra window height goes mostly to the
+# the control column's template): extra window height goes mostly to the
 # settings form, which scrolls until it fits, rather than to a results pane that stays
 # empty until a Run.
 COLUMN_STACK_STRETCH = (1, 2, 1)
@@ -272,7 +272,7 @@ def make_vertical_plot_stack(widgets, sizes=None, min_heights=None, stretch=None
             # Floor the requested minimum at the widget's own content minimum so a caller
             # can never specify a value that lets the splitter squeeze a pane UNDER its
             # children (which made the Distribution picker's bulk-select rows overlap the
-            # checklist — style guide R3.2).
+            # checklist).
             w.setMinimumHeight(max(min_heights[i], w.minimumSizeHint().height()))
     if stretch is not None:
         for i, factor in enumerate(stretch):
@@ -286,8 +286,7 @@ def attach_residual_resizer(canvas, fig, main_ax, resid_ax, apply_ratio,
                             margin_bottom=0.10, margin_top=0.93):
     """Make the boundary between a fit axes (`main_ax`) and its residual axes
     (`resid_ax`) — both on the SAME figure, sharing one x-axis — draggable, so the
-    residual can be resized vertically while staying perfectly aligned under the fit
-    (owner's request).
+    residual can be resized vertically while staying perfectly aligned under the fit.
 
     The fit + residual keep their guaranteed `sharex` alignment because they live on
     one canvas; only their height split changes. `apply_ratio(resid_fraction)` is a

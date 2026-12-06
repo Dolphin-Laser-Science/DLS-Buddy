@@ -1,0 +1,70 @@
+DLS Buddy -- Synthetic SLS REPLICATES: Replicate coil Rg 30nm
+==============================================================
+
+Why this set exists
+-------------------
+Repeat SLS series of one sample are what the program measures the noise from: averaging
+them gives each point a standard error and a count, and the ellipsoid and core-shell fits
+read the noise over angle from their spread (the Noise model box's Combined noise models and
+Measured noise only).
+The only repeat SLS data the corpus holds otherwise is one real latex sample from one
+instrument, so this set gives the replicate path committed files with a known truth. Its
+noise shape is planted and stated below; it stands for no instrument.
+
+FILES -- 3 repeat series of the same sample, optics and concentrations, differing only
+in their noise draw; each is the whole concentration ladder with its own solvent blank
+----------------------------------------------------------------------------------------
+  SLS - coil Rg 30nm (replicate 1 of 3).csv
+  SLS - coil Rg 30nm (replicate 2 of 3).csv
+  SLS - coil Rg 30nm (replicate 3 of 3).csv
+
+HOW TO LOAD IT
+--------------
+Load this folder's 3 files in one press, give them the solute name (PEG) and the
+temperature, adopt the dn/dc the files offer, then press Update before loading the other
+folder or any other SLS file in water. A later press makes a sample of its own unless its
+files state the solute, solvent, temperature and wavelength. Then select the series and right-click "Average SLS series -> new run" to average
+them concentration by concentration, or fit them as they are.
+
+GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
+-----------------------------------------------------------
+  Solvent                 : water
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
+  Temperature             : 25.0 C (298.15 K)
+  Wavelength              : 532 nm
+  dn/dc                   : 0.135 mL/g
+
+SLS CALIBRATION (SLS tab calibration panel)
+-------------------------------------------
+  Standard toluene (VU); calibrant intensity 100000 at 90 deg, dark count rate 0
+
+GROUND TRUTH
+------------
+  Shape           Gaussian coil (Debye form factor)
+  Mw              5e+05 g/mol
+  Rg              30 nm
+  A2              0.0001 mol mL/g^2
+  Angles          35, 45, 55, 65, 75, 85, 95, 105, 115, 125, 135, 145 deg
+  Concentrations  0, 0.5, 1, 1.5, 2 mg/mL (the 0 is the solvent blank)
+  Seed            4901 (run r draws its concentrations' streams r past run 0's)
+
+NOISE (the ground truth of the scatter between the repeats)
+-----------------------------------------------------------
+  Each c > 0 intensity is the planted one times (1 + 0.01 f z), z a standard normal
+  draw and f the profile's factor at that angle, median 1 over the angles. Profile:
+  planted low-angle 4:1 ramp -- planted for this set: the relative standard deviation log-linear in angle, four times as large at 35 deg as at 145 deg; measured on no instrument.
+  The relative standard deviation at each angle:
+       35 deg   1.996 %
+       45 deg   1.760 %
+       55 deg   1.551 %
+       65 deg   1.368 %
+       75 deg   1.206 %
+       85 deg   1.063 %
+       95 deg   0.937 %
+      105 deg   0.826 %
+      115 deg   0.728 %
+      125 deg   0.642 %
+      135 deg   0.566 %
+      145 deg   0.499 %
+  Each run's solvent blank carries its own scatter, relative SD 0.005 at every angle.

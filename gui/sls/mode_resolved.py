@@ -15,18 +15,18 @@ from core.naming import sample_display_name
 from plotting.plots import conc_mg_ml_label
 from gui.plot_controls import make_split_panels, pin_under_column
 from gui.export_helper import export_to_csv, sample_suggested_name
-from gui.field_labels import has_honest_se, humanize_field_names
+from gui.field_labels import humanize_field_names
 from gui.help import section_header
-from gui.notes_block import NotesBlock, qualifier_words
+from gui.notes_block import NotesBlock, absent_pm_suffix, absent_pm_words, qualifier_words
 from gui.plot_overlays import show_plot_placeholder
 from gui.widgets import make_plot_pane
 from gui.theme import ThemedLabel, set_flag
 from gui.worker import RunSlot, busy_notice, runner
-from core.formatting import format_fixed_sig, format_pm
+from core.formatting import format_fixed_sig, format_pm_display
 
 from gui.sls.common import (_EMPTY, _scale_causes, _scaled_value, _RG_MW_QUALIFIERS,
                             _confirm_unmeasured_blank)
-from gui.sls.rows import _has_pm
+from gui.sls.rows import _shown_attrs
 
 
 # ===========================================================================
@@ -62,8 +62,9 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         self._sets: List[Tuple[Optional[str], Any]] = []   # (fraction, set)
         self._parts: Dict[float, Any] = {}                 # conc -> partition
         self._fit: Optional[Any] = None                    # the fit the readout shows
-        self._guinier: Optional[Any] = None                # last size fit
+        self._guinier: Optional[Any] = None                # last size fit, the one plotted
         self._guinier_conc: Optional[float] = None          # ... and the c it ran at
+        self._fit_conc: Optional[float] = None              # the c the readout's fit ran at
         self._fit_slot = RunSlot()                         # a busy Run is refused
         self.ax = None
         self._build_ui()
@@ -76,19 +77,18 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         left.addWidget(section_header(
             'Mode-Resolved',
             'Split an SLS intensity series by the DLS modes\' amplitudes — '
-            'the Sedlák partition — and analyze each mode\'s share; see the '
-            'Theory-and-Equations-Guide §4.2.',
+            'the Sedlák partition — and analyze each mode\'s share (Manual §9.3).',
             bullets=[
-                'Record a mode set on the DLS tab\'s <b>Mode Map</b>; it is listed '
-                'here as a snapshot that a DLS refit never changes.',
-                '<b>Partition</b> splits every SLS series of this sample, loaded or '
-                'derived, that shares a concentration with the set.',
+                'Record a mode set on the DLS tab\'s <b>Mode Map</b>; it is a '
+                'snapshot that a DLS refit never changes.',
+                'Right-click a recorded set to rename or remove it.',
+                '<b>Partition</b> splits this sample\'s SLS series, loaded or derived, at '
+                'each concentration the set shares. Where several series share one, it '
+                'splits the first the fits read.',
                 'Pick a <b>Mode</b> and an <b>Analysis</b>, then <b>Run</b>: Amplitude '
                 'Guinier gives the mode\'s apparent size; Guinier, Debye, Zimm and '
                 'Berry run as on any series.',
-                'Every result reads <i>apparent</i> and <i>mode-resolved</i>; a ⚠ line '
-                'under the column names a failed precondition, and clicking it says '
-                'what to do.']))
+                'Click a ⚠ line under the column for what to do.']))
 
         self.header = QtWidgets.QLabel()
         self.header.setWordWrap(True)
@@ -110,7 +110,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         self.sets_table.customContextMenuRequested.connect(self._on_set_menu)
         # Both tables size from their floors and share the spare height, so their
         # preferred height, empty or not, never becomes the column's floor and carries
-        # Run out of view (style guide R3.8).
+        # Run out of view.
         self.sets_table.setMinimumHeight(90)
         self.sets_table.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                                       QtWidgets.QSizePolicy.Policy.Ignored)
@@ -118,9 +118,6 @@ class _ModeResolvedTab(QtWidgets.QWidget):
 
         nav_row = QtWidgets.QHBoxLayout()
         self.open_map_button = QtWidgets.QPushButton('Open in Mode Map')
-        self.open_map_button.setToolTip(
-            'Jump to the DLS tab\'s Mode Map, where mode sets are defined '
-            'and recorded (right-click a set here to rename or remove it).')
         self.open_map_button.clicked.connect(self._on_open_map)
         nav_row.addWidget(self.open_map_button)
         nav_row.addStretch(1)
@@ -128,11 +125,8 @@ class _ModeResolvedTab(QtWidgets.QWidget):
 
         self.partition_button = QtWidgets.QPushButton('Partition')
         self.partition_button.setToolTip(
-            'Split every matching SLS series by the selected set\'s '
-            'amplitudes. Amplitudes below ~2 % of a run\'s total are '
-            'imprecise — the practical floor of the decomposition. The '
-            'partition assumes well-separated modes; the results say when '
-            'that is strained. See the Theory-and-Equations-Guide §4.2 and §3.5.4.')
+            'The partition assumes well-separated modes. '
+            'See the Theory Guide §4.2 and Manual §9.3.')
         self.partition_button.clicked.connect(self._on_partition)
         left.addWidget(self.partition_button)
 
@@ -160,10 +154,10 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             self.method_combo.addItem(label, code)
         self.method_combo.setToolTip(
             'Every result here is computed from ONE mode\'s share of the '
-            'excess intensity and is apparent and mode-resolved. Its Kc/ΔR '
+            'excess intensity. Its Kc/ΔR '
             'uses the TOTAL concentration and the chain dn/dc, an assumption the '
             'data cannot check for a mode that is not the chains, so an Mw '
-            'from it is unanchored (Theory-and-Equations-Guide §4.2.2).')
+            'from it is unanchored (Theory Guide §4.2.2).')
         fit_form.addRow('Analysis:', self.method_combo)
         left.addLayout(fit_form)
         self.fit_button = QtWidgets.QPushButton('Run')
@@ -184,9 +178,9 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         self.flag_label = ThemedLabel('', role='error', bold=True)
         self.flag_label.setWordWrap(True)
         # The failed preconditions of the fit and the partition the readout above shows,
-        # pinned first under the column so they sit with it and never scroll away (R8.6).
+        # pinned first under the column so they sit with it and never scroll away.
         self.notes_block = NotesBlock()
-        # Export, the status and the flag pinned under the column (§3 column template).
+        # Export, the status and the flag pinned under the column.
         # Partition and Run stay in the body, each after the inputs it acts on.
         pin_under_column(splitter, self.notes_block, self.export_button, self.status,
                          self.flag_label)
@@ -225,6 +219,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         self._fit = None
         self._guinier = None
         self._guinier_conc = None
+        self._fit_conc = None
         self.conc_combo.clear()
         self.part_table.setRowCount(0)
         self.part_table.setColumnCount(0)
@@ -297,10 +292,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
                     # A literal, statically-resolvable tooltip (the help
                     # inventory scan); the COUNT is already in the cell.
                     item.setToolTip(
-                        'Source run(s) were removed since this set was '
-                        'recorded. The snapshot survives — a recorded set is '
-                        'never deleted with its sources — and its exported '
-                        'provenance says how many are gone.')
+                        'A recorded set is never deleted with its sources.')
                 self.sets_table.setItem(row, col, item)
         self.sets_table.resizeColumnsToContents()
         # Re-select the SAME set silently; a vanished or never-made selection
@@ -345,13 +337,13 @@ class _ModeResolvedTab(QtWidgets.QWidget):
                 self.mode_combo.addItem(
                     m.label + (f' ({m.role})' if m.role else ''), m.label)
         # a different set's partition — and every readout of it — is stale by
-        # definition (one clear body, finding 6)
+        # definition (one clear body)
         self._clear_computed()
         self._draw()
 
     def _on_set_menu(self, pos) -> None:
         # Rename/Remove mutate the controller's store — refused while a fit
-        # is in flight, like every mutating sibling handler (finding 4).
+        # is in flight, like every mutating sibling handler.
         if runner().is_busy:
             busy_notice(self)
             return
@@ -371,7 +363,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
                                                 s.set_id, new.strip())
                 self._refresh()
         elif chosen is act_remove:
-            # Explicit button set + a No default (R7.4): Enter must not
+            # Explicit button set + a No default: Enter must not
             # destroy a recorded set.
             if QtWidgets.QMessageBox.question(
                     self, 'Remove mode set',
@@ -396,7 +388,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
     # ---------------------------------------------------------- actions ---
     def _on_partition(self) -> None:
         # Writes controller.results and reads workspace rows the worker may
-        # be mutating — refused while a job is in flight (finding 4). The
+        # be mutating — refused while a job is in flight. The
         # partition itself stays synchronous: it is the fast-ops class (the
         # same cost as a live mask-edit refit).
         if runner().is_busy:
@@ -405,7 +397,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         sel = self._selected()
         if sel is None or not self.sample_id:
             return
-        # The same blankless confirmation the Analysis tab asks (round d0ce f12). Partition
+        # The same blankless confirmation the Analysis tab asks. Partition
         # is this tab's entry point -- a mode-static fit refuses until one has run -- so
         # gating here covers both of its controller calls. `reuse=False`: a press of
         # Partition is a deliberate act, exactly like a press of Run.
@@ -493,7 +485,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         c = self.conc_combo.currentData()
         if method in ('amplitude_guinier', 'guinier', 'debye') and c is None:
             # Pre-empted HERE with the user's actual remedy — never the
-            # controller's API prose (finding 12).
+            # controller's API prose.
             self.status.setText(
                 'Press Partition first, then choose a concentration in the '
                 'Concentration box.')
@@ -513,7 +505,9 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             if (self.sample_id != sid or cur is None
                     or cur[1].set_id != set_id):
                 return                       # superseded by a switch mid-run
-            self._present_fit(res, mode, method, frac, set_id, conc=c)
+            # Zimm and Berry fit every concentration, so they are for none in particular.
+            self._present_fit(res, mode, method, frac, set_id,
+                              conc=kw.get('concentration_g_per_mL'))
 
         def fail(exc: BaseException, _token) -> None:
             cur = self._selected()
@@ -530,6 +524,8 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             set_flag(self.flag_label, humanize_field_names(str(exc)))
             self.result_label.clear()
             self._fit = None
+            self._fit_conc = None
+            self._flag_fit_conc(self.conc_combo.currentData())   # no fit shown to name
             self._refresh_notes()
 
         self._fit_slot.submit(work, done, fail, target=None, queue=False,
@@ -541,9 +537,10 @@ class _ModeResolvedTab(QtWidgets.QWidget):
                      frac: Optional[str], set_id: str,
                      conc: Optional[float] = None) -> None:
         """Show a completed mode-resolved fit. `conc` is the concentration a
-        per-concentration method (amplitude Guinier, Guinier, Debye) ran at: the
-        readout names it, and `_draw` flags the fit when the Concentration
-        selector -- which re-fills the partition table beside it -- moves off it.
+        per-concentration method (amplitude Guinier, Guinier, Debye) ran at, None for
+        Zimm and Berry, which fit every concentration: the readout names it, and `_draw`
+        flags the fit the view shows when the Concentration selector -- which re-fills
+        the partition table beside it -- moves off that fit's own concentration.
 
         Each row's label carries the fit's qualifier words (apparent, mode-resolved, the
         ± words beside a ± on screen); each value the notes block has a line about
@@ -551,7 +548,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         self._parts = self.controller.results.get(
             ('mode_partition', self.sample_id, frac, set_id), self._parts)
         sig = self.controller.settings.no_uncertainty_sig_figs
-        self._guinier_conc = conc          # every per-concentration method, not one
+        self._fit_conc = conc              # the readout's; the plot's is stamped below
         self._fit = res
         self._refresh_notes()
 
@@ -559,14 +556,20 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             m = self.notes_block.marker(res, attrs, whole=whole)
             return f' {m}' if m else ''
 
+        def _why(shown) -> str:
+            # Why the value's ± is absent, after the value and its marker, its words
+            # escaped for this rich-text readout.
+            return absent_pm_suffix(html.escape(absent_pm_words(res, shown), quote=False))
+
         if method == 'amplitude_guinier':
             self._guinier = res
-            shown = ('rg_app_nm',) + (('rg_se',) if _has_pm(res.rg_app_nm, res.rg_se)
-                                      else ())
+            self._guinier_conc = conc
+            shown = _shown_attrs(res, 'rg_app_nm', 'rg_se')
             rows = [
-                '{0}: <b>{1} nm</b>{2}'.format(
+                '{0}: <b>{1} nm</b>{2}{3}'.format(
                     self._label('R<sub>g</sub>', res, shown, lead=(mode,)),
-                    format_pm(res.rg_app_nm, res.rg_se), _mark(('rg_app_nm',))),
+                    format_pm_display(res.rg_app_nm, res.rg_se, sig), _mark(('rg_app_nm',)),
+                    _why(shown)),
                 'R² = {0}; q·R<sub>g</sub> max = {1} (limit {2:g})'.format(
                     format_fixed_sig(res.r_squared, sig),
                     format_fixed_sig(res.qrg_max, sig), res.qrg_max_valid),
@@ -578,14 +581,11 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             self.view_combo.setCurrentIndex(1)
         else:
             # Mw/A₂ go through the tab's ONE dash-the-value body, exactly as the
-            # Analysis sub-tab's cells do — WITH their ± via format_pm (the PDG
-            # ±-sets-sig-figs policy). A ±-less value falls back to the no-uncertainty
-            # sig-figs knob, never format_pm's own 4-sig-fig default. Rg is
+            # Analysis sub-tab's cells do — WITH their ± (the PDG ±-sets-sig-figs policy).
+            # A ±-less value falls back to the no-uncertainty sig-figs knob. Rg is
             # slope/intercept, where the scale cancels — never dashed.
             def _pm(v: float, se) -> str:
-                if has_honest_se(se):
-                    return format_pm(v, se)
-                return format_fixed_sig(v, sig)
+                return format_pm_display(v, se, sig)
 
             dashed = bool(_scale_causes(res))
             rows = []
@@ -597,20 +597,19 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             mw_txt = _scaled_value(
                 res, ('{0} g/mol'.format(_pm(mw, mw_se))
                       if np.isfinite(mw) else 'n/a'))
-            shown = (mw_attr,) + ((mw_se_attr,) if not dashed and _has_pm(mw, mw_se)
-                                  else ())
-            rows.append('{0}: {1}{2}'.format(
+            shown = _shown_attrs(res, mw_attr, mw_se_attr, dashed=dashed)
+            rows.append('{0}: {1}{2}{3}'.format(
                 self._label('M<sub>w</sub>', res, shown),
-                mw_txt, '' if dashed else _mark((mw_attr,))))
+                mw_txt, '' if dashed else _mark((mw_attr,)), _why(shown)))
             rg_attr = 'rg_nm' if hasattr(res, 'rg_nm') else 'rg_apparent_nm'
             rg_se_attr = 'rg_se' if hasattr(res, 'rg_se') else 'rg_apparent_se'
             rg = getattr(res, rg_attr, float('nan'))
             if np.isfinite(rg):
                 rg_se = getattr(res, rg_se_attr, None)
-                shown = (rg_attr,) + ((rg_se_attr,) if _has_pm(rg, rg_se) else ())
-                rows.append('{0}: {1} nm{2}'.format(
+                shown = _shown_attrs(res, rg_attr, rg_se_attr)
+                rows.append('{0}: {1} nm{2}{3}'.format(
                     self._label('R<sub>g</sub>', res, shown), _pm(rg, rg_se),
-                    _mark((rg_attr,))))
+                    _mark((rg_attr,)), _why(shown)))
             # The regime an Rg verdict read, with its limit -- the amplitude-Guinier rows'
             # shape, for every method whose result carries one (Guinier, Debye, Zimm/Berry);
             # a regime note marks the Rg row, and a Berry Rg and Mw past the Zimm limit say so
@@ -623,17 +622,16 @@ class _ModeResolvedTab(QtWidgets.QWidget):
             a2 = getattr(res, 'a2_mol_mL_per_g2', None)
             if a2 is not None:
                 a2_se = getattr(res, 'a2_se', None)
-                shown = ('a2_mol_mL_per_g2',) + (
-                    ('a2_se',) if not dashed and _has_pm(a2, a2_se) else ())
-                rows.append('{0}: {1}{2}'.format(
+                shown = _shown_attrs(res, 'a2_mol_mL_per_g2', 'a2_se', dashed=dashed)
+                rows.append('{0}: {1}{2}{3}'.format(
                     self._label('A₂', res, shown, exclude=_RG_MW_QUALIFIERS),
                     _scaled_value(res, ('{0} mol·mL/g²'.format(_pm(a2, a2_se))
                                         if np.isfinite(a2) else 'n/a')),
-                    '' if dashed else _mark(('a2_mol_mL_per_g2',))))
+                    '' if dashed else _mark(('a2_mol_mL_per_g2',)), _why(shown)))
             if conc is not None:
                 rows.append('fitted at c = {0}'.format(conc_mg_ml_label(conc)))
-        # A flag down is the block's line (`tests/test_reliability_family.py::SILENT_FLAGS`);
-        # the flag label keeps only a failed run's message, which a completed fit clears.
+        # A flag down is the notes block's line; the flag label keeps only a failed run's
+        # message, which a completed fit clears.
         self.flag_label.clear()
         self.result_label.setText('<br>'.join(rows) if rows else
                                   'No extractable value — see the notes.')
@@ -652,24 +650,25 @@ class _ModeResolvedTab(QtWidgets.QWidget):
     _GUINIER_CONC_HINT = 'The mode-resolved fit shown is for c = {0} — press ' \
                          'Run to fit c = {1}.'
 
-    def _flag_guinier_conc(self, conc) -> None:
-        """The Guinier view beside a partition table that follows the Concentration
-        selector: when the selector moves off the fit's own concentration the plot
-        stays and the status line says which c it is for (R8.5); back on it, the
-        hint goes."""
-        stale = (self._guinier_conc is not None and conc is not None
-                 and conc != self._guinier_conc)
+    def _flag_fit_conc(self, conc) -> None:
+        """When the Concentration selector moves off the concentration of the fit the view
+        shows -- the plotted amplitude-Guinier fit in the Guinier view, the readout's fit
+        beside the partition table -- that fit stays and the status line says which c it
+        is for; back on it, the hint goes."""
+        fit_conc = (self._guinier_conc if self.view_combo.currentData() == 'guinier'
+                    else self._fit_conc)
+        stale = fit_conc is not None and conc is not None and conc != fit_conc
         hint_shown = self.status.text().startswith(
             self._GUINIER_CONC_HINT.split('{0}')[0])
         if stale:
             self.status.setText(self._GUINIER_CONC_HINT.format(
-                conc_mg_ml_label(self._guinier_conc), conc_mg_ml_label(conc)))
+                conc_mg_ml_label(fit_conc), conc_mg_ml_label(conc)))
         elif hint_shown:
             self.status.clear()
 
     def _on_export(self) -> None:
         # Recomputes the partition + fits at export time — refused while a
-        # job is in flight, like every computing sibling (finding 4).
+        # job is in flight, like every computing sibling.
         if runner().is_busy:
             busy_notice(self)
             return
@@ -693,7 +692,7 @@ class _ModeResolvedTab(QtWidgets.QWidget):
         view = self.view_combo.currentData()
         c = self.conc_combo.currentData()
         part = self._parts.get(c) if c is not None else None
-        self._flag_guinier_conc(c)        # both views: the readout beside the table
+        self._flag_fit_conc(c)            # each view against the fit it shows
         if view == 'guinier':
             g = self._guinier
             if g is None:

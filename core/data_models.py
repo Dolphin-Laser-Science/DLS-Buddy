@@ -32,13 +32,15 @@ Four primary objects live here:
     DLSMeasurement - one DLS correlogram measured at one angle.
     SLSMeasurement - one SLS angular series measured at one concentration.
 
-The combination doctrine -- may these measurements be combined? (owner-ruled 2026-08-13)
------------------------------------------------------------------------------------------
+The combination doctrine -- may these measurements be combined?
+---------------------------------------------------------------
 
-Membership is a proposal; combination is a contract; results follow the sample,
-not its id. The workspace groups measurements into a sample as a bookkeeping
-proposal (the auto-key plus the user's manual override) -- membership never by
-itself licenses combining measurements in one fit. What an analysis may combine
+Membership is the user's sample; combination is a contract; results follow the
+sample, not its id. A measurement belongs to the sample a load joined it to (one
+whose identity matches its file's, an earlier load's only on a full stated identity,
+or a new one) or the one the user moved it into, and the sample stores its identity
+and properties once -- membership never
+by itself licenses combining measurements in one fit. What an analysis may combine
 is governed by two rules; every site that decides it points here and names the
 rule it implements:
 
@@ -52,7 +54,7 @@ estimates a real quantity badly -- is never refused; it computes and discloses
 under rule 2, the same flag-don't-block treatment PDI > 0.3 and an out-of-range
 Rh already get.
 
-Rule 1's listed tags are EXAMPLES, not the boundary (owner-ruled 2026-08-19).
+Rule 1's listed tags are EXAMPLES, not the boundary.
 The criterion is the category error -- the combined object has no referent --
 and two things it is NOT.
 
@@ -81,8 +83,8 @@ among them: repeats of one condition drift about 0.01 K between runs, so their
 temperatures differ by construction and the average still has its referent. It
 sits under rule 2 below.
 
-A replicate average is not a repeat, so it never enters another average
-(owner-ruled 2026-09-13). The replicate +/- is honest only because its inputs are
+A replicate average is not a repeat, so it never enters another average.
+The replicate +/- is honest only because its inputs are
 independent repeats of one condition; an average counted beside its own sources adds
 no scatter but raises N, and beside other runs it counts as one repeat while carrying
 a fraction of one run's variance. Refused in every averaging action -- the replicate
@@ -94,39 +96,49 @@ Rule 2 (disclosure). Everything else combines, and anything surprising about
 the combination is stated where it travels: on the result itself when there is
 one (notes -> export Comments), on the row or label when it is eligibility
 (grayed + reason). A hazard the program cannot verify (an untagged multi-Mw
-series: Mw is an output, not an identity field) follows ui_style_guide.md §5,
-"Hazards the program cannot verify": made checkable, settled earlier, or
-documented, and shown only as an approved exception. Silence is never a mode
-where a user is present or a durable value is written about a hazard the program
+series: Mw is an output, not an identity field) takes no note of its own: it is
+made checkable (the value that would differ in the bad case is tested, and the
+failure is an ordinary precondition), settled earlier (the user supplies the
+missing fact before any result exists), or documented once in the guide or the
+manual. It is shown on screen only as an approved exception recorded at its
+code, and only where its bad case silently produces a wrong value a user stores,
+exports or reports and neither of the first two routes is practical yet. Silence is
+never a mode where a user is present or a durable value is written about a hazard the program
 has established -- and a passive path (candidates, auto-select) never writes a
 durable value rule 1 would refuse. Identity fields (polymer, solvent, temperature -- compared only
 through the shared comparison forms in this file) sit under THIS rule, not
-rule 1: a within-sample identity mix is constructible only by the user's own
-manual override, the hybrid grouping model makes that the user's call, and the
-note travels to exports. Across a replicate set temperature is RECORDED, never
-refused: check_replicate_identity returns every run's temperature and their
-span, unrounded, the average inherits the first run's temperature, and the span
+rule 1. A sample stores its polymer and solvent once, so its runs cannot differ
+in them; a within-sample temperature mix across the identity bucket is
+constructible only by the user's own act -- moving a run into the sample, merging
+two samples, or editing one run's own temperature -- which makes it the user's
+call, and the note travels to exports. Across a replicate set temperature is
+RECORDED, never refused: check_replicate_identity returns every run's temperature
+and their span, unrounded, the average inherits the first run's temperature, and the span
 travels as provenance (the correlogram average's provenance keys, the derived
 static point's note, the written replicate Rh's label) -- on every correlogram
 average, a zero span included, and on the note and the label when it is nonzero;
-the span is unrounded, so no bucket edge decides what is disclosed. The
-replicate ± path's single-sample guard still reads the grouping, so a run the
-0.1 C bucket split off is moved into its sample first.
+the span is unrounded, so no bucket edge decides what is disclosed. Both
+replicate averages take their runs from one sample, refusing a selection that
+spans two and naming the move as the remedy, as DDLS pairs within one sample: a
+run a load placed in another sample, across the 0.1 C bucket, is moved into its
+sample first.
 
-Dialogs guard the destruction of stored values; they never license
-computations. A confirm can legitimate deleting the user's own stored result
-(a regroup that would drop it); consent cannot make a meaningless number
-meaningful, so there is no ask-and-proceed on any fit or averaging path.
+Consent is not a licence: no dialog makes a meaningless number meaningful, so
+no confirmation lets a category error through. A confirm can legitimate
+deleting the user's own stored result (a merge that would drop it). A confirm
+before a Run does one of two other things: it guards stored values the Run
+would replace, or it acknowledges a stand-in, which is a degraded number and
+not a meaningless one.
 
 Standing surfaces (a classification aid for the next site author, not policy):
 refuse (the replicate-identity check, the controller's mixed-polarization
-refusal, the DDLS cross-bucket check, an average offered to an average) is rule 1's
-backstop; warn-and-continue
+refusal, the DDLS cross-bucket check, an average offered to an average, a
+replicate selection spanning two samples) is rule 1's backstop; warn-and-continue
 (the Gamma-vs-q2 identity note, the replicate temperature span) and filter-and-disclose (the DLS tab's grayed
 other-fraction rows) are rule 2 at two surfaces; a hazard the program cannot verify
-gets no note but by an approved exception (ui_style_guide.md §5);
-silent grouping is not a mode -- the sidebar IS the workspace
-proposal's disclosure surface, and levels self-derived from one array are not
+gets no note but by an approved exception recorded at its code (Rule 2 above);
+silent grouping is not a mode -- the sidebar IS the disclosure surface of
+every sample's membership, and levels self-derived from one array are not
 identity decisions at all; silent filtering survives only where no user is
 addressable (the Rh candidate tiers), and the offered label still discloses.
 
@@ -189,7 +201,7 @@ Change history
             per-channel sample time a parser records when its file states the
             correlator's sampling structure (the Brookhaven .dat; None for every
             format that states none), and `mean_count_rate_cps`, the run's mean
-            photon count rate, set by `LoadedMeasurement.build()` from the COMMITTED
+            photon count rate, set by `LoadedMeasurement.build(sample)` from the COMMITTED
             parameter -- so the count rate reaches the engine exactly as viscosity
             does, on the object, and no caller threads it. `usable_rate()` is the
             one predicate for "is this a count rate", shared by every reader.
@@ -203,9 +215,10 @@ Change history
             A replicate average never enters another average: it is not a repeat,
             and counting it as one under-reports the replicate +/-. No field change.
 2026-10-15  Rule 2's passive hint retired. (doctrine text only)
-            A hazard the program cannot verify follows ui_style_guide.md §5 (the
-            owner's decision): no fourth kind of note, an approved exception the one
-            way such a hazard is shown. No field change.
+            A hazard the program cannot verify follows Rule 2's three routes (made
+            checkable, settled earlier, or documented): no fourth kind of note, an
+            approved exception recorded at its code the one way such a hazard is shown. No
+            field change.
 """
 
 from __future__ import annotations
@@ -213,9 +226,15 @@ from __future__ import annotations
 import math
 import warnings
 from dataclasses import dataclass
-from typing import NamedTuple, Optional
+from typing import Dict, NamedTuple, Optional, Tuple
 
 import numpy as np
+
+# Two homes in `physics/`, re-exported here for every caller of the data model: the
+# Celsius offset, a physical constant, and the comparison form of a name, which the solvent
+# library matches solvent names by and sample identity compares names by.
+from physics.constants import KELVIN_AT_ZERO_CELSIUS
+from physics.solvents import casefold_identity_name
 
 
 # ---------------------------------------------------------------------------
@@ -283,31 +302,6 @@ class SampleKey(NamedTuple):
 #     compare strip + casefold, in key construction only
 #     map     never
 
-# There is deliberately no controlled vocabulary folding "H2O" or "MilliQ" into canonical
-# names. The program does not guess what a name means: casefolding is not a guess, because
-# "Water" and "water" are the same characters, but deciding "H2O" means water is. Instrument
-# metadata makes the point -- a Zetasizer's dispersant cell is free text typed by the
-# operator, and "My Phosphate Buffer" is an ordinary value for it. So "H2O" is its own
-# sample and the user supplies its refractive index and viscosity by hand (invariant 3).
-# A picked value being canonical BY CONSTRUCTION also leaves no normalization for two call
-# sites to disagree about. See core/workspace.sample_group_key.
-
-
-def casefold_identity_name(raw_name: str) -> str:
-    """The comparison form of an identity name: stripped and casefolded, nothing else.
-
-    Used for BOTH polymer_name and solvent_name, by both notions of sample
-    identity (:func:`make_sample_key` here and ``core.workspace.sample_group_key``).
-    Callers store the original string; only keys see this form.
-
-    ``str.casefold`` rather than ``str.lower`` because it is the Unicode-correct
-    caseless-matching operation -- German "STRASSE" and "Straße" compare equal,
-    which ``lower`` gets wrong. For the ASCII solvent names in the library the two
-    agree, so this costs nothing and is right for a name the user typed.
-    """
-    return raw_name.strip().casefold()
-
-
 # Temperature is bucketed rather than compared exactly, because no experiment holds a set
 # point to better than about 0.05 C and a finer key splits one sample on thermometer noise.
 # One decimal place (0.1 K) is deliberately COARSER than the six significant figures
@@ -320,17 +314,21 @@ def casefold_identity_name(raw_name: str) -> str:
 # either edge: the unit the number was chosen in, not tuning to an instrument (invariant 4).
 # Known limitation: any bucket splits at ITS edges (a readback 0.05 C off set point sits on one).
 # Only the DDLS pairing check refuses on it; Gamma-vs-q2 warns, the replicate averager records
-# temperature (doctrine rule 2), and a stranded run is regrouped by hand, NOT clustered.
+# temperature (doctrine rule 2), and a stranded run is moved by hand, NOT clustered.
 TEMPERATURE_GROUP_DECIMALS = 1
-KELVIN_AT_ZERO_CELSIUS = 273.15
+
+# Counts per second in one kcps; a kHz photon count rate is the same quantity.
+KCPS_TO_CPS = 1.0e3
+# g/mL in one mg/mL.
+MG_PER_ML_TO_G_PER_ML = 1.0e-3
 
 
 def round_temperature_for_identity(temperature_K: float) -> float:
     """Bucket a temperature to 0.1 C for sample identity, returned in Kelvin.
 
     THE single computation behind both notions of sample identity, so there is no
-    second predicate that can be sized differently from the first (CLAUDE.md rule
-    12). ``core.workspace.sample_group_key`` imports this rather than rounding on
+    second predicate that can be sized differently from the first.
+    ``core.workspace.sample_group_key`` imports this rather than rounding on
     its own; that function handles its own None-tolerance before calling here.
 
     Two temperatures in the same bucket return the same float, which is all a key
@@ -338,6 +336,27 @@ def round_temperature_for_identity(temperature_K: float) -> float:
     """
     celsius = float(temperature_K) - KELVIN_AT_ZERO_CELSIUS
     return round(celsius, TEMPERATURE_GROUP_DECIMALS) + KELVIN_AT_ZERO_CELSIUS
+
+
+# Wavelength identity: one decimal place (0.1 nm). An instrument file states its laser line
+# to 0.1 nm at most, so rounding there changes no stated value and absorbs only the float
+# noise a unit conversion leaves; 632.8 and 633 stay two wavelengths, as stated. It is not a
+# tolerance: two lines a file states differently are two wavelengths.
+WAVELENGTH_GROUP_DECIMALS = 1
+
+
+def round_wavelength_for_identity(wavelength_nm: float) -> float:
+    """Bucket a wavelength to 0.1 nm for sample identity, returned in nm.
+
+    THE one wavelength comparison, beside `round_temperature_for_identity`: the
+    workspace's sample identity (``core.workspace.sample_group_key``), a stated condition
+    (``core.sample.condition_matches``), the SLS wavelengths a calibration serves
+    (``app.fit_requirements._distinct_wavelengths``) and the cross-sample scale-state
+    comparison all compare through it, so no site sizes its own tolerance. A caller handles
+    its own None before calling here; the value is a bucket label, never a wavelength to
+    compute with.
+    """
+    return round(float(wavelength_nm), WAVELENGTH_GROUP_DECIMALS)
 
 
 def _round_to_sig_figs(value: float, sig_figs: int) -> float:
@@ -355,21 +374,29 @@ def _round_to_sig_figs(value: float, sig_figs: int) -> float:
     return round(value, decimals)
 
 
-def round_concentration_for_identity(concentration_g_per_mL: float) -> float:
+def round_concentration_for_identity(
+        concentration_g_per_mL: Optional[float]) -> Optional[float]:
     """Bucket a concentration for identity / distinctness comparisons, in g/mL.
 
     THE one concentration comparison form -- the same SAMPLE_KEY_SIG_FIGS
     rounding :func:`make_sample_key` applies, promoted so the eligibility and
     distinctness sites (distinct-concentration count gates, duplicate-ladder
-    detection, the GUI's tick-all-at matching) cannot size their own decimals
-    differently from the key that groups the data. Two concentrations that are
-    one value to the sample key are one value to every consumer.
+    detection, the GUI's tick-all-at matching, the SLS engine's concentration
+    levels, the controller's choice of series at a concentration) cannot size
+    their own decimals differently from the key that groups the data. Two
+    concentrations that are one value to the sample key are one value to every
+    consumer.
 
-    A non-finite value passes through unchanged, exactly as the site-local
-    ``round(c, 12)`` this form replaced did: a comparison form compares, it
-    never validates -- a nan/inf must surface at the input that produced it,
-    not as a crash in a passive display hint reading committed parameters.
+    None returns None, so "no concentration" is its own identity: two series
+    without one compare equal here, and a caller that must keep them apart keys
+    on something else. 0.0 returns 0.0, never None. A non-finite value passes
+    through unchanged, exactly as the site-local ``round(c, 12)`` this form
+    replaced did: a comparison form compares, it never validates -- a nan/inf
+    must surface at the input that produced it, not as a crash in a passive
+    display hint reading committed parameters.
     """
+    if concentration_g_per_mL is None:
+        return None
     c = float(concentration_g_per_mL)
     if not math.isfinite(c):
         return c
@@ -394,6 +421,33 @@ def round_angle_for_identity(angle_deg: float) -> float:
     return round(float(angle_deg), ANGLE_IDENTITY_DECIMALS)
 
 
+# The positions of the switch on a line of decay rates against q^2, the one roster of its
+# tokens: 'origin', the line through the origin, Gamma = D q^2 (Berne & Pecora 2000
+# Eq. 5.4.15, p. 60; Russo 2021 Ch. 12, p. 472), and 'free', the line with a free intercept,
+# Gamma = D q^2 + b, the form of the fit Russo 2021 prints on p. 472 as a worked example.
+# Kept in the data model so the engines (`analysis.dls._common.fit_rate_line`) and the keys a
+# session stores (`core.workspace.pooled_rh_key`) read one roster.
+RATE_LINES: Tuple[str, ...] = ('origin', 'free')
+# What each line is called, keyed by its token: the one home of the words every surface
+# prints for it, the switch's positions (capitalised there), a plot's legend, an export's
+# comment and the clause a label adds for a free fit (`core.workspace.rate_line_clause`).
+RATE_LINE_NAMES: Dict[str, str] = {'origin': 'through the origin', 'free': 'free intercept'}
+
+
+def require_rate_line(line) -> None:
+    """Refuse a `line` that is not a token of `RATE_LINES`: the one check every reader of
+    the switch's position runs, with one message."""
+    if line not in RATE_LINES:
+        raise ValueError(f'line must be one of {RATE_LINES}, got {line!r}.')
+
+
+#: The polarization states an analyzer selects from vertically polarized incident light:
+#: the vertical (VV) or the horizontal (VH) component of the scattered light. The one
+#: roster `polarization_state` maps onto, DDLS's two channels and the note registry's
+#: channel tokens read.
+POLARIZATION_STATES: Tuple[str, ...] = ('VV', 'VH')
+
+
 def polarization_state(geometry: Optional[str]) -> Optional[str]:
     """THE one mapping from an analyzer-geometry label to a polarization state.
 
@@ -407,7 +461,7 @@ def polarization_state(geometry: Optional[str]) -> Optional[str]:
     Lives here rather than in a consumer because it is a comparison primitive like
     the forms above, and its consumers now span app/ and analysis/.
     """
-    return geometry if geometry in ('VV', 'VH') else None
+    return geometry if geometry in POLARIZATION_STATES else None
 
 
 # THE one field-name -> identity-comparison-form registry, so no GUI surface can
@@ -513,6 +567,35 @@ def _require_finite_or_none(value, field_name: str) -> None:
         )
 
 
+def require_nonzero_finite_or_none(value, field_name: str) -> None:
+    """Accept None or a finite number other than zero; refuse a non-finite value or zero.
+
+    The dn/dc check `SLSMeasurement.__post_init__` applies, in a helper so the SLS fit
+    roster asks the same question rather than restating it. ABSENT (None) is legal and
+    disclosed: the analyses then report Mw and A2 on an arbitrary optical scale. Zero is
+    refused because K is proportional to (dn/dc)^2, so it collapses the whole Kc/dR
+    ordinate. NEGATIVE stays legal -- the sign cancels in the square, and a solute less
+    refractive than its solvent genuinely has one -- so the predicate is NONZERO, never
+    positive. Sizing it to positivity would refuse real samples.
+    """
+    if value is None:
+        return
+    if not math.isfinite(value):
+        raise ValueError(
+            f"{field_name} must be a finite number or left blank, "
+            f"got {value!r}."
+        )
+    if value == 0:
+        raise ValueError(
+            f"{field_name} must not be zero: the optical constant K is "
+            "proportional to (dn/dc)^2, so zero collapses the whole Kc/dR "
+            "ordinate and no molecular weight can come from it. Leave dn/dc "
+            "blank instead — Rg, the form-factor sizes and the "
+            "calibration-free 2*A2*Mw are all still computed, and Mw/A2 are "
+            "reported on a disclosed arbitrary scale."
+        )
+
+
 def require_scattering_angle(value, field_name: str) -> None:
     if value is None or not (0 < value < 180):
         raise ValueError(
@@ -553,7 +636,7 @@ def _require_increasing_lag_axis(arr: np.ndarray, field_name: str) -> None:
     if arr[0] < 0 or not np.all(np.diff(arr) > 0):
         raise ValueError(
             f"{field_name} must be strictly increasing from a non-negative start "
-            f"(a correlator lag axis); got non-monotonic, duplicate, or "
+            f"(a correlator's delay axis); got non-monotonic, duplicate, or "
             f"negative values."
         )
 
@@ -586,8 +669,7 @@ def usable_rate(value) -> Optional[float]:
     inf both come back None.
 
     Every reader and writer of the committed count rate goes through here, so "is this
-    a usable rate" has one answer; the roster is pinned by
-    `tests/test_workspace.py::test_every_reader_of_the_committed_count_rate_agrees`.
+    a usable rate" has one answer.
     """
     if value is None or isinstance(value, (bool, str, bytes)):
         return None
@@ -596,6 +678,27 @@ def usable_rate(value) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return rate if math.isfinite(rate) and rate > 0.0 else None
+
+
+def finite_positive(value):
+    """Whether a reported value is one a computation may read: a finite number above zero.
+
+    A fit reports the number its formula gives even where that number is unphysical (a
+    negative Mw from a non-positive intercept, a negative D from a decay rate below zero),
+    flagged and named by its note. A flag alone does not keep such a number out of a
+    calculation, so every reader that computes with a reported value (a pooled line, a
+    mean, a ratio, a log axis) tests the value itself with this predicate where it reads it,
+    and says why it left the value out.
+
+    Elementwise on an array, returning a bool array; a bool for a scalar. None, NaN, an
+    infinity, zero and a negative number are all False, so the predicate is two-sided: an
+    overflowed inf and an underflowed 0.0 both fail it.
+    """
+    if value is None:
+        return False
+    arr = np.asarray(value, dtype=float)
+    out = np.isfinite(arr) & (arr > 0.0)
+    return bool(out) if out.ndim == 0 else out
 
 
 # Plausibility bands for auto-filled header metadata. These are DELIBERATELY wide,
@@ -756,7 +859,7 @@ class IntensityTrace:
         # Reject nan/inf on BOTH arrays before any physical check. _require_non_negative_array
         # below uses np.any(arr < 0), which admits nan AND +inf (nan comparisons are False,
         # +inf >= 0), so it is NOT a finite guard -- the correlogram sibling (DLSMeasurement)
-        # finite-checks its arrays and this one must too (rule-10 fail-loud symmetry).
+        # finite-checks its arrays and this one must too (the two fail loud alike).
         _require_finite_array(self.times_s, "times_s")
         _require_finite_array(self.count_rates_cps, "count_rates_cps")
         # Raw photon count rates are physically non-negative; a negative value is a
@@ -829,7 +932,7 @@ class DLSMeasurement:
         value the same weight reads (its shot-noise groups, n_bar_k = <c.r.> *
         Delta_t_k). User-owned and provenance-tagged like viscosity: it reaches
         this object only from the COMMITTED parameters through
-        `LoadedMeasurement.build()`, None when nothing usable was committed (the
+        `LoadedMeasurement.build(sample)`, None when nothing usable was committed (the
         classical infinite-count-rate limit, which the fit result discloses).
         Must be a usable rate when present -- see `usable_rate`.
     duration_s
@@ -872,18 +975,19 @@ class DLSMeasurement:
     # --- optional ---
     viscosity_Pa_s: Optional[float] = None
     # Solute (particle) refractive index, hand-entered per sample. Consumed ONLY by the
-    # out-of-Rayleigh (RDG) intensity->volume/number reweighting (analysis/optical_model.py)
-    # and the planned Phase-3 Mie treatment, which form m = n_solute/solvent_refractive_index.
-    # Treated like dn/dc: NEVER proposed, defaulted, or guessed (invariant 3) -- it is
-    # material-specific and there is no particle library. Blank (None) is valid for pure
+    # out-of-Rayleigh intensity->volume/number reweighting (analysis/optical_model.py, its
+    # RDG and Mie models), which forms m = n_solute/solvent_refractive_index.
+    # Treated like dn/dc: it is material-specific and no particle library exists, so the
+    # program proposes, defaults and guesses none, and any value is the user's (invariant 3).
+    # Blank (None) is valid for pure
     # DLS/cumulant runs and for Rayleigh-limit reweighting (which needs no contrast).
     solute_refractive_index: Optional[float] = None
     # Polarization/analyzer geometry of this correlogram, as (incident, analyzer):
     # 'VV' (polarized), 'VH' (depolarized), 'VU' (no analyzer), or None if not
-    # recorded. The depolarized dynamic analysis pairs a VV with a VH correlogram
-    # (same sample identity + angle) to extract the rotational diffusion coefficient
-    # D_r = (Gamma_VH - Gamma_VV)/6. None leaves all existing (polarized) DLS
-    # workflows unchanged.
+    # recorded. The depolarized dynamic analysis pairs VV with VH correlograms (same
+    # sample identity + angle) to extract the rotational diffusion coefficient D_r from
+    # the VH rates (`analysis.depolarization.analyze_ddls`). None leaves all existing
+    # (polarized) DLS workflows unchanged.
     analyzer_geometry: Optional[str] = None
     # Free-text molecular-weight fraction label (e.g. "250k", "1M"). A WITHIN-sample
     # axis used to partition a Mw series into independent analyses; NOT part of the
@@ -897,7 +1001,7 @@ class DLSMeasurement:
     # structure; None means "derive a stand-in from the axis and say so". Kept in
     # `LoadedMeasurement.raw` beside the lags, never in the editable parameters.
     sample_times_s: Optional[np.ndarray] = None
-    # Mean count rate (cps) from the COMMITTED parameter via `LoadedMeasurement.build()`
+    # Mean count rate (cps) from the COMMITTED parameter via `LoadedMeasurement.build(sample)`
     # -- the one sanctioned path -- so every fit on this object reads the same rate.
     mean_count_rate_cps: Optional[float] = None
     # Run duration T (s), parser-written when the file states it for this correlogram;
@@ -1006,11 +1110,25 @@ class SLSMeasurement:
 
     Required identity
     -----------------
-    polymer_name, solvent_name, concentration_g_per_mL, temperature_K
+    polymer_name, solvent_name, temperature_K
 
     Required optics
     ---------------
     wavelength_nm, solvent_refractive_index
+
+    Optional identity
+    -----------------
+    concentration_g_per_mL -- may be absent (None, "not entered"). An entered value is
+    finite and zero or above, and zero is the solvent blank: an absence is never read as
+    the blank, nor the blank as an absence. c multiplies the Kc/dR ordinate and divides
+    Guinier's dR(0), so it enters Mw and the ordinate's scale and no size: every Rg and
+    form-factor size is unchanged by it. An absent concentration is therefore carried as
+    an arbitrary concentration scale, the way an absent dn/dc is carried at K = 1 (below):
+    the ordinate is formed at c = 1 g/mL, the result carries concentration_supplied =
+    False and a note, and Mw is flagged unreliable. The fits that regress on c (Zimm,
+    Berry, the single-angle ladder, the calibration-free A2) leave such a series out and
+    say so, and a form-factor fit reads one only when no series with a concentration is
+    shown.
 
     Optional optics
     ---------------
@@ -1038,9 +1156,23 @@ class SLSMeasurement:
     ----------------------------------------------------------------------
     The Rayleigh ratio used in analysis is always the program-computed,
     temperature-corrected toluene value from physics/constants.py (Takahashi
-    et al. 2019 at 532 nm; Sivokhin & Kazantsev 2021 at 660 nm), not the value
+    et al. 2019 at 532 nm; Pike et al. 1975 at 632.8 nm), not the value
     embedded in the instrument file. These fields record what the file reported
     for traceability and comparison.
+
+    Optional replicate record
+    -------------------------
+    intensity_se, replicate_counts -- for a series whose points are each the mean of
+    repeated runs (a static series derived from DLS runs' mean count rates, which averages
+    the runs at one angle). Per point, aligned with `intensities`: `intensity_se` is the
+    standard error of the mean intensity, in the intensities' own unit, NaN at a point that
+    has none (a single run, or runs that agree exactly and so show no spread), and
+    `replicate_counts` the number of runs averaged into the point, a whole number of 1 or
+    more. Both None, the default, is a series with no replicate record; one without the
+    other is refused. The SLS analysis turns each standard error into the relative standard
+    error of the point's excess intensity (`analysis.sls.compute_excess_rayleigh_ratio`),
+    and the count travels with it, since what a spread says depends on how many runs it
+    came from.
     """
 
     # --- measured data ---
@@ -1050,7 +1182,9 @@ class SLSMeasurement:
     # --- sample identity ---
     polymer_name: str
     solvent_name: str
-    concentration_g_per_mL: float
+    # Optional: None is "not entered" and 0 is the blank, two different things -- see the
+    # class docstring's "Optional identity". No default, so every caller still states it.
+    concentration_g_per_mL: Optional[float]
     temperature_K: float
 
     # --- optics ---
@@ -1074,9 +1208,9 @@ class SLSMeasurement:
     # (analysis/sls.core_shell_form_factor_analysis), which forms m1 = n_core/solvent_RI and
     # m2 = n_shell/solvent_RI -- the two contrasts of the coated sphere. Here
     # solute_refractive_index is reused as the CORE index and this is the SHELL index. Treated
-    # like solute_refractive_index / dn_dc: NEVER proposed, defaulted, or guessed (invariant 3)
-    # -- material-specific, no particle library. Blank (None) is valid for every non-core-shell
-    # SLS run (only the core-shell model consumes it).
+    # like solute_refractive_index / dn_dc: material-specific with no particle library, so the
+    # program proposes, defaults and guesses none (invariant 3). Blank (None) is valid for
+    # every non-core-shell SLS run (only the core-shell model consumes it).
     shell_refractive_index: Optional[float] = None
 
     # --- optional calibration reference (informational only) ---
@@ -1102,6 +1236,12 @@ class SLSMeasurement:
     instrument_name: Optional[str] = None
     source_file: Optional[str] = None
 
+    # --- optional replicate record (the class docstring's "Optional replicate record") ---
+    # Per point, aligned with `intensities`: the standard error of the mean intensity (NaN
+    # where a point has none) and the number of runs averaged into it. Both or neither.
+    intensity_se: Optional[np.ndarray] = None
+    replicate_counts: Optional[np.ndarray] = None
+
     def __post_init__(self) -> None:
         self.angles_deg = _as_1d_float_array(self.angles_deg, "angles_deg")
         self.intensities = _as_1d_float_array(self.intensities, "intensities")
@@ -1110,7 +1250,7 @@ class SLSMeasurement:
         )
         # Reject nan/inf intensities, mirroring DLSMeasurement's correlogram guard.
         # (angles_deg is finite-checked as a side effect of the per-angle range loop
-        # below; intensities has no such check, so guard it explicitly -- rule-10.)
+        # below; intensities has no such check, so guard it explicitly.)
         _require_finite_array(self.intensities, "intensities")
         for angle in self.angles_deg:
             require_scattering_angle(angle, "each value in angles_deg")
@@ -1119,30 +1259,15 @@ class SLSMeasurement:
         require_positive(self.temperature_K, "temperature_K")
         require_positive(self.wavelength_nm, "wavelength_nm")
         require_positive(self.solvent_refractive_index, "solvent_refractive_index")
-        require_non_negative(self.concentration_g_per_mL, "concentration_g_per_mL")
+        # The concentration: NOT ENTERED (None) is legal and disclosed -- see the class
+        # docstring's "Optional identity"; an entered value is finite and zero or above.
+        if self.concentration_g_per_mL is not None:
+            require_non_negative(self.concentration_g_per_mL, "concentration_g_per_mL")
         # dn/dc: ABSENT (None) is legal and disclosed -- see the class docstring's
-        # "Optional optics" for why, and what the analyses then report. What is refused
-        # is a SUPPLIED value that cannot be a real increment: non-finite, or exactly
-        # zero (K is proportional to (dn/dc)^2, so zero collapses the whole Kc/dR
-        # ordinate and no molecular weight can come from it). NEGATIVE stays legal --
-        # the sign cancels in the square, and a solute less refractive than its solvent
-        # genuinely has one -- so the predicate is NONZERO, never positive. Sizing it to
-        # positivity would refuse real samples.
-        if self.dn_dc_mL_per_g is not None:
-            if not math.isfinite(self.dn_dc_mL_per_g):
-                raise ValueError(
-                    f"dn_dc_mL_per_g must be a finite number or left blank, "
-                    f"got {self.dn_dc_mL_per_g!r}."
-                )
-            if self.dn_dc_mL_per_g == 0:
-                raise ValueError(
-                    "dn_dc_mL_per_g must not be zero: the optical constant K is "
-                    "proportional to (dn/dc)^2, so zero collapses the whole Kc/dR "
-                    "ordinate and no molecular weight can come from it. Leave dn/dc "
-                    "blank instead -- Rg, the form-factor sizes and the "
-                    "calibration-free 2*A2*Mw are all still computed, and Mw/A2 are "
-                    "reported on a disclosed arbitrary scale."
-                )
+        # "Optional optics" for why, and what the analyses then report. A SUPPLIED value
+        # that cannot be a real increment (non-finite, or exactly zero) is refused; the
+        # helper's docstring says why the predicate is nonzero, never positive.
+        require_nonzero_finite_or_none(self.dn_dc_mL_per_g, "dn_dc_mL_per_g")
         if self.solute_refractive_index is not None:
             require_positive(self.solute_refractive_index, "solute_refractive_index")
         if self.shell_refractive_index is not None:
@@ -1161,6 +1286,32 @@ class SLSMeasurement:
         self.analyzer_geometry = _normalize_analyzer_geometry(
             self.analyzer_geometry, "analyzer_geometry"
         )
+        # The replicate record: one standard error and one count per point, given together.
+        # A standard error is positive and finite, or NaN for a point that has none; zero is
+        # refused, since replicates that agree exactly carry no spread to report.
+        if (self.intensity_se is None) != (self.replicate_counts is None):
+            raise ValueError(
+                "intensity_se and replicate_counts are one per-point replicate record: "
+                "give both, or neither.")
+        if self.intensity_se is not None:
+            se = _as_1d_float_array(self.intensity_se, "intensity_se")
+            _require_same_length(self.intensities, se, "intensities", "intensity_se")
+            stated = se[~np.isnan(se)]
+            if not np.all(np.isfinite(stated) & (stated > 0)):
+                raise ValueError(
+                    "intensity_se must hold a positive finite standard error at each "
+                    "point, or NaN where a point has none; found a zero, negative or "
+                    "infinite value.")
+            counts = _as_1d_float_array(self.replicate_counts, "replicate_counts")
+            _require_same_length(self.intensities, counts, "intensities",
+                                 "replicate_counts")
+            if not np.all(np.isfinite(counts) & (counts >= 1)
+                          & (counts == np.floor(counts))):
+                raise ValueError(
+                    "replicate_counts must hold the whole number of runs averaged into "
+                    "each point, 1 or more.")
+            self.intensity_se = se
+            self.replicate_counts = counts.astype(int)
         _warn_if_implausible_metadata(
             self.temperature_K, self.solvent_refractive_index)
 
@@ -1172,10 +1323,12 @@ class SLSMeasurement:
         )
 
     def __repr__(self) -> str:
+        c = self.concentration_g_per_mL
+        c_str = 'c not entered' if c is None else f'c={c:g} g/mL'
         return (
             f"SLSMeasurement(polymer={self.polymer_name!r}, "
             f"solvent={self.solvent_name!r}, "
-            f"c={self.concentration_g_per_mL:g} g/mL, "
+            f"{c_str}, "
             f"T={self.temperature_K:g} K, "
             f"n_angles={self.angles_deg.size})"
         )

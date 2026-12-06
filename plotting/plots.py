@@ -24,7 +24,7 @@ same contract:
     are never re-run for a redraw), so nothing in `gui/` consumes the artists —
     the regression suite and scripts do.
 
-Artist-key convention (uniform since spec 07-23-engineering-03):
+Artist-key convention:
 
   - Fixed, documented string keys name each artist's role ('data', 'fit',
     'curve', 'optimal', ...). Never dynamic/format-string keys — a consumer
@@ -32,12 +32,11 @@ Artist-key convention (uniform since spec 07-23-engineering-03):
   - Overlay families (one artist per concentration / angle / labelled curve)
     use ``artists['series']``: a list in draw order, one dict per series,
     carrying the identifying value ('concentration_g_per_mL', 'angle_deg',
-    'label') plus the artist roles ('data'; 'fit', or 'fits' as a per-solution
-    list for the degenerate-solution overlays).
+    'label') plus the artist roles ('data'; 'fit', or 'fits' as a per-zone
+    list for the shape fits' zone overlays).
 
-Display-unit boundary (policy as of spec engineering-04 stage 2; the split is
-pinned per plot function by
-``tests/test_plots.py::test_display_unit_split_is_pinned``):
+Display-unit boundary (which plots scale to the display units and which stay
+canonical, per plot function):
 
   - DLS, trace, cross-sample AND SLS analysis plots scale their drawn arrays
     through ``PLOT_UNITS`` (`set_plot_units` / `_disp` / `display_factor` /
@@ -45,12 +44,11 @@ pinned per plot function by
     the SLS q² abscissas — Rayleigh ratio, Debye, Guinier, the form factors,
     Zimm), decay_rate, radius, diffusion, concentration (D-vs-c and the
     calibration-free A₂ abscissa), molar_mass.
-  - The SLS result fields keep nm-based storage (``q2_nm2``, ``q_nm_inv``) BY
-    DECISION (stage 2's canonical-unit call, owner-signed 2026-07-24): the
+  - The SLS result fields keep nm-based storage (``q2_nm2``, ``q_nm_inv``): the
     plotters convert from that declared source unit via `display_factor_from`
     (→ ``core.units.convert``), whose same-unit factor is exactly 1.0 — so on
     the default nm⁻² choice the drawn q² arrays are bit-identical to the
-    unscaled draw. A full-SI field migration remains open as its own spec.
+    unscaled draw.
   - `plot_zimm`'s abscissa q² + k·c is a q²-unit quantity: it is computed
     canonically and the composite scaled by the q² factor; the printed spacing
     constant k is shown in (active q² unit)·mL/g and the concentration unit
@@ -80,20 +78,19 @@ Change history
 2026-06-13  plotting/plots.py v1: DLS (correlogram fit, distribution, L-curve,
             Gamma-q^2, concentration extrapolation) and SLS (Rayleigh ratio,
             Debye, Zimm/Berry grid, calibration-free A2) plotters.
-2026-07-24  spec engineering-02/03: shared form-factor overlay machinery; one
+2026-07-24  Shared form-factor overlay machinery; one
             artist-key convention ('series' lists, no dynamic keys); _get_ax
             returns (fig, ax); plot_correlogram_scaled ax keyword-normalized;
             export-white policy collapsed into save_figure_via.
-2026-07-24  spec engineering-04 stage 2: the SLS q² abscissas + the
-            calibration-free A₂ concentration axis honour PLOT_UNITS
-            (display_factor_from / zimm_spacing); boundary section above
-            rewritten to the signed-off policy.
+2026-07-24  The SLS q² abscissas + the calibration-free A₂ concentration
+            axis honour PLOT_UNITS (display_factor_from / zimm_spacing).
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
@@ -103,7 +100,12 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from analysis import form_factor as ff
 from analysis.dls import distribution_axis
 from analysis.dls.modes import plotted_gamma_s_inv
+from analysis.trace_analysis import SE_RATIO_UNDEFINED
 from physics import constants as phys
+from core.formatting import NOT_EVALUATED, format_fixed_sig
+from core.notes import find_notes, render
+from core.shape_statement import SHAPE_TEXT_SIG, is_ellipsoid, zone_label
+from core.data_models import RATE_LINE_NAMES, finite_positive
 
 
 # ===========================================================================
@@ -144,7 +146,7 @@ def set_palette(name: str) -> None:
 
     Applies to plots drawn afterwards; figures already on screen keep their colors
     until redrawn. Unknown names fall back to the Okabe-Ito default. Both PALETTE
-    and _CYCLE are mutated IN PLACE (one discipline, spec engineering-04), so every
+    and _CYCLE are mutated IN PLACE (one discipline for both), so every
     module-internal reference follows the swap."""
     chosen = _PALETTES.get(name, _PALETTES['okabe_ito'])
     PALETTE.clear()
@@ -203,7 +205,7 @@ def marker_cycle() -> list:
     """Snapshot of the per-series marker cycle (index-aligned with `cycle()`).
 
     Accessor mirroring `cycle()` so consumers (e.g. the GUI's SelectionModel)
-    never import the private constants (spec engineering-04)."""
+    never import the private constants."""
     return list(_MARKER_CYCLE)
 
 
@@ -218,8 +220,8 @@ def linestyle_cycle() -> list:
 
 # The on-screen matplotlib figure defaults to WHITE (clean exports/print). The GUI may
 # opt in to theming the *on-screen* figure to a dark palette when the app theme is dark
-# (Settings "Match plot to app theme"). EXPORT ALWAYS STAYS WHITE (locked, style guide
-# R10.3): `save_figure_white` recolours to white, saves, and restores. Only the figure
+# (Settings "Match plot to app theme"). EXPORT ALWAYS STAYS WHITE (locked):
+# `save_figure_white` recolours to white, saves, and restores. Only the figure
 # CHROME (facecolor, spines, ticks, labels, title, grid, legend frame) is themed — the
 # data SERIES keep their PALETTE colours so they stay legible in both.
 import matplotlib as _mpl
@@ -246,8 +248,8 @@ def _theme_rcparams(p) -> dict:
     }
 
 
-# The ONLY rcParams keys plotting owns (consumed by tests/conftest.py's autouse
-# style-state fixture). Derived from the writer itself, so the two cannot drift.
+# The ONLY rcParams keys plotting owns, for a caller that saves and restores the
+# plot style state. Derived from the writer itself, so the two cannot drift.
 THEME_RCPARAMS_KEYS = tuple(_theme_rcparams(_LIGHT_FIG))
 
 
@@ -293,8 +295,8 @@ def save_figure_via(fig, do_save, dressing=None) -> None:
     """Run `do_save()` with `fig` recoloured WHITE and optionally DRESSED, then
     restore the on-screen figure exactly.
 
-    THE single implementation of the locked export policy (style guide R10.3:
-    exports must be clean/print-parity regardless of the on-screen theme). Both
+    THE single implementation of the locked export policy (exports must be
+    clean/print-parity regardless of the on-screen theme). Both
     consumers delegate here so the policy cannot fork again:
     `save_figure_white` (the scripting API) and the GUI's Save-button toolbar
     (`gui.plot_controls._WhiteSaveToolbar` — the path a user actually hits).
@@ -382,8 +384,8 @@ def display_unit(quantity: str) -> str:
 def display_factor_from(quantity: str, source_unit: str) -> float:
     """Multiplier converting a value stored in `source_unit` to the active
     display unit — for arrays whose declared storage unit is NOT the canonical
-    one: the SLS result fields keep q² in nm⁻² by decision (spec
-    engineering-04 stage 2), so their axes route through here instead of
+    one: the SLS result fields keep q² in nm⁻², so their axes route through
+    here instead of
     `display_factor`. When the active unit IS the source unit the factor is
     exactly 1.0 (`core.units.convert`'s identity guarantee), which is what
     makes default-unit SLS rendering bit-identical to the unscaled draw."""
@@ -391,18 +393,28 @@ def display_factor_from(quantity: str, source_unit: str) -> float:
     return float(_U.convert(quantity, 1.0, source_unit, unit))
 
 
+def _zimm_series(rayleigh_results) -> list:
+    """The series a Zimm or Berry grid draws: each with a concentration entered other
+    than the c = 0 reference, in the order given. A series with no concentration is
+    the one the fit leaves out, since a regression on c cannot place it."""
+    return [r for r in rayleigh_results
+            if r.concentration_g_per_mL is not None and r.concentration_g_per_mL != 0]
+
+
 def zimm_spacing(rayleigh_results) -> float:
     """The default Zimm spacing constant k in q² + k·c, in canonical
     nm⁻²·mL/g: the lowest concentration's max measured q² over the max
     concentration, so the concentration spread roughly matches the q² spread.
 
-    The single home for the constant (spec engineering-04 stage 2):
+    The single home for the constant:
     `plot_zimm` and the GUI's masked-point overlay / click hit-testing all
     read it from here, so the plotted and hit-tested coordinates cannot
-    drift apart. The c = 0 reference is skipped, like everywhere else; a set
-    with no c > 0 sample (only a blank loaded) has no spread to set, so k
-    falls back to 1.0 — this guard lives HERE so every caller shares it."""
-    samples = [r for r in rayleigh_results if r.concentration_g_per_mL != 0]
+    drift apart. The c = 0 reference is skipped, like everywhere else, and so is
+    a series with no concentration entered, which the Zimm fit leaves out
+    (`_zimm_series`); a set with no c > 0 sample (only a blank loaded) has no
+    spread to set, so k falls back to 1.0 — this guard lives HERE so every
+    caller shares it."""
+    samples = _zimm_series(rayleigh_results)
     if not samples:
         return 1.0
     lowest = min(samples, key=lambda r: r.concentration_g_per_mL)
@@ -414,12 +426,31 @@ def zimm_spacing(rayleigh_results) -> float:
 def conc_mg_ml_label(c_g_per_mL: float) -> str:
     """Legend text for a concentration: canonical g/mL rendered as mg/mL.
 
-    Display-only convenience, named once (spec engineering-04; previously seven
-    inline `c*1000` copies — six here, one in `gui/sls_module.py`, which imports
-    this PUBLIC helper): legends read a FIXED mg/mL regardless of PLOT_UNITS's
-    'concentration' choice (which governs AXES) — stated policy as of stage 2,
-    so a legend stays comparable across sessions whatever the axis units."""
+    Display-only convenience, named once (the GUI imports this PUBLIC helper
+    too): legends read a FIXED mg/mL regardless of PLOT_UNITS's 'concentration'
+    choice (which governs AXES), so a legend stays comparable across sessions
+    whatever the axis units."""
     return f'{c_g_per_mL * 1000:.3g} mg/mL'
+
+
+#: The legend words for a series with no concentration entered, where no caller names it:
+#: never a number, and never "nan", which a fit records for such a series' points.
+NO_CONCENTRATION_LABEL = 'no concentration'
+
+
+def _concentration_groups(c) -> list:
+    """The per-concentration groups of a form-factor fit's points, in `np.unique` order:
+    (the concentration, the points' mask, the legend label). The points of a series
+    with no concentration carry NaN (`concentrations_g_per_mL`), which equals nothing,
+    so they are matched as NaN and drawn as one group under `NO_CONCENTRATION_LABEL`."""
+    c = np.asarray(c, dtype=float)
+    groups = []
+    for ci in np.unique(c):
+        if np.isnan(ci):
+            groups.append((ci, np.isnan(c), NO_CONCENTRATION_LABEL))
+        else:
+            groups.append((ci, c == ci, f'c = {conc_mg_ml_label(ci)}'))
+    return groups
 
 
 @dataclass
@@ -447,8 +478,8 @@ def annotate_decollided(ax, items, *, max_stack: int = 6, fontsize: int = 8,
     `items` is an iterable of ``(x, y, text, color)`` in DATA coordinates. Labels whose
     anchor points land within `cluster_px` pixels of one another are treated as a single
     cluster and **stacked vertically** (upward, `gap_pts` apart) above the cluster's
-    highest point, so they don't pile into an unreadable blob (usability feedback
-    2026-06-30 item 8). At most `max_stack` labels are drawn per cluster; any beyond that
+    highest point, so they don't pile into an unreadable blob. At most `max_stack` labels
+    are drawn per cluster; any beyond that
     are replaced by one muted **"+N more"** marker so a dense cluster stays readable
     instead of either disappearing or becoming a mess. Non-overlapping labels are drawn
     singly in place, so the common single-label case is unchanged.
@@ -523,10 +554,7 @@ def _new_figure(figsize) -> Figure:
 
 
 def _get_ax(ax: Optional[Any], figsize=(6.0, 4.5)):
-    """Return (figure, axes). Create a registry-free figure only if ax is None.
-
-    (A third `created` flag was returned until spec engineering-03 removed it:
-    it was unpacked at every call site and read at none of them.)"""
+    """Return (figure, axes). Create a registry-free figure only if ax is None."""
     if ax is None:
         fig = _new_figure(figsize)
         ax = fig.subplots()
@@ -658,10 +686,9 @@ def mask_log_axes(x, y, *, xlog: bool, ylog: bool, floor: float = _LOG_FLOOR):
     Removes any non-finite point, and on a log axis any value below `floor` --
     which discards both non-positive values and an underflowing computed-curve
     tail (see `_LOG_FLOOR`). Its only caller today is `plot_correlogram_scaled`
-    (both its data and fit paths); six other plotters draw computed curves on
-    log axes UNGUARDED, and whether they should adopt this mask changes which
-    points get drawn -- an open behaviour question recorded for the owner (spec
-    engineering-03), deliberately not prescribed here. NOTE it filters
+    (both its data and fit paths); other plotters draw computed curves on log
+    axes UNGUARDED, and whether they should adopt this mask changes which points
+    get drawn, so it is deliberately not prescribed here. NOTE it filters
     x and y together, so it is not suitable where a separate index must stay
     aligned to the unfiltered arrays (e.g. the L-curve's optimal-point marker),
     nor where a non-positive point is itself meaningful and should surface rather
@@ -820,7 +847,7 @@ def plot_distribution(
         Lightly fill under the curve.
     marker, markevery : optional
         A sparse point marker along the curve. The non-colour identity channel
-        (WCAG 1.4.1 / R10.1) when `linestyle` is carrying something else -- on the DLS
+        (WCAG 1.4.1) when `linestyle` is carrying something else -- on the DLS
         Distribution tab the style is the METHOD, so the marker is the measurement.
         With a marker and no `markevery`, one is chosen to place about
         `_CURVE_MARKERS` markers along the curve: a marker per grid point on a
@@ -996,7 +1023,7 @@ def plot_lcurve(lcurve, ax: Optional[Any] = None, method: str = 'lcurve',
         ax.set_yscale('log')
     artists['curve'] = ax.plot(x, y, '-o', color=c, ms=4, lw=1.2, label=label)[0]
     artists['optimal'] = ax.plot(x[i], y[i], 'o', color=c, ms=11, mfc='none', mew=2,
-                                 label=f'optimal alpha = {lcurve.optimal_alpha:.2e}')[0]
+                                 label=f'selected α = {format_fixed_sig(lcurve.optimal_alpha)}')[0]
     if mark_ceiling:                                  # ceiling halo
         artists['ceiling'] = ax.plot(x[i], y[i], 'o', color=PALETTE['vermilion'],
                                      ms=17, mfc='none', mew=1.6, ls='none')[0]
@@ -1010,22 +1037,48 @@ def plot_lcurve(lcurve, ax: Optional[Any] = None, method: str = 'lcurve',
     return PlotHandles(fig, ax, artists)
 
 
-def plot_gamma_q2(result, ax: Optional[Any] = None) -> PlotHandles:
-    """Plot Gamma vs q^2 with the through-origin diffusion fit.
+def _fitted_rate_line(result, xline: np.ndarray) -> np.ndarray:
+    """The line of decay rates D was read from, in canonical units on `xline` (q^2, m^-2):
+    through the origin, Gamma = D q^2, or with a free intercept, Gamma = D q^2 + b, b the
+    result's `intercept_s_inv` (`result.line`, 'origin' where a result records none). The
+    one line a figure draws, so the drawn fit is the one reported."""
+    if getattr(result, 'line', 'origin') == 'free':
+        return result.d_m2_s * xline + result.intercept_s_inv
+    return result.d_m2_s * xline
 
-    The data points, the through-origin line (slope = D), and the unconstrained
-    intercept are shown. A non-zero intercept flags non-diffusive behavior.
+
+def _diffusion_text(d_m2_s: float) -> str:
+    """A legend's diffusion coefficient, to four figures in the diffusion display unit, the
+    unit the Γ vs q², D vs c and Mode Map results show."""
+    value = format_fixed_sig(d_m2_s * display_factor('diffusion'), 4)
+    return f'{value} {display_unit("diffusion")}'
+
+
+def _rate_line_legend(result, prefix: str = '') -> str:
+    """The legend entry of that line: D and the line's name (`RATE_LINE_NAMES`, the
+    words every surface uses); no verdict."""
+    return (f'{prefix}D = {_diffusion_text(result.d_m2_s)}, '
+            f'{RATE_LINE_NAMES[getattr(result, "line", "origin")]}')
+
+
+def plot_gamma_q2(result, ax: Optional[Any] = None) -> PlotHandles:
+    """Plot Gamma vs q^2 with the line D was read from (`_fitted_rate_line`).
+
+    The data points and the one fitted line, through the origin or with a free intercept,
+    whichever the result reports D from; the legend names a free intercept and states no
+    verdict about the line (a flag is the GUI's overlay, never the figure's).
     """
     fig, ax = _get_ax(ax)
     qfac, q_unit = display_factor('scattering_q2'), display_unit('scattering_q2')
     gfac, g_unit = display_factor('decay_rate'), display_unit('decay_rate')
     q2 = np.asarray(result.q2_m2, dtype=float)
     gamma = np.asarray(result.gamma_s_inv, dtype=float)
-    # An angle the engine DROPPED (no usable Gamma, so `gamma_s_inv` carries a NaN) is
-    # marked with a dotted vertical line at its q^2 -- the sibling
-    # `plot_concentration_extrapolation`'s policy: a NaN in a scatter draws nothing, and
-    # an omitted point must not look like an angle that was never measured.
-    dropped = ~np.isfinite(gamma)
+    # An angle the engine DROPPED (its rate not finite and above zero: a failed fit's NaN,
+    # or a fitted rate at or below zero, which `gamma_s_inv` reports) is marked with a
+    # dotted vertical line at its q^2 -- the sibling `plot_concentration_extrapolation`'s
+    # policy: an omitted point must not look like an angle that was never measured, nor
+    # like a point the line was fitted to.
+    dropped = ~finite_positive(gamma)
     artists = {}
     artists['data'] = ax.scatter(q2[~dropped] * qfac, gamma[~dropped] * gfac, s=36,
                                  color=PALETTE['blue'], zorder=3, label='data')
@@ -1039,18 +1092,11 @@ def plot_gamma_q2(result, ax: Optional[Any] = None) -> PlotHandles:
     # A withheld result (fewer than two usable angles) has no line to draw and no D to
     # name -- printing `D = nan` would be a value where there is none.
     if math.isfinite(result.d_m2_s) and (~dropped).any():
-        # through-origin fit line (computed in canonical units, then scaled to display)
+        # The fitted line, computed in canonical units, then scaled to display.
         xline = np.linspace(0.0, q2[~dropped].max() * _FIT_XMAX_PAD, _FIT_LINE_POINTS)
-        artists['fit'] = ax.plot(xline * qfac, result.d_m2_s * xline * gfac, '-',
-                                 color=PALETTE['vermilion'], lw=1.6,
-                                 label=f'D = {result.d_m2_s:.3e} m$^2$/s')[0]
-    if math.isfinite(result.intercept_s_inv):
-        flag = 'diffusive' if result.is_diffusive else 'NON-diffusive'
-        # `+ 0.0` after rounding turns a negative zero (-0.004 -> "-0.00") into "0.00".
-        rel = round(result.intercept_relative, 2) + 0.0
-        artists['intercept'] = ax.axhline(
-            result.intercept_s_inv * gfac, color=PALETTE['green'], lw=1.0, ls='--',
-            label=f'intercept ({flag}, rel={rel:.2f})')
+        artists['fit'] = ax.plot(xline * qfac, _fitted_rate_line(result, xline) * gfac,
+                                 '-', color=PALETTE['vermilion'], lw=1.6,
+                                 label=_rate_line_legend(result))[0]
     ax.set_xlabel(rf'$q^2$ ({q_unit})')
     ax.set_ylabel(rf'$\Gamma$ ({g_unit})')
     ax.legend(frameon=False, fontsize=9)
@@ -1060,10 +1106,11 @@ def plot_gamma_q2(result, ax: Optional[Any] = None) -> PlotHandles:
 def plot_concentration_extrapolation(result, ax: Optional[Any] = None) -> PlotHandles:
     """Plot apparent D vs concentration with the extrapolation to infinite dilution.
 
-    A concentration the engine DROPPED (no usable D, so `d_values_m2_s` carries a NaN)
-    is marked with a dotted vertical line at its c, because a NaN in a scatter draws
-    nothing at all -- an omitted point is indistinguishable from a concentration that
-    was never measured, which is exactly what the drop policy must not look like. This
+    A concentration the engine DROPPED (its D not finite and above zero: a NaN, or the
+    negative D a rate below zero gives, which `d_values_m2_s` reports) is marked with a
+    dotted vertical line at its c, because a NaN in a
+    scatter draws nothing at all and a negative D drawn as data would read as a point the
+    line was fitted to -- an omitted point must look like neither. This
     is an analysis-determined exclusion, so it belongs in the plotting layer beside the
     data, like `plot_scaling`'s "branched (excluded from fit)" markers -- NOT the
     GUI-owned overlay tier, which is for the user's own tick/untick choices."""
@@ -1072,7 +1119,7 @@ def plot_concentration_extrapolation(result, ax: Optional[Any] = None) -> PlotHa
     dfac, d_unit = display_factor('diffusion'), display_unit('diffusion')
     c = np.asarray(result.concentrations_g_per_mL, dtype=float)
     d = np.asarray(result.d_values_m2_s, dtype=float)
-    dropped = ~np.isfinite(d)
+    dropped = ~finite_positive(d)
     artists = {}
     artists['data'] = ax.scatter(c[~dropped] * cfac, d[~dropped] * dfac, s=36,
                                  color=PALETTE['blue'], zorder=3, label='apparent D')
@@ -1093,7 +1140,7 @@ def plot_concentration_extrapolation(result, ax: Optional[Any] = None) -> PlotHa
         artists['fit'] = ax.plot(
             xline * cfac, (result.slope * xline + result.d0_m2_s) * dfac,
             '-', color=PALETTE['vermilion'], lw=1.6,
-            label=f'$D_0$ = {result.d0_m2_s:.3e} m$^2$/s')[0]
+            label=f'$D_0$ = {_diffusion_text(result.d0_m2_s)}')[0]
         artists['d0'] = ax.plot(0.0, result.d0_m2_s * dfac, 'o',
                                 color=PALETTE['vermilion'], ms=10, mfc='none', mew=2)[0]
     ax.set_xlabel(rf'Concentration ({c_unit})')
@@ -1115,11 +1162,11 @@ def plot_mode_map(points, ax: Optional[Any] = None) -> PlotHandles:
     surface.
 
     Two INDEPENDENT judgements ride on the markers, each with its own channel so
-    they compose instead of masking one another (ui_style_guide R10.1 -- never a
-    colour alone, and here never one channel for two meanings):
+    they compose instead of masking one another (colour is never the sole carrier
+    of a meaning, and here no channel carries two meanings):
 
-      * FILL for amplitude -- hollow means below the ~2 % floor, so the rate and
-        amplitude are imprecise;
+      * FILL for amplitude -- hollow means the mode's intensity fraction is below the
+        amplitude floor its extraction ran with (`ModePoint.amplitude_floor`);
       * SHAPE for the point's size verdict -- a square means a precondition of the
         point failed: the mode never finished decaying inside the measured lags, so its
         rate is an extrapolation, or its lobe's maximum sits on the Rh grid's first or
@@ -1146,11 +1193,12 @@ def plot_mode_map(points, ax: Optional[Any] = None) -> PlotHandles:
 
     def square_label(sel, alone: str, named: str) -> str:
         """The square group's legend entry, naming the causes among its points: `alone`
-        where every one is undecayed, else `named` with the causes present."""
-        causes = [cause for cause, has in (('undecayed', undecayed),
+        where every one is past the decay limit, else `named` with the causes present."""
+        causes = [cause for cause, has in (('past the decay limit', undecayed),
                                            ("at the Rh grid's end", grid_end))
                   if (sel & has).any()]
-        return alone if causes == ['undecayed'] else named.format(' or '.join(causes))
+        return (alone if causes == ['past the decay limit']
+                else named.format(' or '.join(causes)))
 
     artists = {}
     if q2.size:
@@ -1158,13 +1206,13 @@ def plot_mode_map(points, ax: Optional[Any] = None) -> PlotHandles:
         # flagged point of its fill.
         for key, sel, marker, hollow, label in (
             ('modes', ~low & ~flagged, 'o', False, 'extracted modes'),
-            ('low', low & ~flagged, 'o', True, 'low-amplitude mode (imprecise)'),
+            ('low', low & ~flagged, 'o', True, 'mode below the amplitude floor'),
             ('undecayed', ~low & flagged, 's', False,
-             square_label(~low & flagged, 'undecayed mode (rate extrapolated)',
-                          'mode {}')),
+             square_label(~low & flagged, 'mode past the decay limit', 'mode {}')),
             ('low_undecayed', low & flagged, 's', True,
-             square_label(low & flagged, 'low-amplitude AND undecayed',
-                          'low-amplitude AND {}')),
+             square_label(low & flagged,
+                          'below the amplitude floor AND past the decay limit',
+                          'below the amplitude floor AND {}')),
         ):
             if not sel.any():
                 continue
@@ -1183,13 +1231,14 @@ def plot_mode_map(points, ax: Optional[Any] = None) -> PlotHandles:
 
 def plot_mode_family_fit(result, ax: Optional[Any] = None, *,
                          color=None, marker='o', label='') -> PlotHandles:
-    """One picked mode family's points + its through-origin line on the map.
+    """One picked mode family's points + the line its D was read from, on the map.
 
-    Draws the family's snapshot points in its colour/marker, the through-origin
-    line Gamma = D q^2, and -- when it was fitted -- the q^2+q^4 deviation
-    curve dashed. Meant to be layered onto :func:`plot_mode_map`'s axes; the
-    caller supplies the family colour/marker (one per family, colour never the
-    sole carrier)."""
+    Draws the family's snapshot points in its colour/marker, the one fitted line
+    (`_fitted_rate_line`: through the origin, Gamma = D q^2, or with a free intercept,
+    Gamma = D q^2 + b) when its D is a number, and -- when it was fitted -- the
+    q^2+q^4 deviation curve dashed. Meant to be layered onto :func:`plot_mode_map`'s
+    axes; the caller supplies the family colour/marker (one per family, colour never
+    the sole carrier)."""
     fig, ax = _get_ax(ax)
     qfac = display_factor('scattering_q2')
     gfac = display_factor('decay_rate')
@@ -1201,9 +1250,11 @@ def plot_mode_family_fit(result, ax: Optional[Any] = None, *,
                                  marker=marker, zorder=3, label=label or None)
     xline = np.linspace(q2.min() * 0.5, q2.max() * _FIT_XMAX_PAD,
                         _FIT_LINE_POINTS)
-    artists['fit'] = ax.plot(
-        xline * qfac, result.d_m2_s * xline * gfac, '-', color=color, lw=1.4,
-        label=(f'{label}: D = {result.d_m2_s:.3e} m$^2$/s' if label else None))[0]
+    # A D that is not a number has no line to draw, nor a value to name.
+    if math.isfinite(result.d_m2_s):
+        artists['fit'] = ax.plot(
+            xline * qfac, _fitted_rate_line(result, xline) * gfac, '-', color=color,
+            lw=1.4, label=(_rate_line_legend(result, f'{label}: ') if label else None))[0]
     if math.isfinite(result.a_m2_s) and math.isfinite(result.b_m4_s):
         artists['q4'] = ax.plot(
             xline * qfac,
@@ -1219,7 +1270,9 @@ def plot_amplitude_vs_q(result, ax: Optional[Any] = None) -> PlotHandles:
 
     The literature's own axis for the two-mode amplitude structure. The
     per-angle fractions themselves live in the results table/export; this
-    plots the ratio, with the flatness verdict in the legend title. No error
+    plots the ratio, with the flatness verdict in the legend title. Where the
+    flatness check could not run (`fast_flat` is None) the title says so, with
+    the result's `too_few_shared_angles` note on a second line. No error
     bars anywhere: single-run amplitudes carry no +- (invariant 8)."""
     fig, ax = _get_ax(ax)
     x = np.asarray(result.sin2_half_theta, dtype=float)
@@ -1230,8 +1283,15 @@ def plot_amplitude_vs_q(result, ax: Optional[Any] = None) -> PlotHandles:
                                ms=7, lw=1.2, label='$A_f/A_s$')[0]
     ax.set_xlabel(r'$\sin^2(\theta/2)$')
     ax.set_ylabel(r'$A_f\,/\,A_s$')
-    flat_txt = ('fast amplitude q-flat'
-                if result.fast_flat else 'fast amplitude varies with q')
+    if result.fast_flat is None:
+        # The check did not run, so the title gives neither verdict; the note is the
+        # record of why.
+        flat_txt = '\n'.join([f'fast amplitude flatness {NOT_EVALUATED}']
+                             + [render(n, surface='export') for n in
+                                find_notes(result, 'too_few_shared_angles')])
+    else:
+        flat_txt = ('fast amplitude q-flat'
+                    if result.fast_flat else 'fast amplitude varies with q')
     ax.legend(frameon=False, fontsize=9, title=flat_txt)
     return PlotHandles(fig, ax, artists)
 
@@ -1250,17 +1310,21 @@ def plot_amplitude_vs_q(result, ax: Optional[Any] = None) -> PlotHandles:
 # about the same number. The dependency runs GUI -> plotting, never the reverse.
 
 def scale_causes(res) -> list:
-    """Which of a result's two scales are unknown, as user-facing nouns (empty = both
+    """Which of a result's three scales are unknown, as user-facing nouns (empty = all
     known): the calibration's named for its cause, no calibration constant or a constant
     applied with the standard's refractive index blank (`standard_index_known`, the
-    `no_standard_index` gate). Tolerant getattr so a partially-built stand-in degrades to
-    "scale known" rather than raising inside a paint path."""
+    `no_standard_index` gate); the optical constant's, no usable dn/dc; and the
+    concentration's, a series fitted with none entered (`concentration_supplied`), whose
+    Mw is on an arbitrary concentration scale. Tolerant getattr so a partially-built
+    stand-in degrades to "scale known" rather than raising inside a paint path."""
     causes = []
     if not getattr(res, 'calibrated', True):
         causes.append('uncalibrated' if getattr(res, 'standard_index_known', True)
                       else 'no standard refractive index')
     if not getattr(res, 'dn_dc_supplied', True):
         causes.append('no usable dn/dc')
+    if not getattr(res, 'concentration_supplied', True):
+        causes.append('no concentration')
     return causes
 
 
@@ -1268,14 +1332,17 @@ def scaled_value(res, rendered: str, value: Optional[float] = None) -> str:
     """`rendered` when the value may be printed, else a dash naming what is missing.
 
     TWO questions, and a caller that asks only the first ships the second's failure. The scale
-    one is `scale_causes`. The other is whether there is a number at all: a non-positive
-    intercept NaNs a fitted Mw independently of calibration, so a fully calibrated result can
-    carry a value that is not a number. Pass `value` and that state dashes as
+    one is `scale_causes`. The other is whether there is a number at all: an intercept whose
+    reciprocal has no finite value (an exact zero, or one past float range) NaNs a fitted Mw
+    independently of calibration, so a fully calibrated result can carry a value that is not
+    a number; an intercept below zero gives the number its formula gives, a negative Mw (a
+    Berry 1/a² is positive), printed as one. Pass
+    `value` and that state dashes as
     `— (no usable value)` — the same words the stored-Mw readout uses for it, so the figure and
     the readout beside it cannot disagree.
 
-    The GUI does not pass `value`: its call sites render through `format_pm` first, which
-    already answers the finiteness question (`n/a`). A figure has no such stage, and no
+    The GUI does not pass `value`: its call sites render through `format_pm_display` first,
+    which already answers the finiteness question (`n/a`). A figure has no such stage, and no
     neighbouring cell to interpret a bare `n/a` once it is saved.
 
     PLAIN text: it is read by a matplotlib title (no markup) and by the SLS results table,
@@ -1292,13 +1359,17 @@ def plot_rayleigh_ratio(result, ax: Optional[Any] = None,
                         color: Optional[str] = None,
                         label: Optional[str] = None,
                         series_index: Optional[int] = None) -> PlotHandles:
-    """Plot the excess Rayleigh ratio dR vs q^2 for one concentration."""
+    """Plot the excess Rayleigh ratio dR vs q^2 for one series. The legend reads its
+    concentration unless the caller passes `label`, which a series with no concentration
+    entered needs to be told apart; without one it reads `NO_CONCENTRATION_LABEL`."""
     fig, ax = _get_ax(ax)
     c = color or _series_color(ax, series_index)
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
     q2 = np.asarray(result.q2_nm2, dtype=float)
     dR = np.asarray(result.excess_rayleigh_cm_inv, dtype=float)
-    lbl = label or f'c = {conc_mg_ml_label(result.concentration_g_per_mL)}'
+    conc = result.concentration_g_per_mL
+    lbl = label or (NO_CONCENTRATION_LABEL if conc is None
+                    else f'c = {conc_mg_ml_label(conc)}')
     artists = {'data': ax.plot(q2 * qfac, dR, 'o-', color=c, ms=4, lw=1.2,
                                label=lbl)[0]}
     ax.set_xlabel(rf'$q^2$ ({display_unit("scattering_q2")})')
@@ -1307,15 +1378,17 @@ def plot_rayleigh_ratio(result, ax: Optional[Any] = None,
     return PlotHandles(fig, ax, artists)
 
 
-def plot_debye(result, ax: Optional[Any] = None) -> PlotHandles:
-    """Plot a single-concentration Debye analysis: Kc/dR vs q^2 (apparent)."""
+def plot_debye(result, ax: Optional[Any] = None, label: str = 'data') -> PlotHandles:
+    """Plot a single-concentration Debye analysis: Kc/dR vs q^2 (apparent). `label` is
+    the data's legend entry, which a caller names the series by when it has no
+    concentration entered."""
     fig, ax = _get_ax(ax)
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
     q2 = np.asarray(result.q2_nm2, dtype=float)
     y = np.asarray(result.kc_over_dR, dtype=float)
     artists = {}
     artists['data'] = ax.scatter(q2 * qfac, y, s=36, color=PALETTE['blue'],
-                                 zorder=3, label='data')
+                                 zorder=3, label=label)
     # Fit y is computed on the canonical (nm⁻²) grid — the slope is per nm⁻² —
     # and only the drawn x is scaled to the display unit.
     xline = np.linspace(0.0, q2.max() * _FIT_XMAX_PAD, _FIT_LINE_POINTS)
@@ -1331,15 +1404,17 @@ def plot_debye(result, ax: Optional[Any] = None) -> PlotHandles:
     return PlotHandles(fig, ax, artists)
 
 
-def plot_guinier(result, ax: Optional[Any] = None) -> PlotHandles:
-    """Plot a single-concentration Guinier analysis: ln(dR) vs q^2 (apparent)."""
+def plot_guinier(result, ax: Optional[Any] = None, label: str = 'data') -> PlotHandles:
+    """Plot a single-concentration Guinier analysis: ln(dR) vs q^2 (apparent). `label` is
+    the data's legend entry, as `plot_debye`'s. The legend prints no Mw, so no scale
+    dash is drawn here."""
     fig, ax = _get_ax(ax)
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
     q2 = np.asarray(result.q2_nm2, dtype=float)
     y = np.asarray(result.ln_excess_rayleigh, dtype=float)
     artists = {}
     artists['data'] = ax.scatter(q2 * qfac, y, s=36, color=PALETTE['blue'],
-                                 zorder=3, label='data')
+                                 zorder=3, label=label)
     # Fit y on the canonical grid (slope is per nm⁻²); only drawn x is scaled.
     xline = np.linspace(0.0, q2.max() * _FIT_XMAX_PAD, _FIT_LINE_POINTS)
     artists['fit'] = ax.plot(xline * qfac,
@@ -1376,16 +1451,15 @@ def _model_q_grid(q, *, k_nm_inv: Optional[float] = None):
     to additionally cap the grid at the EXACT back-scatter bound q = 2k — the
     largest physically reachable q (θ = 180°), past which every P(q) model is
     meaningless and the Mie/coated kernels merely clamp (the drawn curve would
-    flatline). All three form-factor plotters share the cap (spec
-    engineering-05 settled the spec-02 drift note the ellipsoid's way out of).
+    flatline). The form-factor plotters share the cap.
     Because measured q ≤ 2k by construction, the capped grid always reaches at
     least the outermost measured point: the cap bounds only the ×pad extension.
-    (Its predecessor ``2k·0.999`` could truncate below a 175° datum —
-    sin(87.5°) ≈ 0.99905 > 0.999; the margin guarded no arcsin domain, the
-    kernels clamp via ``np.clip``, so it was dropped rather than re-justified.
-    Since the spec-05 review response, every fit echoes its optics, so every
-    overlay — the analytic sphere/coil included — takes the cap; only optics-less
-    hand-built stand-ins fall back to the uncapped padded grid.)
+    The cap is 2k exactly, with no margin below it: a margin such as ``2k·0.999``
+    would truncate below a 175° datum (sin(87.5°) ≈ 0.99905 > 0.999), and there is
+    no arcsin domain to guard, since the kernels clamp via ``np.clip``. Every fit
+    echoes its optics, so every overlay — the analytic sphere/coil included —
+    takes the cap; only optics-less hand-built stand-ins fall back to the uncapped
+    padded grid.
     """
     q_max = q.max() * _FIT_XMAX_PAD
     if k_nm_inv is not None:
@@ -1405,13 +1479,15 @@ def _model_overlay_params(r, P):
     the view-only prep around the analysis-owned ordinate.
 
     The near-zero-P region is broken to NaN (P-floor), a missing/zero Mw maps to
-    NaN (so the curve simply doesn't draw), and A2 falls back to 0 when the fit
-    reported none. ``r`` is any form-factor result carrying ``mw_g_per_mol`` /
+    NaN (so the curve simply doesn't draw), and an A2 the fit did not report stays
+    None, which `model_ordinate` reads as an apparent fit's ordinate with no virial
+    term, so the curve reads no concentration and draws for a series with none (c NaN)
+    too. ``r`` is any form-factor result carrying ``mw_g_per_mol`` /
     ``a2_mol_mL_per_g2``.
     """
     inv_mw = 1.0 / r.mw_g_per_mol if r.mw_g_per_mol else float('nan')
-    a2 = r.a2_mol_mL_per_g2 if r.a2_mol_mL_per_g2 is not None else 0.0
-    return np.where(P > _FORM_FACTOR_P_FLOOR, P, np.nan), inv_mw, a2
+    return (np.where(P > _FORM_FACTOR_P_FLOOR, P, np.nan), inv_mw,
+            r.a2_mol_mL_per_g2)
 
 
 def _model_curve(ax, qq, P_masked, inv_mw, a2, ci, y_cap, *, color, style='-',
@@ -1419,14 +1495,14 @@ def _model_curve(ax, qq, P_masked, inv_mw, a2, ci, y_cap, *, color, style='-',
     """Draw ONE concentration's capped model curve (vs q²) and return the line.
 
     The ordinate comes from ``analysis.form_factor.model_ordinate`` — the SAME
-    function the fits minimize (spec engineering-05) — so the view layer no
-    longer assembles ``1/(Mw·P) + 2·A₂·c`` itself; it only applies the display
+    function the fits minimize — so the view layer never assembles
+    ``1/(Mw·P) + 2·A₂·c`` itself; it only applies the display
     guards (the caller's P-floor mask inside ``P_masked``, and the y-cap here:
     break the line, don't spike). Takes the caller's colour — it never calls
     ``_next_color``, so the caller owns the colour-assignment order (the
-    stateful artist count; see E1-O-7 / spec 04). ``x_scale`` is the caller's
+    stateful artist count ``_next_color`` reads). ``x_scale`` is the caller's
     q² display factor: the model is computed on the canonical nm grid and only
-    the drawn abscissa is scaled (spec 04 stage 2).
+    the drawn abscissa is scaled.
     """
     with np.errstate(divide='ignore', invalid='ignore'):
         model = ff.model_ordinate(P_masked, inv_mw, a2, ci)
@@ -1434,10 +1510,10 @@ def _model_curve(ax, qq, P_masked, inv_mw, a2, ci, y_cap, *, color, style='-',
     return ax.plot(qq ** 2 * x_scale, model, style, color=color, lw=lw)[0]
 
 
-# Per-solution line styles for the degenerate-solution overlays (ellipsoid,
-# core-shell): nearly-overlapping solutions stay distinguishable by dash
-# pattern, since they share each concentration's colour.
-_SOLUTION_STYLES = ('-', '--', ':', '-.')
+# Per-zone line styles for the zone-list overlays (ellipsoid, core-shell): zones whose
+# curves nearly overlap stay distinguishable by dash pattern, since they share each
+# concentration's colour.
+_ZONE_STYLES = ('-', '--', ':', '-.')
 
 
 def plot_form_factor(result, ax: Optional[Any] = None,
@@ -1455,13 +1531,12 @@ def plot_form_factor(result, ax: Optional[Any] = None,
     c = np.asarray(result.concentrations_g_per_mL, dtype=float)
 
     artists: Dict[str, Any] = {}
-    # This plotter renders the SINGLE-solution models; a mis-routed multi-solution
-    # result must fail loudly, as the pre-spec-05 form_factor_P call did (review
-    # 2026-07-24) — the list plotters carry the 2k cap wiring for their own results
-    # and the degenerate-solution styling this one lacks.
+    # This plotter renders the single-result models; a mis-routed zone list must fail
+    # loudly: the list plotters carry the 2k cap wiring for their own results and the
+    # per-zone styling this one lacks.
     if result.model in (ff.ELLIPSOID, ff.CORE_SHELL):
         raise ValueError(
-            f"plot_form_factor renders the single-solution sphere/coil/Mie fits; a "
+            f"plot_form_factor renders the single-result sphere/coil/Mie fits; a "
             f"{result.model!r} result list has its own plotter "
             f"(plot_{result.model}_form_factor).")
     # Every P(q) model is meaningless past back-scatter q = 2k — cap the grid
@@ -1474,17 +1549,14 @@ def plot_form_factor(result, ax: Optional[Any] = None,
     y_cap = _form_factor_y_cap(y)
     Pm, inv_mw, a2 = _model_overlay_params(result, ff.model_P(result, qq))
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
-    # Concentration colours are INDEX-keyed (spec engineering-04, owner-approved
-    # visible change): previously the interleaved scatter+curve draw advanced
-    # _next_color's artist count by two per group, so concentrations skipped
-    # every other cycle slot.
+    # Concentration colours are INDEX-keyed: the interleaved scatter+curve draw
+    # would advance _next_color's artist count by two per group, so concentrations
+    # would skip every other cycle slot.
     artists['series'] = []
-    for i, ci in enumerate(np.unique(c)):
+    for i, (ci, m, lbl) in enumerate(_concentration_groups(c)):
         col = _series_color(ax, series_offset + i)
-        m = c == ci
         pts = ax.scatter(
-            q[m] ** 2 * qfac, y[m], s=36, color=col, zorder=3,
-            label=f'c = {conc_mg_ml_label(ci)}')
+            q[m] ** 2 * qfac, y[m], s=36, color=col, zorder=3, label=lbl)
         line = _model_curve(ax, qq, Pm, inv_mw, a2, ci, y_cap, color=col,
                             x_scale=qfac)
         artists['series'].append(
@@ -1503,23 +1575,24 @@ def plot_form_factor(result, ax: Optional[Any] = None,
 
 
 def _qrg_max_span(results) -> str:
-    """qRg(max) legend fragment for a SOLUTION LIST: each solution has its own Rg (so its
-    own qRg(max)); with several solutions show the min-max span rather than silently the
-    first-listed solution's value (the list order is a presentation convention, not fit
-    preference -- focused-review 2026-07-23). One solution shows its value plainly."""
+    """qRg(max) legend fragment for a ZONE LIST: each zone has its own Rg (so its own
+    qRg(max)); with several zones show the min-max span rather than silently the
+    first-listed zone's value (the list order is a presentation convention, not fit
+    preference). One zone shows its value plainly."""
     lo = min(r.qrg_max for r in results)
     hi = max(r.qrg_max for r in results)
     return f'{lo:.2f}' if f'{lo:.2f}' == f'{hi:.2f}' else f'{lo:.2f}–{hi:.2f}'
 
 
-def _plot_solution_list_form_factor(results, ax, series_offset, *, title_prefix,
-                                    solution_label) -> PlotHandles:
-    """Shared body of the solution-list form-factor plotters (ellipsoid, core-shell).
+def _plot_zone_list_form_factor(results, ax, series_offset, *,
+                                title_prefix) -> PlotHandles:
+    """Shared body of the zone-list form-factor plotters (ellipsoid, core-shell).
 
-    The data are drawn once, coloured by concentration, then EACH solution's model curve
-    per concentration in that concentration's colour and the solution's own line style.
-    ``title_prefix`` opens the legend title (for example ``'Ellipsoid P(q)'``), and
-    ``solution_label(r)`` is one solution's legend line after its line-style glyph."""
+    The data are drawn once, coloured by concentration, then EACH zone's model curve per
+    concentration in that concentration's colour and the zone's own line style.
+    ``title_prefix`` opens the legend title (for example ``'Ellipsoid P(q)'``), and each
+    zone's legend line, after its line-style glyph, is its short name without its size, as
+    `core.shape_statement.zone_label` composes it. The caller passes the zones to draw."""
     fig, ax = _get_ax(ax)
     first = results[0]
     q = np.asarray(first.q_nm_inv, dtype=float)
@@ -1535,70 +1608,134 @@ def _plot_solution_list_form_factor(results, ax, series_offset, *, title_prefix,
     qq = _model_q_grid(q, k_nm_inv=k)
     y_cap = _form_factor_y_cap(y)
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
-    uniq_c = np.unique(c)
+    groups = _concentration_groups(c)
 
-    # Data once, with the colour fixed per concentration so every solution's overlay
-    # shares it. Colours are keyed by concentration index, so a decorative artist
-    # added upstream cannot shift them.
-    conc_color = {}
+    # Data once, with the colour fixed per concentration so every zone's overlay shares it.
+    # Colours are keyed by concentration index, so a decorative artist added upstream cannot
+    # shift them; held by position, since a NaN keys no dict.
+    colors = []
     artists['series'] = []
-    for i, ci in enumerate(uniq_c):
+    for i, (ci, m, lbl) in enumerate(groups):
         col = _series_color(ax, series_offset + i)
-        conc_color[ci] = col
-        m = c == ci
+        colors.append(col)
         pts = ax.scatter(
-            q[m] ** 2 * qfac, y[m], s=36, color=col, zorder=3,
-            label=f'c = {conc_mg_ml_label(ci)}')
+            q[m] ** 2 * qfac, y[m], s=36, color=col, zorder=3, label=lbl)
         artists['series'].append(
             {'concentration_g_per_mL': float(ci), 'data': pts, 'fits': []})
 
-    sol_labels = []
+    zone_labels = []
     for si, r in enumerate(results):
         Pm, inv_mw, a2 = _model_overlay_params(r, ff.model_P(r, qq))
-        style = _SOLUTION_STYLES[si % len(_SOLUTION_STYLES)]
-        # One fit line per concentration for THIS solution: entry['fits'][si].
-        for entry, ci in zip(artists['series'], uniq_c, strict=True):
+        style = _ZONE_STYLES[si % len(_ZONE_STYLES)]
+        # One fit line per concentration for THIS zone: entry['fits'][si].
+        for entry, (ci, _m, _lbl), col in zip(artists['series'], groups, colors,
+                                               strict=True):
             entry['fits'].append(_model_curve(
-                ax, qq, Pm, inv_mw, a2, ci, y_cap, color=conc_color[ci],
+                ax, qq, Pm, inv_mw, a2, ci, y_cap, color=col,
                 style=style, x_scale=qfac))
-        sol_labels.append(f'{style}  {solution_label(r)}')
+        zone_labels.append(f'{style}  {zone_label(r, SHAPE_TEXT_SIG, size=False)}')
 
     regime = 'apparent' if first.is_apparent else 'thermodynamic'
-    degen = f' — {len(results)} degenerate solutions' if first.degenerate else ''
     ax.set_xlabel(rf'$q^2$ ({display_unit("scattering_q2")})')
     ax.set_ylabel(r'$Kc/\Delta R$ (mol/g)')
     ax.legend(frameon=False, fontsize=9,
-              title=(f'{title_prefix}, {regime}{degen}\n' + '\n'.join(sol_labels)
+              title=(f'{title_prefix}, {regime}\n' + '\n'.join(zone_labels)
                      + f'\n($qR_g^{{\\max}}$ = {_qrg_max_span(results)})'))
     return PlotHandles(fig, ax, artists)
 
 
 def plot_ellipsoid_form_factor(results, ax: Optional[Any] = None,
                                series_offset: int = 0) -> PlotHandles:
-    """Plot an ellipsoid-of-revolution P(q) fit: Kc/dR vs q^2 with EACH solution's model
-    curve overlaid (a prolate and an oblate ellipsoid can fit the same data -- `results` is
-    the list from ellipsoid_form_factor_analysis). Data points are shared and colored by
-    concentration; each solution's curves use a distinct line style, so degenerate solutions
-    (which nearly overlap -- that is what makes them degenerate) are still distinguishable."""
-    return _plot_solution_list_form_factor(
-        results, ax, series_offset, title_prefix='Ellipsoid P(q)',
-        solution_label=lambda r: (f'{"prolate" if r.is_prolate else "oblate"} '
-                                  f'p={r.axial_ratio:.2f}, $R_g$={r.rg_nm:.1f} nm'))
+    """Plot an ellipsoid-of-revolution P(q) fit: Kc/dR vs q^2 with EACH zone's model curve
+    overlaid (a prolate and an oblate ellipsoid can fit the same data -- `results` is the
+    zone list from ellipsoid_form_factor_analysis, or the caller's choice of its zones).
+    Data points are shared and colored by concentration; each zone's curves use a distinct
+    line style, so zones whose curves nearly overlap are still distinguishable."""
+    return _plot_zone_list_form_factor(results, ax, series_offset,
+                                       title_prefix='Ellipsoid P(q)')
 
 
 def plot_core_shell_form_factor(results, ax: Optional[Any] = None,
                                 series_offset: int = 0) -> PlotHandles:
-    """Plot a core-shell (coated-sphere) P(q) fit: Kc/dR vs q^2 with EACH solution's model
-    curve overlaid (several core/outer radius pairs can fit the same data -- `results` is the
-    list from core_shell_form_factor_analysis). Data points are shared and colored by
-    concentration; each solution uses a distinct line style, so degenerate solutions stay
-    distinguishable. Like the Mie overlay, the model grid is capped at the back-scatter
-    bound q = 2k (k = 2*pi*n/lambda) where the coated P(q) stops being defined, so the
-    drawn curve tracks the physical range instead of flat-lining past back-scatter."""
-    return _plot_solution_list_form_factor(
-        results, ax, series_offset, title_prefix='Core–shell P(q)',
-        solution_label=lambda r: (f'$R_{{core}}$={r.r_core_nm:.1f}, '
-                                  f'$R_{{outer}}$={r.r_outer_nm:.1f} nm'))
+    """Plot a core-shell (coated-sphere) P(q) fit: Kc/dR vs q^2 with EACH zone's model curve
+    overlaid (several core/outer radius pairs can fit the same data -- `results` is the zone
+    list from core_shell_form_factor_analysis, or the caller's choice of its zones). Data
+    points are shared and colored by concentration; each zone uses a distinct line style.
+    Like the Mie overlay, the model grid is capped at the back-scatter bound q = 2k
+    (k = 2*pi*n/lambda) where the coated P(q) stops being defined, so the drawn curve tracks
+    the physical range instead of flat-lining past back-scatter."""
+    return _plot_zone_list_form_factor(results, ax, series_offset,
+                                       title_prefix='Core–shell P(q)')
+
+
+#: What the shape profile draws, each stated in its legend.
+_PROFILE_LABEL = 'shape profile'
+_PROFILE_SECOND_LABEL = 'shape profile, equal relative noise'
+_PROFILE_LEVEL_LABEL = 'one standard error above the best fit'
+_ZONE_POINT_LABEL = 'zone in play, its best fit'
+_ZONE_OUT_LABEL = 'zone out of play'
+
+
+def _profile_point(axis, tau, value, *, log: bool) -> float:
+    """The profile t at `value`, interpolated between the profile's nodes (in the logarithm
+    of the axis on a log axis), over the nodes with a finite profile t; NaN off the axis."""
+    axis, tau = np.asarray(axis, dtype=float), np.asarray(tau, dtype=float)
+    ok = np.isfinite(axis) & np.isfinite(tau) & ((axis > 0) if log else True)
+    if not (np.isfinite(value) and ok.sum() >= 2) or (log and value <= 0):
+        return float('nan')
+    x = np.log(axis[ok]) if log else axis[ok]
+    at = math.log(value) if log else value
+    if not (x[0] <= at <= x[-1]):
+        return float('nan')
+    return float(np.interp(at, x, tau[ok]))
+
+
+def plot_shape_profile(results, ax: Optional[Any] = None) -> PlotHandles:
+    """Plot a shape fit's profile (an ellipsoid's or a core-shell's zone list): the profile
+    t against the shape parameter over the whole search range, the axial ratio on a log
+    axis and the core fraction on a linear one, each node the fit minimized over every other
+    parameter there. Drawn and named in the legend: the profile (on a fit with replicates
+    the replicates' noise model's, with the equal-relative-noise fit's beside it in a lighter
+    line), the one-standard-error level above the best fit (`profile_tau_level`, where it
+    is finite), and each listed zone's own point, filled in play and hollow out of play. A
+    node no physical fit reaches is NaN and breaks the curve."""
+    fig, ax = _get_ax(ax)
+    best = results[0]
+    log = is_ellipsoid(best)
+    axis = np.asarray(best.profile_axis_values, dtype=float)
+    tau = np.asarray(best.profile_tau, dtype=float)
+    second = getattr(best, 'profile_tau_equal_relative', None)
+    artists: Dict[str, Any] = {}
+    artists['curve'] = ax.plot(axis, tau, '-', color=PALETTE['blue'], lw=1.6,
+                               label=_PROFILE_LABEL)[0]
+    if second is not None:
+        artists['second'] = ax.plot(axis, np.asarray(second, dtype=float), '--',
+                                    color=PALETTE['blue'], lw=1.2, alpha=0.45,
+                                    label=_PROFILE_SECOND_LABEL)[0]
+    level = best.profile_tau_level
+    if math.isfinite(level):
+        artists['level'] = ax.axhline(level, color=PALETTE['vermilion'], lw=1.0, ls='--',
+                                      label=_PROFILE_LEVEL_LABEL)
+    artists['zones'] = []
+    for z in results:
+        value = z.axial_ratio if log else z.core_fraction
+        point = _profile_point(axis, tau, value, log=log)
+        played = not getattr(z, 'excluded', False)
+        marker = ax.scatter([value], [point], s=46, zorder=4, edgecolors=PALETTE['black'],
+                            facecolors=PALETTE['black'] if played else 'none',
+                            label=_ZONE_POINT_LABEL if played else _ZONE_OUT_LABEL)
+        artists['zones'].append({'zone': z, 'point': marker})
+    if log:
+        ax.set_xscale('log')
+        ax.set_xlabel('axial ratio (polar / equatorial)')
+    else:
+        ax.set_xlabel('core fraction (core radius / outer radius)')
+    ax.set_ylabel('profile t')
+    ax.set_ylim(bottom=0.0)
+    handles, labels = ax.get_legend_handles_labels()
+    shown = dict(zip(labels, handles, strict=True))      # each drawn thing named once
+    ax.legend(list(shown.values()), list(shown), frameon=False, fontsize=9)
+    return PlotHandles(fig, ax, artists)
 
 
 def plot_zimm(
@@ -1619,7 +1756,8 @@ def plot_zimm(
     Parameters
     ----------
     rayleigh_results : sequence of RayleighRatioResult
-        One per concentration (the c = 0 reference is skipped).
+        One per concentration (the c = 0 reference is skipped, and so is a series with
+        no concentration entered, which the fit leaves out).
     zimm_result : ZimmBerryResult
     ax : matplotlib Axes, optional
     spacing_constant : float, optional
@@ -1627,8 +1765,7 @@ def plot_zimm(
         picks it so the concentration spread roughly matches the q^2 spread.
         The k printed in the x-label is converted to the active q^2 display
         unit (per mL/g); the abscissa is a q^2-unit quantity, so the
-        'concentration' display choice never touches this plot (spec 04
-        stage 2).
+        'concentration' display choice never touches this plot.
     series_offset : int, optional
         Shifts the per-concentration colour/marker index — pass the previous
         result's series count when overlaying two grids on one ax.
@@ -1637,7 +1774,7 @@ def plot_zimm(
     -------
     PlotHandles
     """
-    samples = [r for r in rayleigh_results if r.concentration_g_per_mL != 0]
+    samples = _zimm_series(rayleigh_results)
     samples.sort(key=lambda r: r.concentration_g_per_mL)
     berry = (zimm_result.method == 'berry')
 
@@ -1648,7 +1785,7 @@ def plot_zimm(
         spacing_constant = zimm_spacing(samples)
     k = spacing_constant
     # The abscissa q^2 + k*c is a q^2-unit quantity: computed canonically,
-    # then the COMPOSITE is scaled to the display unit (spec 04 stage 2).
+    # then the COMPOSITE is scaled to the display unit.
     qfac = display_factor_from('scattering_q2', 'nm⁻²')
 
     fig, ax = _get_ax(ax, figsize=(7.0, 5.0))
@@ -1732,9 +1869,8 @@ def plot_calibration_free_a2(result, ax: Optional[Any] = None) -> PlotHandles:
 
     The concentration axis honours PLOT_UNITS — the one SLS plotter with a
     concentration abscissa. Its DEFAULT display is therefore mg/mL (the global
-    concentration default, matching the D-vs-c plot and every legend), an
-    owner-accepted visible change from the fixed g/mL axis it had before spec
-    04 stage 2. The fields are canonical g/mL, so the standard `_disp` route
+    concentration default, matching the D-vs-c plot and every legend). The
+    fields are canonical g/mL, so the standard `_disp` route
     applies; the fitted slope stays per (g/mL) and only drawn x is scaled."""
     fig, ax = _get_ax(ax)
     c = np.asarray(result.concentrations_g_per_mL, dtype=float)
@@ -1801,7 +1937,7 @@ def plot_i_sin_theta(result, ax: Optional[Any] = None,
     fig, ax = _get_ax(ax)
     artists = {'series': []}
     for i, curve in enumerate(result.curves):
-        color = _series_color(ax, series_offset + i)          # index-keyed (spec 04)
+        color = _series_color(ax, series_offset + i)          # index-keyed
         line = ax.plot(
             curve.angles_deg, curve.i_sin_theta, 'o-', color=color,
             ms=4, lw=1.2, label=curve.label)[0]
@@ -1907,34 +2043,51 @@ def plot_block_variance(result, ax: Optional[Any] = None) -> PlotHandles:
     """Standard error of the mean vs block size (a trace_analysis.BlockVarianceResult).
     A flat curve = uncorrelated (white) noise; a rise that plateaus signals
     positive correlations (slow modes). The legend reports the SE ratio and the
-    verdict."""
+    verdict, or, where there is no SE ratio and so no verdict
+    (`correlations_detected` is None), `NOT_EVALUATED` with the cause in a few words."""
     fig, ax = _get_ax(ax)
     artists = {'se': ax.plot(result.block_sizes, result.standard_errors, 'o-',
                              color=PALETTE['blue'], ms=4, lw=1.2)[0]}
     ax.set_xscale('log')
     ax.set_xlabel('Block size (points)')
     ax.set_ylabel('Std error of the mean')
-    verdict = ('correlations detected' if result.correlations_detected
-               else 'no correlations')
-    ax.legend([artists['se']],
-              [f'SE ratio {result.se_ratio:.2f} — {verdict}'],
-              frameon=False, fontsize=8)
+    if result.correlations_detected is None:
+        # The cause in a few words: a saved figure says that the verdict is missing and
+        # why, and the export carries the whole reason.
+        label = f'correlations {NOT_EVALUATED} ({SE_RATIO_UNDEFINED})'
+    else:
+        verdict = ('correlations detected' if result.correlations_detected
+                   else 'no correlations')
+        label = f'SE ratio {result.se_ratio:.2f} — {verdict}'
+    ax.legend([artists['se']], [label], frameon=False, fontsize=8)
     return PlotHandles(fig, ax, artists)
 
 
 def _thin_log_ticks(ax) -> None:
-    """Drop minor tick LABELS on log axes spanning less than a decade.
+    """Label a log axis's minor ticks only where its decade ticks cannot set the scale.
 
-    Matplotlib labels the minor ticks when a log axis covers under one decade,
-    which on the Traces tab's short sub-plot renders as a run of overlapping
-    exponents. The ticks themselves stay; only their labels go, so the reader
-    loses nothing but the collision. Applied to the three frequency/stability
-    views, which are the only log-log plots small enough to hit it.
+    Matplotlib labels every minor tick on a short log axis, which on the Traces tab's
+    short sub-plot renders as a run of overlapping exponents. With two or more decade
+    ticks in view no minor tick is labelled; with fewer, the ticks at 2 and 5 times a
+    decade are, so the axis can still be read. The choice is made at draw time, so it
+    follows a zoom. Applied to the three frequency/stability views, which are the only
+    log-log plots small enough to collide.
     """
-    from matplotlib.ticker import NullFormatter
+    from matplotlib.ticker import FuncFormatter
+
+    def label(axis, value, _pos) -> str:
+        low, high = sorted(axis.get_view_interval())
+        if np.floor(np.log10(high)) - np.ceil(np.log10(low)) >= 1:
+            return ''
+        exponent = int(np.floor(np.log10(value)))
+        mantissa = value / 10.0 ** exponent
+        if not (np.isclose(mantissa, 2.0) or np.isclose(mantissa, 5.0)):
+            return ''      # a zoomed axis's linear ticks (0.046, 0.048, ...) take no label
+        return rf'${round(mantissa)}\times10^{{{exponent}}}$'
+
     for axis in (ax.xaxis, ax.yaxis):
         if axis.get_scale() == 'log':
-            axis.set_minor_formatter(NullFormatter())
+            axis.set_minor_formatter(FuncFormatter(partial(label, axis)))
 
 
 def plot_allan_deviation(result, ax: Optional[Any] = None) -> PlotHandles:
@@ -2076,7 +2229,7 @@ def plot_synthetic_multi_dls(dls, ax: Optional[Any] = None,
     artists = {'series': []}
     delay, t_unit = _disp('time', dls.delay_times_s)
     for i, a in enumerate(dls.angles_deg):
-        col = _series_color(ax, series_offset + i)               # index-keyed (spec 04)
+        col = _series_color(ax, series_offset + i)               # index-keyed
         line = ax.plot(delay, np.asarray(dls.signals[a], dtype=float), '-',
                        color=col, lw=1.0, label=f'{a:g}°')[0]
         artists['series'].append({'angle_deg': float(a), 'data': line})
@@ -2100,7 +2253,7 @@ def plot_synthetic_sls_set(sls, ax: Optional[Any] = None,
     artists = {'series': []}
     angles = np.asarray(sls.angles_deg, dtype=float)
     for i, c in enumerate(sls.concentrations_g_per_mL):
-        col = _series_color(ax, series_offset + i)               # index-keyed (spec 04)
+        col = _series_color(ax, series_offset + i)               # index-keyed
         # (label formerly used a bare ':g' spec — unified on conc_mg_ml_label's
         # ':.3g'; identical for the generator's round-number concentrations)
         label = 'solvent (c = 0)' if c == 0 else conc_mg_ml_label(c)
@@ -2155,10 +2308,12 @@ def plot_scaling(result, quantity: str = 'rg', labels: Optional[Sequence[str]] =
         xline = np.geomspace(x.min(), x.max(), _FIT_LINE_POINTS)
         sym = r'\nu' if quantity in ('rg', 'rh') else '-a'
         exponent = round(result.exponent, 3) + 0.0      # fold a negative zero ("-0.000")
+        # A true minus sign, as the symbol's `-a` prints it.
+        exponent_text = f'{exponent:.3f}'.replace('-', '\N{MINUS SIGN}')
         artists['fit'] = ax.plot(
             xline * mfac, (result.prefactor * xline ** result.exponent) * yfac, '-',
             color=PALETTE['vermilion'], lw=1.6,
-            label=f'${sym}$ = {exponent:.3f}  ($R^2$ = {result.r_squared:.3f})')[0]
+            label=f'${sym}$ = {exponent_text}  ($R^2$ = {result.r_squared:.3f})')[0]
         ax.legend(frameon=False, fontsize=9)
     elif bx.size:
         ax.legend(frameon=False, fontsize=9)         # show the branched key with no fit
@@ -2195,13 +2350,16 @@ def plot_scaling(result, quantity: str = 'rg', labels: Optional[Sequence[str]] =
 
 
 def plot_ddls(result, ax: Optional[Any] = None) -> PlotHandles:
-    """Depolarized DLS: field decay rate Gamma vs q^2 for the VV and VH channels.
+    """Depolarized DLS: field decay rate Gamma vs q^2 for the VV and VH runs.
 
-    The polarized (VV) points fall on a line through the origin with slope D_t
-    (Gamma_VV = q^2 D_t); the depolarized (VH) points lie on a parallel line offset
-    up by the rotational intercept 6 D_r (Gamma_VH = q^2 D_t + 6 D_r). The fitted
-    lines (from the result's D_t and D_r) and the 6 D_r intercept are drawn, so the
-    translational/rotational separation is visible at a glance.
+    Each channel's runs at their own q^2. The VV line D_t was read from: through the
+    origin, Gamma = q^2 D_t, or with its free intercept (`result.line`); at one VV angle,
+    q^2 D_t with the mean D_t. The VH line D_r was read from, its intercept 6 D_r
+    (`result.d_r_method` 'vh_line'), or, on the one-angle subtraction, the model line
+    q^2 D_t + 6 D_r the subtraction assumes, labelled as that. The dashed horizontal line
+    is 6 D_r, a value the figure prints. A VH run whose fit gave no usable rate is a dotted
+    vertical line at its q^2, the dropped-point marker `plot_gamma_q2` draws. No verdict is
+    drawn (the flags are the GUI's).
 
     Parameters
     ----------
@@ -2215,27 +2373,49 @@ def plot_ddls(result, ax: Optional[Any] = None) -> PlotHandles:
     fig, ax = _get_ax(ax)
     qfac, q_unit = display_factor('scattering_q2'), display_unit('scattering_q2')
     gfac, g_unit = display_factor('decay_rate'), display_unit('decay_rate')
-    q2 = np.asarray(result.q2_m2, dtype=float)
+    vv_q2 = np.asarray(result.vv_q2_m2, dtype=float)
+    vh_q2 = np.asarray(result.vh_q2_m2, dtype=float)
     artists: Dict[str, Any] = {}
 
-    # measured points
+    # measured points, each run at its own q^2 (a VH run with no rate is marked below)
     artists['vv_points'] = ax.scatter(
-        q2 * qfac, np.asarray(result.gamma_vv_s_inv, float) * gfac,
+        vv_q2 * qfac, np.asarray(result.gamma_vv_s_inv, float) * gfac,
         color=PALETTE['blue'], zorder=3, label=r'$\Gamma_{VV}$ (polarized)')
     artists['vh_points'] = ax.scatter(
-        q2 * qfac, np.asarray(result.gamma_vh_s_inv, float) * gfac,
+        vh_q2 * qfac, np.asarray(result.gamma_vh_s_inv, float) * gfac,
         marker='s', color=PALETTE['vermilion'], zorder=3,
         label=r'$\Gamma_{VH}$ (depolarized)')
+    # A VH run whose fit gave no usable rate (a NaN, which a scatter draws as nothing) is
+    # marked with a dotted vertical line at its q^2, `plot_gamma_q2`'s policy: a dropped
+    # run must not look like one never measured. A VV run with no rate is no point at all.
+    vh_dropped = ~np.isfinite(np.asarray(result.gamma_vh_s_inv, float))
+    if vh_dropped.any():
+        artists['vh_dropped'] = [
+            ax.axvline(q2 * qfac, color=PALETTE['black'], ls=':', lw=1.3, alpha=0.55,
+                       zorder=1, label='VH: no usable Γ (dropped)' if i == 0 else None)
+            for i, q2 in enumerate(vh_q2[vh_dropped])]
 
-    # fitted lines from D_t (slope) and 6 D_r (VH intercept), spanning 0..max q^2
-    q2_line = np.linspace(0.0, float(q2.max()) * _FIT_XMAX_PAD, _FIT_LINE_POINTS)
+    # the two lines, spanning 0..max q^2
+    q2_line = np.linspace(0.0, float(np.max(np.concatenate([vv_q2, vh_q2]))) * _FIT_XMAX_PAD,
+                          _FIT_LINE_POINTS)
     d_t, d_r = result.d_t_m2_s, result.d_r_rad2_s
+    line = getattr(result, 'line', 'origin')
+    if result.method == 'multi-angle':
+        vv_b = result.vv_intercept_s_inv if line == 'free' else 0.0
+        vv_label = f'VV line, {RATE_LINE_NAMES[line]}'
+    else:
+        vv_b, vv_label = 0.0, r'$q^2 D_t$'
     artists['vv_fit'] = ax.plot(
-        q2_line * qfac, q2_line * d_t * gfac, '-', color=PALETTE['blue'], lw=1.3,
-        label=r'$q^2 D_t$')[0]
-    artists['vh_fit'] = ax.plot(
-        q2_line * qfac, (q2_line * d_t + 6.0 * d_r) * gfac, '-',
-        color=PALETTE['vermilion'], lw=1.3, label=r'$q^2 D_t + 6 D_r$')[0]
+        q2_line * qfac, (q2_line * d_t + vv_b) * gfac, '-', color=PALETTE['blue'], lw=1.3,
+        label=vv_label)[0]
+    if result.d_r_method == 'vh_line':
+        vh_y = q2_line * result.vh_slope_m2_s + result.vh_intercept_s_inv
+        vh_label = f'VH line, {RATE_LINE_NAMES["free"]}'
+    else:
+        vh_y = q2_line * d_t + 6.0 * d_r
+        vh_label = r'$q^2 D_t + 6 D_r$, the subtraction model'
+    artists['vh_fit'] = ax.plot(q2_line * qfac, vh_y * gfac, '-', color=PALETTE['vermilion'],
+                                lw=1.3, label=vh_label)[0]
     artists['intercept'] = ax.axhline(
         6.0 * d_r * gfac, ls='--', color=PALETTE['black'], lw=0.8,
         label=fr'$6 D_r = {6*d_r:.2e}\ \mathrm{{s^{{-1}}}}$')

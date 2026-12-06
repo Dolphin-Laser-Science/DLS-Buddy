@@ -6,7 +6,7 @@ Suggested-filename construction for every export surface (CSV export dialogs and
 plot saves). Pure string functions — no Qt, no I/O — so the naming scheme is
 unit-testable without a GUI.
 
-**Three rules, no branches** (owner-chosen, 2026-09-16). Which rule applies is
+**Three rules, no branches.** Which rule applies is
 decided by what the export's content belongs to, never by which tab asked:
 
     one measurement   {polymer}-{solvent}_{analysis}[_{method}]_{name}_{angle:g}deg

@@ -14,7 +14,9 @@ Small cross-module Qt widget helpers that don't belong to any one tab:
 * the **bulk group-tick row** (`GroupTickBar`) — a "tick all at concentration / angle"
   helper shared by the Γ-q²/D-c tabs and the Distribution picker;
 * the **offered-source picker** (`SourcePicker`) — the one affordance for "this input
-  can come from more than one place; which one?".
+  can come from more than one place; which one?";
+* the **origin marks** (`MARK_FOR_ORIGIN`, `mark_icon`, `mark_tooltip`) — where a stored
+  value came from, as one shape per origin.
 
 The tab-bar fix widens each tab's **size hint** rather than applying a `QTabBar::tab`
 stylesheet — a stylesheet would override Fusion's native tab painting (flat, unstyled
@@ -29,7 +31,8 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Callable, Iterable, Optional, Sequence, Tuple
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -40,17 +43,120 @@ from gui.help import section_header
 from gui.note_text import REMEDIES
 
 
-def confirm_regroup_losses(parent, controller, losses) -> bool:
-    """THE one "Replace stored results?" confirm, shared by every surface that
-    pre-checks a regroup (Data-tab Update, SLS Update, the sidebar moves, Undo)
-    so the same custody event can never ask differently by entry point. True
-    when there is nothing to ask or the user proceeds; Cancel is the default
-    and the caller applies nothing on it."""
-    if not losses:
+def run_view_or_none(controller, item_id: Optional[str]):
+    """The run's view (`Controller.measurement_view`), the one read of a run's stored
+    values, tags and records outside the controller; None for no run, or one the
+    workspace no longer holds."""
+    if item_id is None or controller.sample_id_of(item_id) is None:
+        return None
+    return controller.measurement_view(item_id)
+
+
+def committed_run_value(controller, item_id: Optional[str], key: str) -> Any:
+    """The committed value of the run field `key`, read through the run's view
+    (`run_view_or_none`); None for no run, an unknown run, or a field its kind does not
+    store."""
+    view = run_view_or_none(controller, item_id)
+    field = None if view is None else view.fields.get(key)
+    return None if field is None else field.value
+
+
+def confirm_sample_ask(parent, controller, ask) -> bool:
+    """THE one confirm before a merge or a move of measurements, shared by every surface
+    that reads its ask first, so the same custody event can never ask differently by entry
+    point. `ask` is the controller's `SampleAsk` (`merge_ask`, `move_ask` or
+    `commit_merge_ask`): it asks when a merge would drop a stored value or carry a
+    hand-entered or picked result over to the kept sample, or a series' solvent blank
+    would switch (a notice before the act), its title naming which, and its
+    body is `Controller.sample_ask_message`. True when there is nothing to ask or the
+    user proceeds; Cancel is the default and the caller applies nothing on it."""
+    if not (ask.losses or ask.blank_switches):
         return True
+    title = ('Merge samples and switch solvent blanks?'
+             if ask.losses and ask.blank_switches
+             else 'Merge samples?' if ask.losses
+             else 'Switch solvent blanks?')
     resp = QtWidgets.QMessageBox.question(
-        parent, 'Replace stored results?',
-        controller.regroup_losses_message(losses),
+        parent, title, controller.sample_ask_message(ask),
+        QtWidgets.QMessageBox.StandardButton.Yes
+        | QtWidgets.QMessageBox.StandardButton.Cancel,
+        QtWidgets.QMessageBox.StandardButton.Cancel)
+    return resp == QtWidgets.QMessageBox.StandardButton.Yes
+
+
+def settle_pending_edits(parent, controller, action: str, update: Callable[[], bool],
+                         discard: Callable[[], bool]) -> bool:
+    """THE one ask before a gesture that changes which sample a measurement belongs to (a
+    load, a move, a merge), shared by every such entry point so each asks alike. A
+    measurement joins and leaves samples by applied values only, so none of these runs while
+    a Data-tab edit is pending (`Controller.is_dirty`): the box says so, `action` naming the
+    gesture ("Loading files"), and offers Update (`update`, the Data tab's Update path, its
+    own merge confirm included), Discard (`discard`, its Discard path) or Cancel.
+
+    True when nothing is pending, or when the chosen path applied; False on Cancel, which is
+    the default and what Escape or closing the box answers, and when the Update's own
+    confirm was cancelled. The caller's gesture then runs, or does nothing."""
+    if not controller.is_dirty():
+        return True
+    mb = QtWidgets.QMessageBox
+    box = mb(mb.Icon.Question, 'Update or discard your edits first?',
+             f'{action} cannot happen while Data-tab edits are pending, because a '
+             'run joins and leaves samples by applied values only.\n\n'
+             '  Update — apply the edits, then continue.\n'
+             '  Discard — drop the edits, then continue.\n'
+             '  Cancel — change nothing; the edits stay pending.',
+             mb.StandardButton.Ok | mb.StandardButton.Discard | mb.StandardButton.Cancel,
+             parent)
+    # Ok, relabelled: an accept-role button, which the platform places first, as the Data
+    # tab places Update first.
+    box.button(mb.StandardButton.Ok).setText('Update')
+    box.setDefaultButton(mb.StandardButton.Cancel)
+    box.setEscapeButton(mb.StandardButton.Cancel)
+    answer = mb.StandardButton(box.exec())
+    if answer == mb.StandardButton.Ok:
+        return bool(update())
+    if answer == mb.StandardButton.Discard:
+        return bool(discard())
+    return False
+
+
+def question_with_details(parent, title: str, text: str, details: str, buttons,
+                          default):
+    """A `QMessageBox.question` that also carries `details` as the box's detailed text
+    (the Show Details… area, selectable and copyable), for a question whose supporting
+    text is too long for the box's own text. Same buttons, default and return value as
+    the static question, except that Escape or closing the box's window answers
+    `default`, where Qt would pick its own escape button (No, for a Yes/No box); built by
+    hand, with the question icon, because the static form takes no detailed text."""
+    box = QtWidgets.QMessageBox(QtWidgets.QMessageBox.Icon.Question, title, text,
+                                buttons, parent)
+    box.setDefaultButton(default)
+    box.setEscapeButton(default)
+    box.setDetailedText(details)
+    return QtWidgets.QMessageBox.StandardButton(box.exec())
+
+
+def confirm_replacing_picks(parent, action: str, picks: Sequence[tuple[str, str]]) -> bool:
+    """THE one ask before a Run replaces values the user picked in Cross-Sample, shared by
+    every Run that writes sample values so the same act asks alike on every tab. `action`
+    is the sentence's subject ("Running Zimm", "Averaging"); `picks` are the
+    (quantity display name, pick label) pairs the Run would replace. One pick is named
+    in a sentence, several as a list. True when there is nothing to ask or the user
+    proceeds; Cancel is the default and the caller runs nothing on it."""
+    if not picks:
+        return True
+    if len(picks) == 1:
+        qty, label = picks[0]
+        title = 'Replace picked value?'
+        text = (f'{action} will replace the {qty} you picked in Cross-Sample ({label}).'
+                '\n\nCancel keeps the pick and runs nothing.\n\nContinue?')
+    else:
+        bullets = '\n'.join(f'  • {qty}: {label}' for qty, label in picks)
+        title = 'Replace picked values?'
+        text = (f'{action} will replace the values you picked in Cross-Sample:\n{bullets}'
+                '\n\nCancel keeps the picks and runs nothing.\n\nContinue?')
+    resp = QtWidgets.QMessageBox.question(
+        parent, title, text,
         QtWidgets.QMessageBox.StandardButton.Yes
         | QtWidgets.QMessageBox.StandardButton.Cancel,
         QtWidgets.QMessageBox.StandardButton.Cancel)
@@ -61,7 +167,7 @@ def confirm_regroup_losses(parent, controller, losses) -> bool:
 # "qRg < 1.3" must take the plain path, not be mis-parsed as an (unclosed) tag and mangled.
 # Keep this list in step with the tags the label strings actually use.
 _HTML_TAG = re.compile(r'</?(?:sub|sup|b|i)>')
-from gui.theme import color, ThemedLabel
+from gui.theme import color, is_dark, ThemedLabel
 
 # Extra horizontal room added to every tab's size hint, in device-independent px.
 # Tunable: bump it if a label still clips on a particular font/DPI.
@@ -86,8 +192,7 @@ def value_unit_row(value_widget: QtWidgets.QWidget,
 # ---------------------------------------------------------------------------
 # The title is a shared string on purpose: the DLS, SLS and trace loaders all render this
 # box, and a user who has seen "Loaded with notes" once should recognise it whichever
-# button they pressed (ui_style_guide §9 — one name per concept). The loader tests assert
-# on it, so a rename is caught rather than diverging per tab.
+# button they pressed: one name per concept, never a per-tab variant.
 PARSE_NOTES_TITLE = 'Loaded with notes'
 
 
@@ -100,7 +205,7 @@ def show_parse_notes(parent: QtWidgets.QWidget,
 
     Lives here rather than in `main_window` because the trace loader (Utilities) does not
     go through `_finish_load` and would otherwise need its own copy -- the two-of-three
-    wiring that leaves the third loader silently opted out (rule 10)."""
+    wiring that leaves the third loader silently opted out."""
     if not notes:
         return
     lines = []
@@ -128,23 +233,71 @@ def show_parse_notes(parent: QtWidgets.QWidget,
 # for every tab, so the same state reads the same whichever tab shows it.
 STALE_HINT = 'Inputs changed since this fit — press Run to refresh.'
 
-# The same mark for a fit kept on screen while Run is off, so it does not ask for Run
-# (ui_style_guide.md § 4, "Unavailable analysis").
+# What a ± from repeats covers and what lies outside it: one sentence on the tooltip of
+# every such ± (`gui/notes_block.py:qualifier_tooltip`, `repeats_hint`).
+REPEATS_PM_HINT = ('It covers what varied between the repeat runs. Anything the runs share, '
+                   'such as one solution\'s concentration or one solvent blank, is outside it.')
+# Where a fit's ± from repeats comes from: the sentence before `REPEATS_PM_HINT` on a fit's
+# rows only (`qualifier_tooltip`'s `through_fit`), since a replicate average's ± is not
+# carried through a fit.
+REPEATS_FIT_PM_HINT = ('From the repeats of each point, carried through the fit '
+                       '(Theory Guide §6.1.2).')
+
+# How wide the default estimator's ± reads on few points: one sentence ending the label
+# tooltip of such a ±, beside an HC3 ± on screen. The width is a table in the guide, never a
+# figure per fit.
+FEW_POINTS_PM_HINT = ('On few points this ± reads wide; the Theory Guide §6.1 '
+                      'says by how much.')
+
+# What the solvent library's ± is: a tolerance, not a standard error, and part of no result's
+# ±, on every surface that shows it. Its parts differ by record (a reference-grade viscosity
+# carries no inter-laboratory allowance), so the sentence names none of them and points at
+# the guide.
+TOLERANCE_PM_HINT = ('This ± is the library\'s tolerance, not a standard error; no result\'s ± '
+                     'includes it (Theory Guide §1.1.2).')
+
+# The same mark for a fit kept on screen while Run is off, so it does not ask for Run:
+# a selection the analysis cannot run turns Run off, and the result on screen stays.
 STALE_UNRUNNABLE = 'Inputs changed since this fit.'
+
+# On a shown fit when the ticked measurements change, before the next Run refits them.
+SELECTION_CHANGED_HINT = 'Selection changed — press Run to refresh.'
+
+# Beside an Update button while an edit is not yet applied (the Data and Settings tabs).
+PENDING_UPDATE = '● changes pending — press Update'
+
+
+def put_line_first(label: QtWidgets.QLabel, line: str) -> None:
+    """Show `line` above what `label` already says, every line there kept: a Run
+    landing's disclosure above the Run gate's reasons or an out-of-date mark, on the
+    view the Run was for or another one."""
+    if line:
+        label.setText('\n'.join(t for t in (line, label.text()) if t))
+
+
+def mark_stale(label: QtWidgets.QLabel, stale: bool) -> None:
+    """Add or remove the out-of-date mark (`STALE_HINT`) as a line of its own on `label`,
+    last, every other line there kept: a method's own line, a Run landing's disclosure put
+    above the mark (`put_line_first`) or Export's. So the mark comes off when the inputs
+    return to the fit's, whatever else the status line says."""
+    lines = [line for line in label.text().split('\n') if line and line != STALE_HINT]
+    if stale:
+        lines.append(STALE_HINT)
+    label.setText('\n'.join(lines))
 
 
 # ---------------------------------------------------------------------------
-# Empty-state call-to-action (style guide §8, R8.1)
+# Empty-state call-to-action (an empty tab is onboarding)
 # ---------------------------------------------------------------------------
 # The first-launch workspace CTA: it names the two sidebar Load buttons a newcomer must
 # find. Reused across the data-scoped tabs' content areas so an empty workspace onboards
-# instead of showing full chrome over blank tables/plots (findings 4.1, 4.2).
+# instead of showing full chrome over blank tables/plots.
 LOAD_CTA = '← Load data to begin'
 
 
 class EmptyState(QtWidgets.QWidget):
     """A centred, theme-aware call-to-action shown in a tab's content area (or any empty
-    panel) when there is nothing to show yet (style guide §8, R8.1).
+    panel) when there is nothing to show yet: an empty tab is onboarding.
 
     Physics-free presentation only. One shared class, reused with tab-appropriate wording;
     the workspace first-launch CTA is :data:`LOAD_CTA`. The message follows the theme (via
@@ -376,8 +529,8 @@ def sidebar_measurement_order(controller) -> dict:
 
     Two tabs need it for different jobs and must agree: the Summary table orders its
     rows by it (they were sorted as TEXT, which put 100 deg before 50 deg) and the Data
-    tab numbers a fanned-out label by it, so a file exported from one matches the row
-    read in the other.
+    tab numbers a label typed over several runs by it, so a file exported from one
+    matches the row read in the other.
     """
     order: dict = {}
     for sample in controller.samples():
@@ -416,7 +569,7 @@ class RichTextHeaderView(QtWidgets.QHeaderView):
 
         QHeaderView measures this hint by handing the section's DisplayRole string to
         the style as PLAIN text, so a label of 'ρ = R<sub>g</sub>/R<sub>h</sub>
-        (± statistical)' asks for the width of the tags it never draws — roughly twice
+        (± (fit, 5 points))' asks for the width of the tags it never draws — roughly twice
         what it paints. Every column sized to its contents then demands far more room
         than the table has, which is what the header row cost the tables using this
         view. Measured here with the same QTextDocument `paintSection` draws with.
@@ -527,6 +680,152 @@ def marker_swatch(color_hex: Optional[str], marker: Optional[str],
             [QtCore.QPointF(cx + x * r, cy + y * r) for x, y in poly]))
     painter.end()
     return QtGui.QIcon(pm)
+
+
+# ---------------------------------------------------------------------------
+# Origin marks: where a stored value came from, as a shape
+# ---------------------------------------------------------------------------
+# The provenance-dot pattern generalised: one mark per origin, all in the one `lib_primary`
+# hue and told apart by SHAPE (never by colour alone), the library's estimated list alone
+# in `lib_estimate` and with a shape of its own too. A value the user typed has no mark.
+
+#: Each origin a stored value's tag can carry (`core.sample.ORIGINS`, and the mean count
+#: rate's `core.sample.COUNT_RATE_ORIGINS`) -> the mark a cell showing the value carries,
+#: None for a value the user typed. A value the solvent library supplies takes
+#: 'library_estimate' in place of 'library' when the solvent is on the library's estimated
+#: list, which the cell decides from the solvent (the tag does not say).
+MARK_FOR_ORIGIN: Mapping[str, Optional[str]] = MappingProxyType({
+    'file': 'file', 'vendor': 'file',
+    'library': 'library',
+    'picked': 'picked',
+    'generator': 'generator',
+    'derived': 'derived', 'trace:mean': 'derived', 'trace:sigma_clipped': 'derived',
+    'replicate': 'replicate', 'replicate:mean': 'replicate',
+    'user': None,
+})
+
+#: Each mark -> the one fixed sentence saying where the value came from, the first line of
+#: every mark tooltip. 'held' is an overlay state, not an origin: an empty field for which
+#: a loaded file offers a value. A literal dict, so the help inventory reads its sentences.
+MARK_SENTENCE = {
+    'file': 'Read from the instrument file.',
+    'library': "Supplied by the solvent library's measured properties.",
+    'library_estimate': "Supplied by the solvent library's estimated properties, from "
+                        "weaker data.",
+    'picked': 'A value a loaded file stated, which you adopted with From….',
+    'generator': 'Written by the Synthetic Generator with the data it drew.',
+    'derived': 'Computed by the program from other data: a linked trace or other runs.',
+    'replicate': 'Carried by a replicate average from the runs it averages.',
+    'held': 'Empty, while a loaded file or a linked trace offers a value for it.',
+}
+
+#: Each mark -> the word the legend shows beside it.
+MARK_WORD = {
+    'file': 'file', 'library': 'library', 'library_estimate': 'library, estimated',
+    'picked': 'picked', 'generator': 'generator', 'derived': 'computed',
+    'replicate': 'replicate average', 'held': 'held',
+}
+
+#: The side of a mark's pixmap, in device-independent px.
+MARK_SIZE = 12
+
+#: The most offers a mark tooltip lists before it counts the rest, so a tooltip composed
+#: at run time stays bounded however many files offer a value.
+MARK_TOOLTIP_OFFERS = 3
+
+# Every mark drawn so far, by (mark, dark theme?): a theme switch draws the other set.
+_MARK_ICONS: Dict[Tuple[str, bool], QtGui.QIcon] = {}
+
+
+def _draw_mark(painter: QtGui.QPainter, mark: str, hue: QtGui.QColor) -> None:
+    """Paint `mark` in `hue` on a `MARK_SIZE` square."""
+    s = float(MARK_SIZE)
+    c = s / 2.0
+    r = s / 2.0 - 1.5
+
+    def poly(points):
+        return QtGui.QPolygonF([QtCore.QPointF(c + x * r, c + y * r) for x, y in points])
+
+    diamond = ((0, -1), (1, 0), (0, 1), (-1, 0))
+    solid = QtGui.QBrush(hue)
+    outline = QtGui.QPen(hue, 1.6)
+    disc = QtCore.QRectF(c - r, c - r, 2 * r, 2 * r)
+    if mark in ('library', 'file', 'picked', 'derived'):
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(solid)
+        if mark == 'library':
+            painter.drawEllipse(disc)
+        elif mark == 'file':
+            painter.drawRect(QtCore.QRectF(c - 0.8 * r, c - 0.8 * r, 1.6 * r, 1.6 * r))
+        elif mark == 'picked':
+            painter.drawPolygon(poly(diamond))
+        else:
+            painter.drawPolygon(poly(((0, -1), (1, 0.8), (-1, 0.8))))
+        return
+    painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+    painter.setPen(outline)
+    if mark == 'library_estimate':
+        painter.drawEllipse(disc)
+        painter.setBrush(solid)
+        painter.drawChord(disc, 90 * 16, 180 * 16)        # the left half filled
+    elif mark == 'replicate':
+        painter.drawEllipse(disc)
+    elif mark == 'held':
+        painter.drawPolygon(poly(diamond))
+    elif mark == 'generator':
+        for degrees in (0.0, 60.0, 120.0):                # three strokes, six points
+            dx, dy = r * math.cos(math.radians(degrees)), r * math.sin(math.radians(degrees))
+            painter.drawLine(QtCore.QPointF(c - dx, c - dy), QtCore.QPointF(c + dx, c + dy))
+    else:
+        raise KeyError(f'No mark {mark!r}; the marks are {sorted(MARK_SENTENCE)}.')
+
+
+def mark_icon(widget: Optional[QtWidgets.QWidget], mark: str) -> QtGui.QIcon:
+    """The icon of `mark` (a `MARK_SENTENCE` key) in the current theme's colour: the
+    library's estimated list in `lib_estimate`, every other mark in `lib_primary`. Drawn
+    once per theme; a caller re-reads it after a theme switch. KeyError for no such mark."""
+    if mark not in MARK_SENTENCE:
+        raise KeyError(f'No mark {mark!r}; the marks are {sorted(MARK_SENTENCE)}.')
+    key = (mark, is_dark(widget))
+    icon = _MARK_ICONS.get(key)
+    if icon is None:
+        pm = QtGui.QPixmap(MARK_SIZE, MARK_SIZE)
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
+        painter = QtGui.QPainter(pm)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        _draw_mark(painter, mark,
+                   color(widget, 'lib_estimate' if mark == 'library_estimate'
+                         else 'lib_primary'))
+        painter.end()
+        icon = _MARK_ICONS[key] = QtGui.QIcon(pm)
+    return icon
+
+
+def mark_tooltip(mark: Optional[str], condition_text: str = '',
+                 offers_lines: Sequence[str] = ()) -> str:
+    """A mark's tooltip: its sentence (`MARK_SENTENCE`; none for an unmarked value), then
+    `condition_text` on a line of its own when given (what the value's tag says it was
+    stated or evaluated for), then at most `MARK_TOOLTIP_OFFERS` offers one per line and a
+    count of the rest, so a tooltip composed at run time is bounded by construction."""
+    lines = [MARK_SENTENCE[mark]] if mark else []
+    if condition_text:
+        lines.append(condition_text)
+    offers = list(offers_lines)
+    lines += [f'• {line}' for line in offers[:MARK_TOOLTIP_OFFERS]]
+    if len(offers) > MARK_TOOLTIP_OFFERS:
+        lines.append(f'…and {len(offers) - MARK_TOOLTIP_OFFERS} more.')
+    return '\n'.join(lines)
+
+
+def mark_legend_entry(mark: str) -> Tuple[QtWidgets.QLabel, QtWidgets.QLabel]:
+    """A legend's (icon, word) pair for `mark`, each carrying the mark's sentence as its
+    tooltip; the icon's pixmap is the caller's to set (`mark_icon`), in the theme shown."""
+    icon = QtWidgets.QLabel()
+    icon.setFixedSize(MARK_SIZE, MARK_SIZE)
+    icon.setToolTip(MARK_SENTENCE[mark])
+    word = ThemedLabel(MARK_WORD[mark], size=11)
+    word.setToolTip(MARK_SENTENCE[mark])
+    return icon, word
 
 
 class SelectionModel(QtCore.QObject):
@@ -665,7 +964,7 @@ class GroupTickBar(QtWidgets.QWidget):
             row.addWidget(QtWidgets.QLabel(f'Tick all at {noun}:'))
             combo = QtWidgets.QComboBox()
             combo.setToolTip(
-                f'Tick every eligible measurement sharing the chosen {noun}.')
+                f'Tick every eligible run sharing the chosen {noun}.')
             # Grow to its content but don't hog the row — keep the Tick button visible
             # in the narrow control column.
             combo.setSizeAdjustPolicy(
@@ -674,7 +973,7 @@ class GroupTickBar(QtWidgets.QWidget):
             row.addWidget(combo)
             btn = QtWidgets.QPushButton('Tick')
             btn.setToolTip(
-                f'Add every eligible measurement at the selected {noun} to the '
+                f'Add every eligible run at the selected {noun} to the '
                 'ticked set.')
             btn.clicked.connect(lambda _checked=False, k=key: self._emit(k))
             self._buttons[key] = btn
@@ -734,7 +1033,7 @@ class MeasurementPicker(QtWidgets.QWidget):
                  label_fn: Callable[[object], str],
                  header_fn: Callable[[object], str],
                  tooltip_fn: Optional[Callable[[object], str]] = None,
-                 title: str = 'Measurements to Plot',
+                 title: str = 'Runs to Plot',
                  help_text: str = '', help_bullets: Optional[Sequence[str]] = None,
                  single: bool = False,
                  group_fields: Sequence[tuple] = (),
@@ -839,8 +1138,7 @@ class MeasurementPicker(QtWidgets.QWidget):
 
     def _group_value(self, iid: str, key: str):
         """The committed value of ``key`` for a leaf (what the plot uses), or None."""
-        lm = self._controller.workspace.measurements.get(iid)
-        return lm.committed_params.get(key) if lm is not None else None
+        return committed_run_value(self._controller, iid, key)
 
     def _on_group_tick(self, key: str, value) -> None:
         """Tick every listed leaf whose committed ``key`` matches ``value`` (float-safe),
@@ -1015,11 +1313,9 @@ class SampleSelector(QtWidgets.QWidget):
 # Static, so the help inventory can resolve them (a count spliced into the sentence
 # would make the tooltip invisible to that scan for no reader benefit).
 _SOURCE_PICKER_TOOLTIP = (
-    'Fill this value from one of the available sources. Nothing is written until '
-    'you choose, and a value you typed is replaced only because you asked.')
+    'Fills this field from a list of the values a loaded file or a linked trace offers.')
 _SOURCE_PICKER_EMPTY_TOOLTIP = (
-    'Nothing else offers a value for this input, so there is nothing to choose '
-    'between. Type a value instead.')
+    'Nothing else offers a value for this input. Type a value instead.')
 
 
 class SourcePicker(QtWidgets.QWidget):
@@ -1074,6 +1370,10 @@ class SourcePicker(QtWidgets.QWidget):
         self.button.setToolTip(
             _SOURCE_PICKER_TOOLTIP if self._offers
             else _SOURCE_PICKER_EMPTY_TOOLTIP)
+
+    def offered_sources(self) -> Tuple[str, ...]:
+        """The `source` of every offer the picker lists, in its order."""
+        return tuple(o['source'] for o in self._offers)
 
     def _entries(self):
         return ['{0} — {1}'.format(self._format(o['value']), o['label'])

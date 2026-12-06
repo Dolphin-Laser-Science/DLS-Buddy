@@ -31,20 +31,20 @@ No baseline and no beta are needed at load: the data form is already g2-1.
 GROUND TRUTH
 ------------
   Angle 90 deg, beta 0.9, 532 nm,
-  n = 1.33, T = 298.15 K,
-  eta = 0.00089 Pa s, seed 4517 for every cell.
+  n = 1.334808725376959, T = 298.15 K,
+  eta = 0.0008906062568464974 Pa s, seed 4517 for every cell.
 
-  Gamma of the 50 nm reference at this geometry: 2421.7 s^-1.
+  Gamma of the 50 nm reference at this geometry: 2437.6 s^-1.
   "decay" below is whole-axis Gamma_slow * (lag span) -- keyed on the SLOW mode,
   never Gamma_bar, so the polydispersity of cell 6 cannot move it.
 
   file                                                      rh_eff      pdi    eps/b    noise       decay
   1 - undecayed, decay 2.5 (the real corpus minimum).csv      49.460   0.0219    0e+00    0.005         2.5
-  2 - decayed, full window.csv                                49.460   0.0219    0e+00    0.005        2422
-  3 - decayed, one percent baseline offset.csv                49.460   0.0219    1e-02    0.001        2422
-  4 - decayed, high noise tail.csv                            49.460   0.0219    0e+00    0.020        2422
-  5 - decayed, multi-tau staircase.csv                        49.460   0.0219    0e+00    0.005        1905
-  6 - decayed, PDI above two.csv                              65.067   2.1916    0e+00    0.005       60.54
+  2 - decayed, full window.csv                                49.460   0.0219    0e+00    0.005        2438
+  3 - decayed, one percent baseline offset.csv                49.460   0.0219    1e-02    0.001        2438
+  4 - decayed, high noise tail.csv                            49.460   0.0219    0e+00    0.020        2438
+  5 - decayed, multi-tau staircase.csv                        49.460   0.0219    0e+00    0.005        1917
+  6 - decayed, PDI above two.csv                              65.067   2.1916    0e+00    0.005       60.94
 
   rh_eff is `SyntheticCorrelogramResult.rh_eff_nm`, the intensity-weighted radius
   an ideal cumulant analysis should return -- the denominator of the grid's

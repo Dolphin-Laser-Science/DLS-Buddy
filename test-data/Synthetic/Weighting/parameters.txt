@@ -21,8 +21,8 @@ practice: at these sizes one 150 nm particle outshines (150/30)^6 = 15625 of the
 GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
 -----------------------------------------------------------
   Solvent                 : water
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C (298.15 K)
   Wavelength              : 532 nm
 

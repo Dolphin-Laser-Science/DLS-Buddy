@@ -38,15 +38,20 @@ from analysis.trace_analysis import (FALSE_ALARM_PROBABILITY_DEFAULT,
                                      HAMPEL_WINDOW_MIN_PTS, OUTLIER_K_DEFAULT,
                                      PSD_WINDOWS)
 from app import synthetic
-from app.controller import (TRACE_DIAGNOSTIC_PLOT_VIEWS,
-                            TRACE_DIAGNOSTIC_VIEWS)
+from app.controller_exports import TRACE_DIAGNOSTIC_PLOT_VIEWS, TRACE_DIAGNOSTIC_VIEWS
+from app.controller_traces import TRACE_HAMPEL_CAP_DEFAULT
 from app.loading import detect_trace, load_trace_files
 from core import units as U
+from core.data_models import KCPS_TO_CPS, MG_PER_ML_TO_G_PER_ML
+from core.formatting import NOT_EVALUATED, format_value_display
 from core.naming import sample_display_name
+from core.sample import library_tier
+from gui.data_module import _EXTRAPOLATED_MARK, _REFUSED_CELL_TEXT
 from gui.plot_controls import (
     LazyCanvas, make_split_panels, make_canvas_expanding, make_vertical_plot_stack,
     set_plot_export_name, themed_navtoolbar,
 )
+from gui.field_labels import humanize_field_names
 from gui.export_helper import (
     EXPORT_STATUS_MS, export_start_dir, export_to_csv, open_start_dir, remember_open_dir,
     sample_suggested_name, trace_suggested_name)
@@ -93,6 +98,13 @@ class _HampelWindowSpinBox(QtWidgets.QSpinBox):
             super().stepBy(steps)
 
 
+def _odd_width_at_or_above_floor(value: int) -> int:
+    """The nearest width at or above `value` the engine accepts for a window or its cap:
+    odd, and at or above `HAMPEL_WINDOW_MIN_PTS`."""
+    snapped = max(HAMPEL_WINDOW_MIN_PTS, value)
+    return snapped + 1 if snapped % 2 == 0 else snapped
+
+
 _OUTLIER_COLOR = '#D55E00'   # Okabe-Ito vermilion, for the GUI-owned flag overlay
 # The windowed layer's band and impulse markers. A SECOND frozen literal for the
 # same reason as the one above, and it must stay distinguishable from it: both
@@ -100,17 +112,18 @@ _OUTLIER_COLOR = '#D55E00'   # Okabe-Ito vermilion, for the GUI-owned flag overl
 # colour as well as by marker (o vs x) -- Okabe-Ito bluish green against
 # vermilion, a pairing that survives the common colour-vision deficiencies.
 _HAMPEL_COLOR = '#009E73'
-# Trace-overlay colours come LIVE from plotting.plots.cycle() at each redraw
-# (spec engineering-04): the old frozen Okabe-Ito literal here never followed
-# a Settings palette swap, which is exactly the staleness cycle() exists to
-# prevent.
+# Trace-overlay colours come LIVE from plotting.plots.cycle() at each redraw, so
+# they follow a Settings palette swap, which a frozen literal here would not.
 
 # Default seeds for the intensity-trace controls. These used to live in Settings;
 # they are now plain in-tab fields seeded each launch
 # from these fixed code constants (not persisted).
 _DEFAULT_OUTLIER_K = OUTLIER_K_DEFAULT   # seeded from the engine, never restated
+_ADF_P_BOUND = 0.001   # the statistics line prints a smaller ADF p-value as a bound
+_RUNAVG_WINDOW_TIP = 'Auto (0) takes about n/20 points.'   # the label's and the box's
 _DEFAULT_RUNAVG_WINDOW = 0     # 0 → auto (≈ n/20 points)
 _DEFAULT_HAMPEL_WINDOW = 0     # 0 → auto (resolved from the trace length)
+_DEFAULT_HAMPEL_CAP = TRACE_HAMPEL_CAP_DEFAULT   # the engine's, never restated
 # Percent, for a spinbox a user reads in percent; the engine takes a fraction.
 _DEFAULT_FALSE_ALARM_PERCENT = 100.0 * FALSE_ALARM_PROBABILITY_DEFAULT
 
@@ -149,8 +162,15 @@ _HEAVY_TRACE_POINTS = 20_000
 # through this simple list.
 _SYNTH_CONDITIONS = [
     ('wavelength_nm', 'Wavelength (nm)', '532'),
-    ('solvent_refractive_index', 'n (solvent)', '1.33'),
+    ('solvent_refractive_index', 'n (solvent)', None),   # None: the controller's default
 ]
+# The way back to typed n and viscosity, said wherever the library's are shown grayed.
+_SYNTH_OWN_VALUES = ('To type your own values here, change the solvent after the “/” in '
+                     'Add to workspace as sample to one the library does not carry, such '
+                     'as “water, 5 mM NaCl”.')
+# n and viscosity while they are the user's.
+_SYNTH_TYPED_TIP = ('Your value, used as typed: the solvent named after the “/” is not one '
+                    'the library carries.')
 # Noise level default is the committed Synthetic-Clean corpus's floor (corr_noise /
 # sls_noise = 0.005), never 0.0 — an exact set gives ~1e-15 relative SEs, printing a ± too long to show.
 _SYNTH_DLS = [
@@ -190,7 +210,7 @@ _SYNTH_MULTITAU = [
 _SYNTH_TRACE = [
     ('duration_s', 'Duration (s)', '120'),
     ('dt_s', 'Δt (s)', '0.1'),
-    ('mean_kHz', 'Mean count rate (kHz)', '300'),
+    ('mean_kHz', 'Mean count rate (kcps)', '300'),
     ('trace_cv', 'CV (fractional)', '0.03'),
     ('drift', 'Drift (fraction over run)', '0.0'),
     ('spikes', 'Dust spikes', '0'),
@@ -312,8 +332,8 @@ class UtilitiesModule(QtWidgets.QWidget):
                 s.solvent_reference_item_id or s.extra_solvent_reference_item_ids),
             label_fn=sample_display_name, title='Sample',
             help_text='Choose which sample to plot I·sin θ for.',
-            help_bullets=['Only samples with a c = 0 (solvent-reference) curve appear.',
-                          'I·sin θ uses the c = 0 (solvent-reference) curves.'])
+            help_bullets=['Only samples with a c = 0 (solvent-reference) run appear.',
+                          'More: Manual §11.2.'])
         self.isin_selector.sampleChanged.connect(self._on_isin_sample)
         v.addWidget(self.isin_selector)
 
@@ -359,14 +379,11 @@ class UtilitiesModule(QtWidgets.QWidget):
             'Tick traces to overlay them; the <b>focused</b> one (highlighted if '
             'ticked, else the first ticked) drives the stats line, the diagnostic '
             'sub-plot and every <b>Export …</b> button.',
-            '<b>Scale</b>: <b>Absolute</b> or <b>Relative (baseline-normalized)</b>.',
             'Overlays: <b>Outliers</b> judges each point against the whole trace, '
-            '<b>Windowed Hampel</b> against a moving window, both with one <b>k</b>; '
-            '<b>Running average</b> draws a sliding mean.',
-            'Widen the <b>Hampel window</b> to catch longer events; narrow it to '
-            'follow a faster-moving baseline.',
-            '<b>Diagnostic</b> picks the sub-plot and <b>Export diagnostic…</b> '
-            'writes its numbers; reading each view: User-Manual §11.1.5.',
+            '<b>Windowed Hampel</b> against a moving window.',
+            'Widen the <b>Hampel window</b> for longer events, narrow it for a '
+            'faster-moving baseline.',
+            'Reading each <b>Diagnostic</b> view: Manual §11.1.5.',
         ]))
         # A multi-select checklist (Select all/none), matching the DLS correlogram
         # tab's measurement selector: tick several traces to
@@ -413,18 +430,17 @@ class UtilitiesModule(QtWidgets.QWidget):
 
         # overlay toggles (GUI-owned flags, never baked into the figure data)
         # 'k' tooltip: k multiplies the trace's OWN robust sigma, not the Poisson one.
-        _k_help = ('k — the band multiplier shared by both outlier overlays: a point '
+        _k_help = ('The band multiplier shared by both outlier overlays: a point '
                    'is flagged outside median ± k·σ, σ being the trace’s own robust '
-                   'scatter (1.4826·MAD). It finds single samples that stand out; '
-                   'whether the whole trace is noisier than photon statistics allow '
+                   'scatter. It finds single samples that stand out. '
+                   'Whether the whole trace is noisier than photon statistics allow '
                    'is the Fano factor’s question, in the summary line '
-                   '(Theory-and-Equations-Guide §2.1.1 and §2.1.3).')
+                   '(Theory Guide §2.1.1–2.1.3).')
         _window_help = (
             'Width of the moving window in points (auto: sized from the trace '
-            'length); events up to about half the window can be flagged, longer ones '
-            'are tracked as baseline and show as a step in the rolling curve. A '
-            'wider window flags less spuriously and leaves a wider gap not judged '
-            'at each end (Theory-and-Equations-Guide §2.1.2).')
+            'length). Events up to about half the window can be flagged, and longer '
+            'ones are tracked as baseline and show as a step in the rolling curve '
+            '(Theory Guide §2.1.2).')
         # Two rows: the shared-k robust bands first, the unrelated smoother second.
         # Both rows would otherwise carry a control labelled 'window (pts)' meaning
         # two different things.
@@ -445,9 +461,8 @@ class UtilitiesModule(QtWidgets.QWidget):
         self.ov_whampel = QtWidgets.QCheckBox('Windowed Hampel')
         self.ov_whampel.setToolTip(
             'Rolling median with its ±k·σ band, plus markers on the points that '
-            'leave it. A gap in the band is a stretch not judged: no full window '
-            'fits there, or over half the window shares one value; the summary line '
-            'reports how much (Theory-and-Equations-Guide §2.1.2).')
+            'leave it (Theory Guide §2.1.2). A gap in the band is a stretch not '
+            'judged (Manual §11.1.3).')
         self.ov_whampel.toggled.connect(self._update_trace)
         orow.addWidget(self.ov_whampel)
         hw_lbl = QtWidgets.QLabel('Hampel window (pts):')
@@ -467,8 +482,33 @@ class UtilitiesModule(QtWidgets.QWidget):
         self.hampel_window.setValue(_DEFAULT_HAMPEL_WINDOW)
         self.hampel_window.setToolTip(_window_help)
         self.hampel_window.valueChanged.connect(self._snap_hampel_window)
+        self.hampel_window.valueChanged.connect(self._sync_hampel_cap_enabled)
         self.hampel_window.valueChanged.connect(self._update_trace)
         orow.addWidget(self.hampel_window)
+        # The cap on the auto window: a default the user owns, not a sourced value,
+        # so it ships as a control and its help says it is unsourced. Live only while
+        # the window is auto, since a control exists only where it does something.
+        _cap_help = (
+            'The auto window is kept between the floor and this cap (Manual '
+            '§11.1.3). The default is an empirical choice, not a value from a source '
+            '(Theory Guide §2.1.2).')
+        cap_lbl = QtWidgets.QLabel('Window cap (pts):')
+        cap_lbl.setToolTip(_cap_help)
+        orow.addWidget(cap_lbl)
+        self.hampel_cap = QtWidgets.QSpinBox()
+        # The floor up, as the window's own range; even typed values are rounded up
+        # ON COMMIT by _snap_hampel_cap, with keyboard tracking off for the reason the
+        # window spinbox gives above.
+        self.hampel_cap.setRange(HAMPEL_WINDOW_MIN_PTS, 100_001)
+        self.hampel_cap.setKeyboardTracking(False)
+        self.hampel_cap.setSingleStep(2)                   # stays odd on the arrows
+        self.hampel_cap.setValue(_DEFAULT_HAMPEL_CAP)
+        self.hampel_cap.setToolTip(_cap_help)
+        self.hampel_cap.valueChanged.connect(self._snap_hampel_cap)
+        self.hampel_cap.valueChanged.connect(self._update_trace)
+        orow.addWidget(self.hampel_cap)
+        self._hampel_cap_label = cap_lbl
+        self._sync_hampel_cap_enabled()
         orow.addStretch(1)
         right.addLayout(orow)
 
@@ -479,14 +519,13 @@ class UtilitiesModule(QtWidgets.QWidget):
         # User-adjustable running-average window. The
         # sliding window spans this many points; 0 = auto (≈ n/20).
         win_lbl = QtWidgets.QLabel('window (pts):')
-        win_lbl.setToolTip('Number of points in the sliding window; 0 = auto (≈ n/20).')
+        win_lbl.setToolTip(_RUNAVG_WINDOW_TIP)
         orow.addWidget(win_lbl)
         self.runavg_window = QtWidgets.QSpinBox()
         self.runavg_window.setRange(0, 1_000_000)
         self.runavg_window.setSpecialValueText('auto')     # shown when value == 0
         self.runavg_window.setValue(_DEFAULT_RUNAVG_WINDOW)
-        self.runavg_window.setToolTip(
-            'Number of points in the sliding window; 0 = auto (≈ n/20).')
+        self.runavg_window.setToolTip(_RUNAVG_WINDOW_TIP)
         self.runavg_window.valueChanged.connect(self._update_trace)
         orow.addWidget(self.runavg_window)
         orow.addStretch(1)
@@ -541,11 +580,11 @@ class UtilitiesModule(QtWidgets.QWidget):
         for key in _DIAG_PLOT_VIEWS:
             self.diag_combo.addItem(_DIAG_VIEW_LABELS[key], key)
         self.diag_combo.setToolTip(
-            'Secondary diagnostic plotted below the trace. The histogram and '
+            'The histogram and '
             'block variance describe the trace’s amplitudes; the Allan deviation '
             'says how long it can usefully be averaged; the spectrum and '
             'periodogram look for periodic contamination '
-            '(Theory-and-Equations-Guide §2.1).')
+            '(Theory Guide §2.1).')
         # Switching the sub-plot type reuses the cached diagnostics (or backgrounds
         # them for a long trace) rather than recomputing on the UI thread.
         self.diag_combo.currentIndexChanged.connect(self._on_diag_view_changed)
@@ -558,7 +597,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         prow = QtWidgets.QHBoxLayout(self.psd_params)
         prow.setContentsMargins(0, 0, 0, 0)
         _seg_help = (
-            'Points per averaged segment. Longer segments resolve finer frequency '
+            'Longer segments resolve finer frequency '
             'detail but leave fewer of them to average, so the curve gets noisier; '
             '0 = auto (a power of two near an eighth of the trace). No value is '
             'prescribed — the trade is yours to make.')
@@ -579,10 +618,8 @@ class UtilitiesModule(QtWidgets.QWidget):
         prow.addWidget(self.psd_nperseg)
         win_lbl = QtWidgets.QLabel('window:')
         _win_help = (
-            'Data window applied to each segment before transforming. Hann is the '
-            'modern default; W1 (1 − t²) and W2 (1 − |t|) are the two classical '
-            'Welch windows, whose degrees-of-freedom figures the confidence band '
-            'uses directly (Theory-and-Equations-Guide §2.1.6).')
+            'Data window applied to each segment before transforming (Theory Guide '
+            '§2.1.6; Manual §11.1.5).')
         win_lbl.setToolTip(_win_help)
         prow.addWidget(win_lbl)
         self.psd_window = QtWidgets.QComboBox()
@@ -599,8 +636,8 @@ class UtilitiesModule(QtWidgets.QWidget):
         _fap_help = (
             'False-alarm probability the significance line is drawn for: the chance '
             'that pure noise would produce a peak that tall somewhere in the '
-            'spectrum. Lower means a stricter line. No level is prescribed; 1% is '
-            'the usual convention (Theory-and-Equations-Guide §2.1.8).')
+            'spectrum (Theory Guide §2.1.8). Lower means a stricter line. No level is '
+            'prescribed (Manual §11.1.5).')
         fap_lbl = QtWidgets.QLabel('false alarm (%):')
         fap_lbl.setToolTip(_fap_help)
         frow.addWidget(fap_lbl)
@@ -620,8 +657,8 @@ class UtilitiesModule(QtWidgets.QWidget):
         # one click from the diagnostic (the sixth-block export ruling).
         self.diag_export_button = QtWidgets.QPushButton('Export diagnostic…')
         self.diag_export_button.setToolTip(
-            'Export the selected diagnostic’s own data — the numbers behind the '
-            'sub-plot, with its parameters and caveats in the header.')
+            'The numbers behind the sub-plot, with its parameters and caveats in the '
+            'header.')
         self.diag_export_button.clicked.connect(self._export_focused_diagnostic)
         drow.addWidget(self.diag_export_button)
         blay.addLayout(drow)
@@ -665,12 +702,25 @@ class UtilitiesModule(QtWidgets.QWidget):
         `_HampelWindowSpinBox.stepBy`, which owns the auto/floor boundary."""
         if value == 0:
             return
-        snapped = max(HAMPEL_WINDOW_MIN_PTS, value)
-        if snapped % 2 == 0:
-            snapped += 1
+        snapped = _odd_width_at_or_above_floor(value)
         if snapped != value:
             with QtCore.QSignalBlocker(self.hampel_window):
                 self.hampel_window.setValue(snapped)
+
+    def _snap_hampel_cap(self, value: int) -> None:
+        """Round a committed cap onto the widths the engine accepts, as
+        `_snap_hampel_window` rounds the window: odd, at or above the floor."""
+        snapped = _odd_width_at_or_above_floor(value)
+        if snapped != value:
+            with QtCore.QSignalBlocker(self.hampel_cap):
+                self.hampel_cap.setValue(snapped)
+
+    def _sync_hampel_cap_enabled(self, *_args) -> None:
+        """The cap bounds only a window the engine resolves, so it is live only while
+        the window reads auto; a set window leaves it greyed with its value kept."""
+        auto = self.hampel_window.value() == 0
+        self.hampel_cap.setEnabled(auto)
+        self._hampel_cap_label.setEnabled(auto)
 
     def _show_export_status(self, status: Optional[str]) -> None:
         """Report an export's outcome on the window's status bar, where the sidebar's
@@ -693,14 +743,14 @@ class UtilitiesModule(QtWidgets.QWidget):
         tid = self._current_trace_id()
         if tid is None:
             return
-        k, wp = self._windowed_params()
+        k, wp, cap = self._windowed_params()
         name = trace_suggested_name(self.controller, tid)
         stem, _, ext = name.rpartition('.')
         self._show_export_status(export_to_csv(
             self, self.controller,
             f'{stem or name}_decomposition{("." + ext) if stem else ""}',
             lambda p: self.controller.export_trace_windowed_hampel(
-                tid, p, k=k, window_pts=wp)))
+                tid, p, k=k, window_pts=wp, max_window_pts=cap)))
 
     def _suggested_diag_name(self, tid: str, view: str) -> str:
         """The trace's export name with the view spliced in before the extension."""
@@ -875,7 +925,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         relative_ok = relative_requested and all(s.baseline_cps for _, _, s in shown)
         eff_mode = 'relative' if relative_ok else 'absolute'
 
-        cyc = _plot_cycle()                      # live palette cycle (spec 04)
+        cyc = _plot_cycle()                      # live palette cycle
         for idx, (tid, trace, stats) in enumerate(shown):
             if single:
                 plot_intensity_trace(trace, mode=eff_mode,
@@ -981,7 +1031,7 @@ class UtilitiesModule(QtWidgets.QWidget):
                 self.trace_ax.plot(
                     t, centre, '-', color=_HAMPEL_COLOR, lw=1.2,
                     label=f'rolling median, {wh.window_pts}-pt window '
-                          f'(K = {wh.window_half_width_k})')
+                          f'(half-window {wh.window_half_width_k} pts)')
                 self.trace_ax.fill_between(t, centre - half_band, centre + half_band,
                                            color=_HAMPEL_COLOR, alpha=0.15)
                 self.trace_ax.plot(t[mask], disp(cr[mask]), 'x',
@@ -1042,10 +1092,13 @@ class UtilitiesModule(QtWidgets.QWidget):
         return self._diag_cache[key]
 
     def _windowed_params(self):
-        """(k, window_pts) as the controls currently request them; 0 → None (auto),
-        which lets the engine resolve the width from the trace length."""
+        """(k, window_pts, max_window_pts) as the controls currently request them. A
+        window of 0 → None (auto), which lets the engine resolve the width from the
+        trace length under the cap; a set window reads no cap, so the cap is None then
+        and moving the greyed control leaves the memo fresh."""
         w = int(self.hampel_window.value())
-        return float(self.outlier_k.value()), (w if w else None)
+        cap = None if w else int(self.hampel_cap.value())
+        return float(self.outlier_k.value()), (w if w else None), cap
 
     def _windowed_ready(self, tid: str) -> bool:
         """True when the memo already holds a decomposition for the CURRENT knobs
@@ -1055,21 +1108,21 @@ class UtilitiesModule(QtWidgets.QWidget):
         if not self.ov_whampel.isChecked():
             return True
         entry = self._diag_cache.get((tid, 'wh'))
-        return entry is not None and entry[:2] == self._windowed_params()
+        return entry is not None and entry[:3] == self._windowed_params()
 
     def _focus_windowed(self, tid: str):
         """Windowed-Hampel decomposition for `tid`, memoized per trace AND per
-        (k, window) — a trace-keyed memo would serve a stale band after the user
-        moved either knob. One entry per trace, replaced rather than accumulated,
+        (k, window, cap) — a trace-keyed memo would serve a stale band after the user
+        moved a knob. One entry per trace, replaced rather than accumulated,
         so spinning a control does not grow the cache."""
         params = self._windowed_params()
         entry = self._diag_cache.get((tid, 'wh'))
-        if entry is None or entry[:2] != params:
-            k, wp = params
-            entry = (k, wp, self.controller.flag_trace_outliers_windowed(
-                tid, k=k, window_pts=wp))
+        if entry is None or entry[:3] != params:
+            k, wp, cap = params
+            entry = (k, wp, cap, self.controller.flag_trace_outliers_windowed(
+                tid, k=k, window_pts=wp, max_window_pts=cap))
             self._diag_cache[(tid, 'wh')] = entry
-        return entry[2]
+        return entry[3]
 
     # -- the parameter-bearing spectral views ---------------------------------
     # These follow the windowed-Hampel memo pattern, not the histogram one: each
@@ -1209,7 +1262,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         # Read the controls HERE, on the GUI thread: `compute` runs on the worker,
         # where touching a widget is not safe.
         want_windowed = self.ov_whampel.isChecked()
-        k, wp = self._windowed_params()
+        k, wp, cap = self._windowed_params()
         view = self._current_diag_view()
         nperseg, psd_window = self._psd_params()
         (fap,) = self._periodogram_params()
@@ -1224,7 +1277,8 @@ class UtilitiesModule(QtWidgets.QWidget):
                     tid, false_alarm_probability=fap)
             return (controller.trace_histogram(tid),
                     controller.trace_block_variance(tid),
-                    controller.flag_trace_outliers_windowed(tid, k=k, window_pts=wp)
+                    controller.flag_trace_outliers_windowed(
+                        tid, k=k, window_pts=wp, max_window_pts=cap)
                     if want_windowed else None,
                     spectral)
 
@@ -1235,7 +1289,7 @@ class UtilitiesModule(QtWidgets.QWidget):
             self._diag_cache[(tid, 'hist')] = hist
             self._diag_cache[(tid, 'bv')] = bv
             if windowed is not None:
-                self._diag_cache[(tid, 'wh')] = (k, wp, windowed)
+                self._diag_cache[(tid, 'wh')] = (k, wp, cap, windowed)
             if spectral is not None and view == 'psd':
                 self._diag_cache[(tid, 'psd')] = ((nperseg, psd_window), spectral)
             elif spectral is not None and view == 'periodogram':
@@ -1283,7 +1337,12 @@ class UtilitiesModule(QtWidgets.QWidget):
             pass
         try:
             bv = self._focus_block_variance(tid)
-            parts.append('correlated' if bv.correlations_detected else 'uncorrelated')
+            # None is a correlation check that could not run: neither word applies.
+            if bv.correlations_detected is None:
+                parts.append(f'correlation {NOT_EVALUATED}')
+            else:
+                parts.append('correlated' if bv.correlations_detected
+                             else 'uncorrelated')
         except Exception:  # noqa: BLE001 — optional stat omitted
             pass
         # The windowed counts must be built into `base`, not appended to the label
@@ -1319,8 +1378,13 @@ class UtilitiesModule(QtWidgets.QWidget):
         key = (tid, 'adf')
 
         def verdict_text(adf) -> str:
-            return (f"{'stationary' if adf.is_stationary else 'non-stationary'} "
-                    f"(ADF p = {adf.p_value:.2g})")
+            # A test that does not reject leaves the trace not shown stationary, which is
+            # no evidence that it is non-stationary. A p-value under the bound prints as
+            # the bound, never as a rounded zero.
+            verdict = 'stationary' if adf.is_stationary else 'stationarity not shown'
+            p = (f'p < {_ADF_P_BOUND:g}' if adf.p_value < _ADF_P_BOUND
+                 else f'p = {adf.p_value:.2g}')
+            return f'{verdict} (ADF {p})'
 
         if key in self._diag_cache:
             self.trace_stats.setText(base + '   ·   ' + verdict_text(self._diag_cache[key]))
@@ -1390,7 +1454,7 @@ class UtilitiesModule(QtWidgets.QWidget):
                                   generic_fallback=self._load_generic_trace)
         last, unreadable = report.last_trace_id, report.unreadable
         parse_notes, malformed = report.parse_notes, report.malformed
-        # The two reports are separate on purpose: see _finish_load's docstring in
+        # The reports are separate on purpose: see _finish_load's docstring in
         # gui/main_window.py. This tab does not go through _finish_load (different tab,
         # different dialog), so it renders its own -- the wording is deliberately parallel.
         if malformed:
@@ -1400,6 +1464,12 @@ class UtilitiesModule(QtWidgets.QWidget):
                 f'contain data the program cannot use. Nothing from them was loaded.'
                 f'\n\n  ' + '\n\n  '.join(malformed)
                 + '\n\nFix the file at the position named above, re-export it, or re-load it with the settings the message suggests.')
+        if report.refused:
+            QtWidgets.QMessageBox.warning(
+                self, 'Some traces could not be opened',
+                f'{len(report.refused)} file(s) could not be opened: the operating '
+                f'system refused to let the program read them. Nothing from them was '
+                f'loaded.\n\n  ' + '\n\n  '.join(report.refused))
         if unreadable:
             files = '\n  '.join(unreadable)
             QtWidgets.QMessageBox.warning(
@@ -1523,29 +1593,39 @@ class UtilitiesModule(QtWidgets.QWidget):
         cond_box = QtWidgets.QGroupBox('Conditions (Shared)')
         add_help_to_groupbox(cond_box, 'Generate synthetic data from the inputs below.',
                              bullets=[
-            'Produces DLS correlograms (from the size populations) and SLS Zimm sets '
-            '(from Mw / Rg / A₂), from the program’s own forward model.',
-            'These <b>Conditions</b> (wavelength, n, temperature, viscosity) are shared '
-            'by both.',
-            'Each artifact can be Previewed, Saved to a loadable file, or added to the '
-            'workspace.',
+            'A solvent the library carries, named after the “/” of <b>Add to workspace '
+            'as sample</b>, supplies n and viscosity at this temperature and wavelength.',
+            'More: Manual §11.3.1.',
         ])
         cform = QtWidgets.QFormLayout(cond_box)
+        # The provenance dot beside n and viscosity, shown while the library supplies them
+        # (`_refresh_synth_library`).
+        self.syn_lib_dot = {key: ThemedLabel('', role='lib_primary', hide_when_empty=True)
+                            for key in ('solvent_refractive_index', 'viscosity_Pa_s')}
+        # The typed n and viscosity start at the values the series injection falls back to
+        # for a solvent the library does not carry, so both paths plant the same default.
+        eta0_Pa_s, n0 = self.controller.synth_default_solvent_values()
         self.syn_cond = {}
         for key, label, default in _SYNTH_CONDITIONS:
-            e = QtWidgets.QLineEdit(default)
+            e = QtWidgets.QLineEdit(f'{n0:.5f}' if default is None else default)
             self.syn_cond[key] = e
-            cform.addRow(f'{label}:', e)
+            dot = self.syn_lib_dot.get(key)
+            cform.addRow(f'{label}:', e if dot is None else _value_unit_row(dot, e))
         # Temperature + viscosity with selectable units (default °C, mPa·s).
         # Stored in human units; converted to canonical (K, Pa·s) on read.
         self.syn_temp = QtWidgets.QLineEdit('25')
         self.syn_temp_unit = QtWidgets.QComboBox()
         self.syn_temp_unit.addItems(U.unit_options('temperature'))   # °C default
         cform.addRow('Temperature:', _value_unit_row(self.syn_temp, self.syn_temp_unit))
-        self.syn_visc = QtWidgets.QLineEdit('0.89')
         self.syn_visc_unit = QtWidgets.QComboBox()
         self.syn_visc_unit.addItems(U.unit_options('viscosity'))     # mPa·s default
-        cform.addRow('Viscosity:', _value_unit_row(self.syn_visc, self.syn_visc_unit))
+        self.syn_visc = QtWidgets.QLineEdit(
+            f"{U.from_canonical('viscosity', eta0_Pa_s, self.syn_visc_unit.currentText()):.5f}")
+        cform.addRow('Viscosity:', _value_unit_row(
+            self.syn_lib_dot['viscosity_Pa_s'],
+            _value_unit_row(self.syn_visc, self.syn_visc_unit)))
+        # What each field held when the library took it over, given back when it lets go.
+        self._syn_typed: dict = {}
         left.addWidget(cond_box)
 
         # DLS sizes: populations + correlogram controls
@@ -1555,15 +1635,13 @@ class UtilitiesModule(QtWidgets.QWidget):
             'One population row per mode; <b>Weight</b> is read by the <b>Weight '
             'basis</b>, <b>Spread CV</b> is the lognormal width (0 = a single '
             'exponential).',
+            '<b>Model</b>: <i>Rayleigh</i> (R⁶) for very small particles, <i>RDG</i> for '
+            'low contrast, and <i>Mie</i> for the general high-contrast/large case '
+            '(e.g. latex in water).',
             '<b>Lag axis</b>: <i>Log</i> reads <b>Points</b>; <i>Multi-τ</i> reads '
             'Δt₀, <b>Channels/octave</b> and <b>Blocks</b>.',
-            '<b>Noise level</b> sets the first channel’s SD; the shot-noise '
-            '<b>Noise model</b> also reads <b>Mean count rate</b>.',
-            '<b>Channel noise correlation</b> and <b>Baseline offset</b> each add one '
-            'imperfection of a real correlator; 0 turns it off.',
-            'Recover what you put in by analyzing the generated data in the DLS tab; '
-            'the ground truth is printed under the preview.',
-            'Every control in full: User-Manual §11.3.1.',
+            'Recover what you put in by analyzing the generated data in the DLS tab.',
+            'Every control in full: Manual §11.3.1.',
         ])
         dv = QtWidgets.QVBoxLayout(dls_box)
         dv.addWidget(QtWidgets.QLabel(
@@ -1586,12 +1664,11 @@ class UtilitiesModule(QtWidgets.QWidget):
                          ('Volume', 'volume'), ('Surface', 'surface')):
             self.syn_weight_basis.addItem(lbl, key)
         self.syn_weight_basis.setToolTip(
-            'How the Weight column is read.\n'
             '• Intensity (default): the scattering amplitude, used directly.\n'
             '• Number / Volume / Surface: the weight is a composition; the intensity is '
             'forward-modeled with the chosen scattering model so the generated correlogram’s '
             'intensity distribution reweights back to this composition — exercises the '
-            'DLS Distribution weighting selector from known ground truth.')
+            'Distribution sub-tab’s Display weighting from known ground truth.')
         self.syn_weight_basis.currentIndexChanged.connect(self._on_weight_basis_changed)
         brow.addWidget(self.syn_weight_basis)
         # Scattering model for a non-intensity basis (Rayleigh R⁶ / RDG / full Mie). RDG and
@@ -1602,9 +1679,7 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_comp_model.addItem(lbl, key)
         self.syn_comp_model.setToolTip(
             'Scattering model used to forward-model intensity from a Number/Volume/Surface '
-            'composition. Rayleigh (R⁶) for very small particles; RDG for low contrast; Mie '
-            'for the general high-contrast/large case (e.g. latex in water). RDG and Mie use '
-            'the solute refractive index in the Solute n field.')
+            'composition.')
         self.syn_comp_model.currentIndexChanged.connect(self._on_weight_basis_changed)
         self.syn_comp_model_label = QtWidgets.QLabel('Model:')
         brow.addWidget(self.syn_comp_model_label)
@@ -1614,7 +1689,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         self.syn_comp_solute_ri.setMaximumWidth(70)
         self.syn_comp_solute_ri.setToolTip(
             'Solute (particle) refractive index, for the RDG/Mie composition forward model '
-            '(contrast m = solute/solvent). Only used for a non-intensity basis with RDG/Mie.')
+            '(Theory Guide §3.7). Only used for a non-intensity basis with RDG/Mie.')
         brow.addWidget(self.syn_comp_solute_ri_label)
         brow.addWidget(self.syn_comp_solute_ri)
         brow.addStretch(1)
@@ -1636,12 +1711,10 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_dls[key] = e
             dform.addRow(f'{label}:', e)
         self.syn_dls['baseline'].setToolTip(
-            'A flat offset added to g₂−1 at every lag, the residual a correlator '
-            'leaves when its measured baseline misses its calculated one; 0 is a '
-            'perfect baseline, which no instrument gives. It reaches the Correlogram, '
-            'Multi-angle DLS and Depolarized (VV/VH) artifacts; what the Nonlinear '
-            'cumulant’s floating baseline does with it is '
-            'Theory-and-Equations-Guide §3.2.5.')
+            'A flat offset added to g₂−1 at every lag. It reaches the Correlogram, '
+            'Multi-angle DLS and Depolarized (VV/VH) artifacts. 0 is a perfect '
+            'baseline. What the Nonlinear cumulant’s '
+            'floating baseline does with it is Theory Guide §3.2.5.')
         # Lag axis + noise model. Every real instrument emits a multi-tau staircase, so
         # these two selectors decide whether the generated data is as hard to invert as
         # a measurement or systematically easier.
@@ -1650,17 +1723,16 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_lag_axis.addItem(lbl, key)
         self.syn_lag_axis.setToolTip(
             'Shape of the delay-time axis.\n'
-            '• Log (uniform): evenly log-spaced, set by the Points field above.\n'
+            '• Log (uniform): evenly log-spaced.\n'
             '• Multi-τ: the staircase real correlators emit, the sample time doubling '
-            'every L channels, set by the fields below.\n'
+            'every L channels.\n'
             'It reaches the Correlogram, Multi-angle, Two-mode and Mode-resolved '
-            'artifacts; the other DLS artifacts keep a uniform grid on Points '
-            '(Theory-and-Equations-Guide §7.1).')
+            'artifacts (Theory Guide §7.1; Manual §11.3.1).')
         self.syn_lag_axis.currentIndexChanged.connect(self._on_lag_axis_changed)
         dform.addRow('Lag axis:', self.syn_lag_axis)
         # The per-channel models offered here are the exact-in-Γ Biganzoli–Ferri pair; the
-        # generator's Schätzel closed forms stay API-only (owner-ruled 2026-09-11, this
-        # comment its normative home).
+        # generator's Schätzel closed forms stay API-only (this comment is the rule's
+        # home).
         self.syn_noise_model = QtWidgets.QComboBox()
         for lbl, key in (('Constant', 'constant'),
                          ('Per-channel (Biganzoli–Ferri)', 'biganzoli_classical'),
@@ -1670,11 +1742,10 @@ class UtilitiesModule(QtWidgets.QWidget):
         self.syn_noise_model.setToolTip(
             'How the noise SD varies across channels.\n'
             '• Constant: the Noise level on every channel, which no correlator gives.\n'
-            '• Per-channel: the Biganzoli–Ferri variance’s classical limit; the Noise '
-            'level sets the first channel’s SD.\n'
+            '• Per-channel: the Biganzoli–Ferri variance’s classical limit.\n'
             '• Per-channel + shot noise: the same plus photon-counting terms at the '
-            'Mean count rate; a real file’s header rate sets those terms.\n'
-            'Theory-and-Equations-Guide §7.2.')
+            'Mean count rate.\n'
+            'Theory Guide §7.2; Manual §11.3.1.')
         self.syn_noise_model.currentIndexChanged.connect(self._on_lag_axis_changed)
         dform.addRow('Noise model:', self.syn_noise_model)
         self.syn_noise = {}
@@ -1683,28 +1754,24 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_noise[key] = e
             dform.addRow(f'{label}:', e)
         self.syn_noise['mean_count_rate_kcps'].setToolTip(
-            'Mean photon count rate in kcps, the value a file header states; read only '
-            'by Per-channel + shot noise, where a lower rate widens the short-lag noise. '
-            'For Multi-angle and Two-mode DLS it is the rate at 90°: each angle’s rate '
-            'follows 1/sin θ and its trace’s mean matches; a Mode-resolved set draws at '
-            'its own static intensities (Theory-and-Equations-Guide §7.2).')
+            'The photon count rate. Used only by the Per-channel + shot noise model '
+            '(Theory Guide §7.2; Manual §11.3.1).')
         self.syn_noise['noise_correlation'].setToolTip(
-            'Lag-1 correlation between neighboring channels’ noise, −1 to 1, under '
-            'every noise model. 0 draws each channel independently, which no correlator '
-            'does; real correlograms sit near +0.3. It reproduces this one statistic, '
-            'not the instrument’s covariance (Theory-and-Equations-Guide §7.3).')
+            'Lag-1 correlation between neighboring channels’ noise, between −1 and 1 '
+            '(exclusive), under every noise model. 0 draws each channel independently, '
+            'which no correlator does. It reproduces this one statistic, '
+            'not the instrument’s covariance (Theory Guide §7.3).')
         self.syn_multitau = {}
         for key, label, default in _SYNTH_MULTITAU:
             e = QtWidgets.QLineEdit(default)
             self.syn_multitau[key] = e
             dform.addRow(f'{label}:', e)
         self.syn_multitau['multitau_dt0_us'].setToolTip(
-            'Sample time of the finest block, in microseconds (an ALV’s is 0.025 µs). '
-            'Every later block doubles it.')
+            'Sample time of the finest block. Every later block doubles it.')
         self.syn_multitau['multitau_channels_per_octave'].setToolTip(
-            'L — channels before the sample time doubles. Real hardware uses 8 or 16.')
+            'Channels before the sample time doubles.')
         self.syn_multitau['multitau_n_blocks'].setToolTip(
-            'How many octaves the axis spans. 22 blocks from 0.025 µs reaches ~0.8 s.')
+            'Number of blocks in the delay axis. At the defaults it reaches about 0.8 s.')
         dv.addLayout(dform)
         self._on_lag_axis_changed()
         left.addWidget(dls_box)
@@ -1715,12 +1782,9 @@ class UtilitiesModule(QtWidgets.QWidget):
                              'Ground-truth values for the synthetic SLS Zimm set.',
                              bullets=[
             '<b>Mw</b>, <b>Rg</b> and <b>A₂</b> are the thermodynamic values the '
-            'Zimm / Berry analysis should recover from the generated set — compare '
-            'the fit against them.',
-            '<b>dn/dc</b> is used only to build the intensities (the optical '
-            'contrast); the generator never proposes a dn/dc for real data, and '
-            'the Data tab still needs one typed in.',
-            'The angles and concentrations of the grid come from the box below.',
+            'generated set is built from.',
+            '<b>dn/dc</b> is used to build the intensities (the optical contrast).',
+            'More: Manual §11.3.1–11.3.2.',
         ])
         sform = QtWidgets.QFormLayout(sls_box)
         self.syn_sls = {}
@@ -1729,14 +1793,13 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_sls[key] = e
             sform.addRow(f'{label}:', e)
         self.syn_sls['mw'].setToolTip(
-            'Weight-average molecular weight the Zimm / Berry fit should recover from '
-            'the generated SLS set.')
+            'Weight-average molecular weight the generated SLS set is built from '
+            '(Manual §11.3.2).')
         self.syn_sls['rg_nm'].setToolTip(
-            'Radius of gyration the Zimm / Berry fit should recover from the '
-            'generated SLS set.')
+            'Radius of gyration the generated SLS set is built from (Manual §11.3.2).')
         self.syn_sls['a2'].setToolTip(
-            'Second virial coefficient the Zimm / Berry fit should recover from '
-            'the generated SLS set.')
+            'Second virial coefficient the generated SLS set is built from '
+            '(Manual §11.3.2).')
         self.syn_sls['dn_dc'].setToolTip(
             'Sets the contrast the intensities are built from; not recovered by '
             'a fit.')
@@ -1749,15 +1812,13 @@ class UtilitiesModule(QtWidgets.QWidget):
                              'diagnostics.', bullets=[
             '<b>CV</b> is a fixed relative scatter, not shot noise: the excess the '
             'Fano factor measures.',
-            '<b>Dust spikes</b> are single-sample multiplicative hits, the impulses '
-            'both outlier overlays find.',
-            'The <b>offset</b> trio plants a step that <i>persists</i>: much longer '
-            'than the Hampel window it is absorbed into the rolling baseline with no '
-            'flags; shorter than half the window it flags. Leave <b>Offset start</b> '
-            'empty for none.',
+            '<b>Dust spikes</b> are the impulses both outlier overlays find.',
+            'The <b>offset</b> trio plants a step that <i>persists</i>. Leave '
+            '<b>Offset start</b> empty for none.',
             'The <b>sine</b> pair plants a periodic component of known frequency for '
-            'the spectrum and the periodogram to find; above half the sampling rate '
+            'the spectrum and the periodogram to find. Above half the sampling rate '
             'it aliases, as on a real instrument.',
+            'More: Manual §11.3.1.',
         ])
         tform = QtWidgets.QFormLayout(trace_box)
         self.syn_trace = {}
@@ -1766,11 +1827,10 @@ class UtilitiesModule(QtWidgets.QWidget):
             self.syn_trace[key] = e
             tform.addRow(f'{label}:', e)
         self.syn_trace['offset_amplitude'].setToolTip(
-            'Height of the step as a fraction of the mean count rate, matching the '
-            'Drift field above (0.5 = half again the mean).')
+            'Height of the step as a fraction of the mean count rate '
+            '(0.5 = half again the mean).')
         self.syn_trace['spikes'].setToolTip(
-            'Number of single-sample spikes, each multiplying its sample by a random '
-            '2–3.5x. Planted at random indices, so two can land on one sample.')
+            'Each spike multiplies one sample by a random 2–3.5x.')
         left.addWidget(trace_box)
 
         # Depolarization / shape (feeds the "Depolarized (VV/VH)" artifact)
@@ -1780,10 +1840,12 @@ class UtilitiesModule(QtWidgets.QWidget):
             'ρ<sub>v</sub> sets the static VV/VH intensity pair (→ δ², Cabannes factor). '
             'Copy the shown I<sub>VV</sub>/I<sub>VH</sub> into the SLS '
             '<b>Anisotropy correction</b> check.',
-            'The <b>shape</b> (rod, ellipsoid or sphere) + its dimensions set the dynamic VV/VH '
+            'The <b>shape</b> + its dimensions set the dynamic VV/VH '
             'correlograms with a true D<sub>t</sub> and D<sub>r</sub>, over the shared angle grid.',
-            'Rod uses the rigid-rod model (valid 2 &lt; L/d &lt; 30); ellipsoid uses the '
-            'Perrin ellipsoid model (Theory-and-Equations-Guide §3.6 and §4.7).',
+            '<b>Shape</b>: <i>rod</i> → the rigid-rod D<sub>t</sub>, D<sub>r</sub> '
+            'model, <i>ellipsoid</i> → the Perrin ellipsoid model, and <i>sphere</i> → '
+            'the one-unknown Stokes–Einstein–Debye model.',
+            'More: Manual §11.3.1.',
         ])
         pdform = QtWidgets.QFormLayout(depol_box)
         self.syn_depol = {}
@@ -1793,19 +1855,16 @@ class UtilitiesModule(QtWidgets.QWidget):
             pdform.addRow(f'{label}:', e)
         self.syn_depol['rho_v'].setToolTip(
             'Depolarization ratio ρv = I_VH / I_VV (vertical incident). Physical range '
-            '[0, 3/4); δ² diverges at 3/4 (Theory-and-Equations-Guide §4.7.2).')
+            '[0, 3/4) (Theory Guide §4.7.2).')
         self.syn_depol['vh_noise'].setToolTip(
-            'g₂−1 noise added to the depolarized (VH) channel only — VH is intrinsically '
-            'weak, so it is the noisy side. The VV channel is generated clean.')
+            'g₂−1 noise added to the depolarized (VH) channel only (Theory Guide §3.6).')
         self.syn_shape_combo = QtWidgets.QComboBox()
         # The builder's own vocabulary, not a copy of it: a shape added to
         # DDLS_SHAPES reaches this combo, and one removed from it disappears here.
         self.syn_shape_combo.addItems(list(DDLS_SHAPES))
         self.syn_shape_combo.setToolTip(
-            'Rod → the rigid-rod D_t, D_r model (valid 2 < L/d < 30); ellipsoid → the '
-            'Perrin ellipsoid model; sphere → the one-unknown Stokes–Einstein–Debye '
-            'model, whose R from D_r and R from D_t must agree. Sets the dynamic VV/VH '
-            'decay rates (Theory-and-Equations-Guide §3.6.4–3.6.6).')
+            'Sets the dynamic VV/VH decay rates. Rod: valid for 2 < L/d < 30 '
+            '(Theory Guide §3.6.4–3.6.6).')
         pdform.addRow('Shape:', self.syn_shape_combo)
         self.syn_dim1 = QtWidgets.QLineEdit('60')
         self.syn_dim2 = QtWidgets.QLineEdit('6')
@@ -1822,16 +1881,13 @@ class UtilitiesModule(QtWidgets.QWidget):
                              'The angle × concentration grid every SLS artifact '
                              'is generated on.',
                              bullets=[
-            'Comma-separated <b>angles</b> (°) and <b>concentrations</b> (mg/mL); '
-            'every artifact uses the same grid.',
-            '<b>Calibration: Default</b> writes calibration metadata into the '
-            'saved SLS file and, when the set is added to the workspace, '
-            'prefills the session calibration; <b>Uncalibrated</b> leaves it '
-            'out, so the injected sample runs on an arbitrary scale with Mw and '
-            'A₂ flagged unreliable — the same path a real uncalibrated load '
-            'takes.',
-            'Untick <b>Write dn/dc into the SLS file</b> for the dn/dc-less '
-            'variant (its own tooltip says what that changes).',
+            '<b>Uncalibrated</b> takes the same path a real uncalibrated load does.',
+            '<b>Noise profile</b>: <i>Flat</i> is the same relative scatter at every '
+            'angle, and <i>Bundled latex replicates</i> the run-to-run scatter at each '
+            'angle of the bundled latex set’s ten runs.',
+            '<b>Noise profile</b> other than Flat, or <b>Replicate series</b> above 1: each '
+            'SLS set’s subfolder holds a parameters.txt. Load its files together.',
+            'More: Manual §11.3.1.',
         ])
         gform = QtWidgets.QFormLayout(grid_box)
         self.syn_angles = QtWidgets.QLineEdit('35, 50, 65, 80, 95, 110, 125, 140')
@@ -1842,11 +1898,12 @@ class UtilitiesModule(QtWidgets.QWidget):
         self.syn_cal_default = QtWidgets.QRadioButton('Default')
         self.syn_cal_uncal = QtWidgets.QRadioButton('Uncalibrated')
         self.syn_cal_default.setToolTip(
-            'Writes calibration metadata into the saved SLS file and, when the '
+            'Writes a calibrant reading into the saved SLS file and, when the '
             'set is added to the workspace, prefills the session calibration.')
         self.syn_cal_uncal.setToolTip(
-            'Leaves calibration metadata out, so the injected sample runs on an '
-            'arbitrary scale with Mw and A₂ flagged unreliable.')
+            'Leaves the calibrant reading out, so the injected sample runs on an '
+            'arbitrary scale with Mw and A₂ flagged unreliable, unless the session '
+            'already holds a calibration.')
         self.syn_cal_default.setChecked(True)
         cg = QtWidgets.QButtonGroup(self)
         cg.addButton(self.syn_cal_default)
@@ -1858,25 +1915,40 @@ class UtilitiesModule(QtWidgets.QWidget):
         # The dn/dc twin of the Uncalibrated choice: the intensities are still built
         # from the dn/dc entered above (a contrast is physics), but the saved file and
         # an injected measurement carry none, so the K = 1 arbitrary-scale path is
-        # reachable from synthetic ground truth (owner-ruled 2026-08-26).
+        # reachable from synthetic ground truth.
         self.syn_dn_dc_in_files = QtWidgets.QCheckBox('Write dn/dc into the SLS file')
         self.syn_dn_dc_in_files.setChecked(True)
         self.syn_dn_dc_in_files.setToolTip(
             'Unticked, the saved file and an injected sample carry no dn/dc, so the SLS '
             'analysis runs on an arbitrary optical scale (K = 1): Mw and A₂ flagged '
-            'unreliable while Rg and 2·A₂·Mw survive, as for a real file with no dn/dc. '
-            'The intensities still use the dn/dc entered above '
-            '(Theory-and-Equations-Guide §1.5.1).')
+            'unreliable, as for a real file with no dn/dc (Theory Guide §1.5.1; '
+            'Manual §6.5).')
         gform.addRow('dn/dc:', self.syn_dn_dc_in_files)
+        # The profile names are the builder's own roster, read through the controller with
+        # its default first, so a profile added there reaches this combo.
+        self.syn_sls_noise_profile = QtWidgets.QComboBox()
+        for name in self.controller.synth_sls_noise_profiles():
+            self.syn_sls_noise_profile.addItem(name[:1].upper() + name[1:], name)
+        self.syn_sls_noise_profile.setToolTip(
+            'How the SLS intensities’ scatter varies over angle. The Noise level (DLS '
+            'Sizes) is its median.\n'
+            'Bundled latex replicates: one sample on one instrument.')
+        gform.addRow('Noise profile:', self.syn_sls_noise_profile)
+        self.syn_sls_replicates = QtWidgets.QLineEdit('1')
+        self.syn_sls_replicates.setToolTip(
+            'Independent repeats of each SLS set, differing only in their noise, each with '
+            'its own solvent blank. Two or more in one sample let the ellipsoid and '
+            'core–shell fits estimate the noise over angle from their spread.')
+        gform.addRow('Replicate series:', self.syn_sls_replicates)
         left.addWidget(grid_box)
 
         # What to generate (Preview / Save per artifact)
         gen_box = QtWidgets.QGroupBox('What to Generate')
         add_help_to_groupbox(gen_box, 'Pick which artifacts to build.', bullets=[
-            'Tick <b>Preview</b> to plot an artifact on the right, <b>Save</b> to '
-            'write it to the folder below; either one generates it.',
             'The multi-file sets (Full Mw-series, Architecture series, '
-            'Mode-resolved linked set, Form-factor series) save to a subfolder.',
+            'Mode-resolved linked set, Form-factor series, and an SLS set with replicate '
+            'series or a noise profile other than Flat) save to a subfolder.',
+            'More: Manual §11.3.2.',
         ])
         gl = QtWidgets.QGridLayout(gen_box)
         gl.addWidget(QtWidgets.QLabel('Artifact'), 0, 0)
@@ -1908,11 +1980,11 @@ class UtilitiesModule(QtWidgets.QWidget):
         # Output: save folder + workspace toggle + seed + Generate
         out_box = QtWidgets.QGroupBox('Output')
         add_help_to_groupbox(out_box, 'Where the generated data goes.', bullets=[
-            '<b>Save to</b>: the folder for saved artifacts.',
             '<b>Add to workspace as sample</b> injects the generated '
-            'measurements under the name given, so you can analyze them like '
+            'runs under the name given, so you can analyze them like '
             'loaded data.',
-            'The <b>Seed</b> makes a run reproducible; blank draws a fresh one.',
+            'The <b>Seed</b> makes a draw reproducible.',
+            'More: Manual §11.3.',
         ])
         ov = QtWidgets.QVBoxLayout(out_box)
         frow = QtWidgets.QHBoxLayout()
@@ -1937,8 +2009,8 @@ class UtilitiesModule(QtWidgets.QWidget):
         srow.addStretch(1)
         self.syn_gen_button = QtWidgets.QPushButton('Generate')
         self.syn_gen_button.setToolTip(
-            'Builds (and optionally saves/adds) in the background — the window '
-            'stays usable and the preview appears when it finishes. One task at a time.')
+            'In the background: the window stays usable and the preview appears when '
+            'it finishes. One task at a time.')
         self.syn_gen_button.clicked.connect(self._synth_generate)
         column.addWidget(self.syn_gen_button)
         ov.addLayout(srow)
@@ -1968,7 +2040,77 @@ class UtilitiesModule(QtWidgets.QWidget):
         right.addWidget(self.syn_truth)
 
         self._syn_built = {}        # key -> built artifact object
+        # The solvent, the temperature and the wavelength decide whether the library
+        # supplies n and viscosity, and their values.
+        for edit in (self.syn_ws_name, self.syn_temp, self.syn_cond['wavelength_nm']):
+            edit.textChanged.connect(self._refresh_synth_library)
+        for combo in (self.syn_temp_unit, self.syn_visc_unit):
+            combo.currentTextChanged.connect(self._refresh_synth_library)
+        self._refresh_synth_library()
         return w
+
+    def _refresh_synth_library(self) -> None:
+        """Gray n and viscosity while the solvent named after the "/" of the sample name is
+        one the library carries, showing its values at the tab's temperature and wavelength
+        (`app.synthetic.library_supplied`), the ones the set is drawn with: rounded at their
+        display uncertainty, as the Data tab rounds them, "(extrapolated)" outside the
+        library's range, or what is missing where it has no number. The viscosity's unit
+        grays with it. Any other solvent gives the fields back with the text typed there."""
+        _poly, solvent = self._synth_identity()
+        try:
+            temperature_K = self._synth_temperature_K()
+        except ValueError:
+            temperature_K = None
+        try:
+            wavelength_nm = float(self.syn_cond['wavelength_nm'].text())
+        except ValueError:
+            wavelength_nm = None
+        supplied = synthetic.library_supplied(solvent, temperature_K, wavelength_nm)
+        listed = 'estimated' if library_tier(solvent) == 'estimate' else 'measured'
+        for key, edit in (('solvent_refractive_index', self.syn_cond['solvent_refractive_index']),
+                          ('viscosity_Pa_s', self.syn_visc)):
+            dot = self.syn_lib_dot[key]
+            if supplied is None:
+                if not edit.isEnabled():
+                    edit.setText(self._syn_typed.pop(key, edit.text()))
+                    edit.setEnabled(True)
+                edit.setToolTip(_SYNTH_TYPED_TIP)
+                dot.setText('')
+                continue
+            if edit.isEnabled():
+                self._syn_typed[key] = edit.text()
+                edit.setEnabled(False)
+            found = supplied[key]
+            edit.setText(self._synth_library_text(key, found))
+            if found.value is None:
+                tip = (f'The solvent library carries {solvent} but has no value here, so '
+                       f'Generate refuses. {_SYNTH_OWN_VALUES}')
+            else:
+                lead = (f'{found.extrapolation[0].upper()}{found.extrapolation[1:]}. '
+                        if found.extrapolation else '')
+                tip = (f'{lead}From the solvent library ({listed} properties) at these '
+                       f'conditions (Manual §11.3.1). {_SYNTH_OWN_VALUES}')
+            edit.setToolTip(tip)
+            dot.setRole('lib_estimate' if listed == 'estimated' else 'lib_primary')
+            dot.setText('' if found.value is None else '●')
+        self.syn_visc_unit.setEnabled(supplied is None)
+
+    def _synth_library_text(self, key: str, found) -> str:
+        """A field's text for the library's value `found` (`core.sample.LibraryValue`): the
+        value in the field's unit, rounded at its display uncertainty
+        (`core.formatting.format_value_display`), marked where the library extrapolates it;
+        what is missing where it has none."""
+        if found.value is None:
+            return _REFUSED_CELL_TEXT.get(found.reason, '')
+        sig = self.controller.settings.no_uncertainty_sig_figs
+        if key == 'viscosity_Pa_s':
+            # Viscosity is a pure scale, so the uncertainty converts as the value does.
+            unit = self.syn_visc_unit.currentText()
+            text = format_value_display(U.from_canonical('viscosity', found.value, unit),
+                                        U.from_canonical('viscosity', found.sigma, unit), sig)
+        else:
+            text = format_value_display(found.value, found.sigma, sig)
+        return f'{text} {_EXTRAPOLATED_MARK}' if found.extrapolation else text
 
     def _on_weight_basis_changed(self) -> None:
         """Show the composition scattering-model row only for a non-intensity basis, and the
@@ -2003,7 +2145,7 @@ class UtilitiesModule(QtWidgets.QWidget):
             # kcps in the field, cps in the engine -- the same unit seam as the trace
             # loaders, converted here so the generator never sees a display unit.
             kw['mean_count_rate_cps'] = (
-                float(self.syn_noise['mean_count_rate_kcps'].text()) * 1.0e3)
+                float(self.syn_noise['mean_count_rate_kcps'].text()) * KCPS_TO_CPS)
         rho = float(self.syn_noise['noise_correlation'].text() or 0.0)
         if rho != 0.0:
             kw['noise_correlation'] = rho
@@ -2023,12 +2165,11 @@ class UtilitiesModule(QtWidgets.QWidget):
 
         `Points` deliberately stays ENABLED on a multi-tau axis. It is ignored by the
         four artifacts that take the lag axis (Correlogram, Multi-angle DLS, Two-mode
-        DLS, the Mode-resolved linked set) but is still read by every other DLS-emitting
-        artifact — Depolarized (VV/VH), the form-factor series, the full set — which
-        build their own uniform grid. Greying
-        it out while those artifacts consume it was the state a reviewer caught: a
-        disabled control that still drives output is worse than a live one whose scope
-        the help explains.
+        DLS, the Mode-resolved linked set) but is still read by the Depolarized (VV/VH)
+        artifact, which builds its own uniform grid. Greying it out while that artifact
+        consumes it was the state a reviewer caught: a disabled control that still
+        drives output is worse than a live one. The User Manual §11.3.1 says which
+        artifacts the axis reaches.
         """
         multitau = self.syn_lag_axis.currentData() == 'multitau'
         for e in self.syn_multitau.values():
@@ -2093,8 +2234,8 @@ class UtilitiesModule(QtWidgets.QWidget):
     def _synth_floats(text: str) -> List[float]:
         vals = [float(tok) for tok in text.replace(',', ' ').split()]
         # float() accepts 'inf'/'nan', which sail past the callers' `> 0` filters and
-        # overflow deep in the generator (round 333f f12, corrected decline 2026-09-01):
-        # refuse them here, at the one parse site, so the error surface names the input.
+        # overflow deep in the generator: refuse them here, at the one parse site, so the
+        # error surface names the input.
         for v in vals:
             if not math.isfinite(v):
                 raise ValueError(f'non-finite value in a numeric field: {v!r}')
@@ -2129,6 +2270,18 @@ class UtilitiesModule(QtWidgets.QWidget):
         return U.to_canonical('viscosity', float(self.syn_visc.text()),
                               self.syn_visc_unit.currentText())
 
+    def _synth_solvent_values(self, solvent: str, temperature_K: float,
+                              wavelength_nm: float):
+        """The viscosity (Pa·s) and solvent refractive index the set is drawn with: the
+        library's for a solvent it carries (`app.synthetic.library_draw_values`), the
+        values the injected measurements are analyzed with; the typed fields for any
+        other."""
+        drawn = synthetic.library_draw_values(solvent, temperature_K, wavelength_nm)
+        if drawn is not None:
+            return drawn
+        return (self._synth_viscosity_Pa_s(),
+                float(self.syn_cond['solvent_refractive_index'].text()))
+
     def _synth_trace_kw(self) -> dict:
         """The count-rate trace fields, parsed for `build_count_rate_trace`.
 
@@ -2149,11 +2302,12 @@ class UtilitiesModule(QtWidgets.QWidget):
     # ---- generate / build / save / inject ----
     def _synth_generate(self) -> None:
         try:
-            cond = {k: float(e.text()) for k, e in self.syn_cond.items()}
+            wl = float(self.syn_cond['wavelength_nm'].text())
+            T = self._synth_temperature_K()
             poly, solv = self._synth_identity()
+            eta, n = self._synth_solvent_values(solv, T, wl)
             request = synthetic.SynthRequest(
-                wl=cond['wavelength_nm'], n=cond['solvent_refractive_index'],
-                T=self._synth_temperature_K(), eta=self._synth_viscosity_Pa_s(),
+                wl=wl, n=n, T=T, eta=eta,
                 angle=float(self.syn_dls['angle_deg'].text()),
                 beta=float(self.syn_dls['beta'].text()),
                 noise=float(self.syn_dls['noise_level'].text()),
@@ -2165,9 +2319,12 @@ class UtilitiesModule(QtWidgets.QWidget):
                 a2=float(self.syn_sls['a2'].text()),
                 dn_dc=float(self.syn_sls['dn_dc'].text()),
                 angles=self._synth_floats(self.syn_angles.text()),
-                concs=[c * 1e-3 for c in self._synth_floats(self.syn_concs.text()) if c > 0],
+                concs=[c * MG_PER_ML_TO_G_PER_ML
+                       for c in self._synth_floats(self.syn_concs.text()) if c > 0],
                 with_calibration=self.syn_cal_default.isChecked(),
                 dn_dc_in_files=self.syn_dn_dc_in_files.isChecked(),
+                sls_noise_profile=self.syn_sls_noise_profile.currentData(),
+                sls_replicates=int(float(self.syn_sls_replicates.text())),
                 seed=(int(self.syn_seed.text().strip()) if self.syn_seed.text().strip() else None),
                 rho_v=float(self.syn_depol['rho_v'].text()),
                 vh_noise=float(self.syn_depol['vh_noise'].text()),
@@ -2206,18 +2363,18 @@ class UtilitiesModule(QtWidgets.QWidget):
         save_keys = [k for k in active
                      if k in self.syn_save and self.syn_save[k].isChecked()]
         folder = self.syn_folder.text().strip()
-        eta_cp = self._synth_viscosity_Pa_s() * 1e3
+        eta_cp = request.eta * 1e3                 # the viscosity the set was drawn with
         do_inject = self.syn_ws_check.isChecked()
-        inj_conc0 = request.concs[0] if request.concs else 0.6 * 1e-3
-        inj_T = self._synth_temperature_K()
-        inj_eta = self._synth_viscosity_Pa_s()
+        inj_conc0 = request.concs[0] if request.concs else 0.6 * MG_PER_ML_TO_G_PER_ML
+        inj_T = request.T
+        inj_eta = request.eta
         preview_keys = [k for k in active
                         if k in self.syn_preview and self.syn_preview[k].isChecked()]
 
         def work():
             # Build (the slow part) + save (file I/O) run on the worker. The
             # inject is deliberately NOT here: it mutates workspace.measurements +
-            # regroups, structural changes the main thread iterates — so it runs
+            # samples, structural changes the main thread iterates — so it runs
             # in done() on the main thread instead.
             built = {}
             for key in active:
@@ -2336,8 +2493,8 @@ class UtilitiesModule(QtWidgets.QWidget):
             self._synth_plot_architecture(obj)
         elif key == 'form_factor':
             self._synth_plot_form_factor(obj)
-        else:       # sls_*
-            plot_synthetic_sls_set(obj, ax=self.syn_ax)
+        else:       # sls_*: a replicate set previews its first series
+            plot_synthetic_sls_set(self.controller.synth_sls_runs(obj)[0], ax=self.syn_ax)
 
     def _synth_plot_depolarized(self, art) -> None:
         """VV vs VH correlograms at the mid angle: VH decays faster (rotation)."""
@@ -2349,7 +2506,7 @@ class UtilitiesModule(QtWidgets.QWidget):
                     label='VV (polarized)')
         ax.semilogx(vh.delay_times_s * 1e6, vh.signals[a0], '-', color='#D55E00',
                     label='VH (depolarized)')
-        ax.set_xlabel('lag time (µs)')
+        ax.set_xlabel('delay time (µs)')
         ax.set_ylabel('g₂(τ) − 1')
         ax.set_title(f'Depolarized correlograms at {a0:g}° (VH decays faster: rotation)')
         ax.legend()
@@ -2435,24 +2592,34 @@ class UtilitiesModule(QtWidgets.QWidget):
                     'Architecture tab recovers g / f_eff / n.')
         if key == 'form_factor':
             n = len(obj)
-            n_degen = sum(1 for p in obj.values() if p['degenerate'])
             return (f'Form-factor series: {n} samples (SLS P(q) + paired DLS), each with a '
                     f'known ρ = R<sub>g</sub>/R<sub>h</sub> shape verdict. Save or add to '
                     f'workspace, then fit the Form factor P(q) for R<sub>g</sub> and pick it on '
-                    f'Cross-Sample: ρ recovers sphere / soft-sphere / coil / rod, {n_degen} fits '
-                    'are degenerate (ellipsoid Rg-divergent + core–shell Rg-agree consensus), and '
-                    'the sphere ladder scales as ν ≈ 1/3 (model-dependent). The uncalibrated '
-                    'sample is saved to file only (calibration is session-global).')
+                    'Cross-Sample: ρ recovers sphere / soft-sphere / coil / rod; the ellipsoid '
+                    'fit lists several zones and the data put all but the best out of play, '
+                    'whose zone is offered; the core–shell shape is ambiguous, so its '
+                    'R<sub>g</sub> and M<sub>w</sub> across every shape the data allow are '
+                    'offered, and each zone in play as an explicit pick; and the sphere ladder '
+                    'scales as ν ≈ 1/3 '
+                    '(model-dependent). The uncalibrated sample is saved to file only '
+                    '(calibration is session-global).')
         mw = self.syn_sls['mw'].text()
         rg = self.syn_sls['rg_nm'].text()
         a2 = self.syn_sls['a2'].text()
-        cal = ('calibrated' if obj.calibrated
+        runs = self.controller.synth_sls_runs(obj)
+        first = runs[0]
+        cal = ('calibrated' if first.calibrated
                else 'uncalibrated (arbitrary M<sub>w</sub> scale)')
-        if not getattr(obj, 'dn_dc_in_files', True):
+        if not getattr(first, 'dn_dc_in_files', True):
             cal += ' · d<i>n</i>/d<i>c</i> withheld from the file'
+        profile = first.noise_profile.name if first.noise_profile is not None else None
+        if profile is not None and profile != self.controller.synth_sls_noise_profiles()[0]:
+            cal += f' · noise profile {profile}'
+        if len(runs) > 1:
+            cal += f' · {len(runs)} replicate series (the preview shows the first)'
         return (f'Ground truth: M<sub>w</sub> = {mw} g/mol, R<sub>g</sub> = {rg} nm, A₂ = {a2}. '
-                f'{len(obj.concentrations_g_per_mL)} concentrations · '
-                f'{len(obj.angles_deg)} angle(s) · {cal}.')
+                f'{len(first.concentrations_g_per_mL)} concentrations · '
+                f'{len(first.angles_deg)} angle(s) · {cal}.')
 
     # ------------------------------------------------------------- updates ---
     def reseed_from_settings(self) -> None:
@@ -2482,7 +2649,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         if sid is not None and self.isin_selector.has_sample(sid):
             self.isin_selector.set_current_sample_id(sid)
         elif sid is not None:
-            self.isin_selector.show_incompatible('(active sample has no c = 0 curve)')
+            self.isin_selector.show_incompatible('(active sample has no c = 0 run)')
         self._update_isin()
         self.selectionChanged.emit()          # repaint the sidebar mirror
 
@@ -2496,14 +2663,14 @@ class UtilitiesModule(QtWidgets.QWidget):
         """The measurements of the I·sinθ sample (sidebar-mirror contract). Traces are a
         separate store and are not mirrored here. An INCOMPATIBLE active sample (showing
         the named empty-state, not eligible in the selector) mirrors nothing — the tab
-        isn't plotting it, matching the SLS tab's behaviour (focused-review)."""
+        isn't plotting it, matching the SLS tab's behaviour."""
         if self.sample_id is None or not self.isin_selector.has_sample(self.sample_id):
             return []
         s = self.controller.workspace.samples.get(self.sample_id)
         if s is None:
             return []
         # The c = 0 curves the plot draws (`run_i_sin_theta`: the reference slot plus
-        # every extra blank) -- never the c > 0 rows it ignores (rule 10, round 1 f7).
+        # every extra blank) -- never the c > 0 rows it ignores.
         ids = list(s.extra_solvent_reference_item_ids)
         if s.solvent_reference_item_id:
             ids.insert(0, s.solvent_reference_item_id)
@@ -2534,7 +2701,7 @@ class UtilitiesModule(QtWidgets.QWidget):
             s = self.controller.workspace.samples.get(self.sample_id)
             label = sample_display_name(s) if s is not None else self.sample_id
             self.isin_note.setText(
-                f'No c = 0 (solvent-reference) curve for {label} — I·sin θ plots only '
+                f'No c = 0 (solvent-reference) run for {label} — I·sin θ plots only '
                 'c = 0 intensities. Load or assign one, or pick another sample.')
             self.isin_canvas.draw_idle()
             return
@@ -2542,7 +2709,7 @@ class UtilitiesModule(QtWidgets.QWidget):
         try:
             res = self.controller.run_i_sin_theta(self.sample_id, mode=mode)
         except Exception as exc:  # noqa: BLE001 — surfaced in the note
-            self.isin_note.setText(str(exc))
+            self.isin_note.setText(humanize_field_names(str(exc)))
             self.isin_canvas.draw_idle()
             return
         set_plot_export_name(

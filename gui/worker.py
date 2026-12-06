@@ -31,13 +31,57 @@ Deliberate non-features (spec boundaries):
   the caller's epoch check in ``on_done``, not by killing the computation.
 - **One worker thread.** The goal is responsiveness, not multicore throughput:
   while the worker blocks in scipy, the Qt event loop keeps running.
+
+Qt objects are freed on the GUI thread only, never on the worker. Two routes would
+otherwise free them there, and a Qt object destroyed off the thread that owns it
+corrupts the heap or crashes the process:
+
+- **Garbage collection.** CPython starts an automatic collection on whichever
+  thread allocates past the collector's threshold, and a long fit makes that the
+  worker; a collection there frees the dead widgets in the GUI's cyclic garbage.
+  So :func:`runner` turns automatic collection over to :class:`_GuiThreadCollector`,
+  and code a job runs never calls ``gc.collect()`` or ``gc.enable()``.
+- **The last reference.** A job's thunk can hold a widget (a closure over
+  ``self``), and its result or exception can hold the thunk's frames. The worker
+  drops every reference it holds before it reports, and the runner keeps its own
+  until the report is delivered, so the last reference always goes on the GUI thread.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Sequence, Tuple
+import gc
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from PySide6 import QtCore, QtWidgets
+
+
+class _GuiThreadCollector(QtCore.QObject):
+    """Python's cyclic garbage collection, run on the GUI thread only.
+
+    Automatic collection is turned off, and a timer on the GUI thread collects the
+    oldest generation whose count has passed the threshold Python had, as CPython's
+    own trigger does (`gc_select_generation` in 3.13's ``gc.c``, without its rule
+    that defers a full collection while few objects have reached the oldest
+    generation since the last one). This is the GarbageCollector
+    pattern of pyqtgraph (``pyqtgraph/util/garbage_collector.py``). An explicit
+    ``gc.collect()`` still runs on the thread that calls it, so code a job runs never
+    calls it, and nothing calls ``gc.enable()``."""
+
+    def __init__(self, interval_ms: int = 1000) -> None:
+        super().__init__()
+        self._threshold = gc.get_threshold()
+        gc.disable()
+        self._timer = QtCore.QTimer(self)
+        self._timer.timeout.connect(self.check)
+        self._timer.start(interval_ms)
+
+    def check(self) -> None:
+        """Collect once, when generation 0's count has passed its threshold."""
+        counts = gc.get_count()
+        if counts[0] <= self._threshold[0]:
+            return
+        oldest = max(g for g in range(3) if counts[g] > self._threshold[g])
+        gc.collect(oldest)
 
 
 class _Signals(QtCore.QObject):
@@ -45,29 +89,36 @@ class _Signals(QtCore.QObject):
 
     Created with the runner (on the main thread), so it has main-thread
     affinity: ``emit`` from the pooled thread crosses via Qt's automatic
-    queued connection and the connected slots run on the GUI thread."""
+    queued connection and the connected slot runs on the GUI thread. It
+    carries the job's id alone; the outcome waits in the job's box."""
 
-    finished = QtCore.Signal(int, object)   # (job_id, result)
-    failed = QtCore.Signal(int, object)     # (job_id, exception)
+    finished = QtCore.Signal(int)   # job_id
 
 
 class _Job(QtCore.QRunnable):
-    """One dispatched thunk. Runs on the pool thread — no widget access here."""
+    """One dispatched thunk. Runs on the pool thread — no widget access here.
 
-    def __init__(self, job_id: int, thunk: Callable[[], Any],
+    The outcome goes into ``box``, a list the runner also holds: ``(True, result)``
+    or ``(False, exception)``. The job lets go of the thunk and the box before it
+    reports, so the runner's references are the last ones (the module docstring)."""
+
+    def __init__(self, job_id: int, thunk: Callable[[], Any], box: List[Any],
                  signals: _Signals) -> None:
         super().__init__()
         self._id = job_id
-        self._thunk = thunk
+        self._thunk: Optional[Callable[[], Any]] = thunk
+        self._box: Optional[List[Any]] = box
         self._signals = signals
 
     def run(self) -> None:
+        thunk, self._thunk = self._thunk, None
+        box, self._box = self._box, None
         try:
-            result = self._thunk()
-        except BaseException as exc:  # noqa: BLE001 — thread boundary, re-emitted
-            self._signals.failed.emit(self._id, exc)
-        else:
-            self._signals.finished.emit(self._id, result)
+            box.append((True, thunk()))
+        except BaseException as exc:  # noqa: BLE001 — thread boundary, delivered as on_fail
+            box.append((False, exc))
+        del thunk, box
+        self._signals.finished.emit(self._id)
 
 
 class AnalysisRunner(QtCore.QObject):
@@ -82,12 +133,14 @@ class AnalysisRunner(QtCore.QObject):
         self._pool = QtCore.QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self._signals = _Signals(self)
-        self._signals.finished.connect(self._deliver_finished)
-        self._signals.failed.connect(self._deliver_failed)
+        self._signals.finished.connect(self._deliver)
         self._job_id = 0
         self._current: Optional[Tuple[int, Callable[[Any], None],
                                       Optional[Callable[[BaseException], None]],
                                       str, Tuple[Any, ...]]] = None
+        # (job_id, thunk, box) of the job in flight: this thread's references to what
+        # the job holds, released by _deliver once the job has let go of its own.
+        self._held: Optional[Tuple[int, Callable[[], Any], List[Any]]] = None
         # Callbacks registered via run_when_idle() while a job was in flight.
         # Drained AFTER the finishing job's own on_done (see _deliver_finished),
         # so a deferred refresh never pre-empts the completing analysis's render.
@@ -118,10 +171,25 @@ class AnalysisRunner(QtCore.QObject):
         for w in widgets:
             w.setEnabled(False)
         self.busy_changed.emit(True, description)
-        self._pool.start(_Job(self._job_id, thunk, self._signals))
+        box: List[Any] = []
+        self._held = (self._job_id, thunk, box)
+        self._pool.start(_Job(self._job_id, thunk, box, self._signals))
         return True
 
     # -- delivery (GUI thread, via queued signals) --------------------------
+    @QtCore.Slot(int)
+    def _deliver(self, job_id: int) -> None:
+        """Hand the finished job's outcome to on_done or on_fail. The held thunk
+        and box are dropped here, on this thread, when this method returns."""
+        held, self._held = self._held, None
+        if held is None or held[0] != job_id:
+            return                  # defensive only, as in _finish
+        ok, value = held[2][0]
+        if ok:
+            self._deliver_finished(job_id, value)
+        else:
+            self._deliver_failed(job_id, value)
+
     def _finish(self, job_id: int):
         """Clear the busy state and return the job record (None if stale).
 
@@ -185,7 +253,6 @@ class AnalysisRunner(QtCore.QObject):
         if primary_exc is not None:
             raise primary_exc
 
-    @QtCore.Slot(int, object)
     def _deliver_finished(self, job_id: int, result: Any) -> None:
         cur = self._finish(job_id)
         if cur is None:
@@ -197,7 +264,6 @@ class AnalysisRunner(QtCore.QObject):
             primary_exc = exc
         self._drain_after(primary_exc)  # then the deferred refreshes it may depend on
 
-    @QtCore.Slot(int, object)
     def _deliver_failed(self, job_id: int, exc: BaseException) -> None:
         cur = self._finish(job_id)
         if cur is None:
@@ -245,14 +311,19 @@ class AnalysisRunner(QtCore.QObject):
 
 
 _runner: Optional[AnalysisRunner] = None
+_collector: Optional[_GuiThreadCollector] = None
 
 
 def runner() -> AnalysisRunner:
     """The process-wide runner (created lazily, on first use from the GUI
     thread). A singleton so every module and MainWindow share one busy state
-    without threading a reference through six constructors."""
-    global _runner
+    without threading a reference through six constructors. The first call also
+    moves garbage collection to the GUI thread (`_GuiThreadCollector`), for the
+    life of the process."""
+    global _runner, _collector
     if _runner is None:
+        if _collector is None:
+            _collector = _GuiThreadCollector()
         _runner = AnalysisRunner()
     return _runner
 
@@ -281,6 +352,11 @@ class RunSlot:
     retry waits for idle; without it the press is refused. ``notice`` reports the busy
     press either way. The retry re-checks the target with ``available`` and, while it
     can run, hands it to ``rerun``; a slot built without ``rerun`` never queues.
+    ``asked`` holds the inputs the press read that its retry must not read again,
+    because the user can move them while the worker is busy and the Run is the one
+    asked for at the press (a line switch's position, which also names the pick the
+    Run may replace): it waits with the target, the latest press's winning, and the
+    retry hands it to ``rerun`` as keywords, ``rerun(target, **asked)``.
     ``hold`` is that busy arm alone, for a Run that must turn a busy press away before
     it reads its inputs or asks the user anything.
 
@@ -303,6 +379,7 @@ class RunSlot:
                  before_delivery: Optional[Callable[[], None]] = None) -> None:
         self.epoch = 0
         self.pending: Any = False
+        self.pending_asked: Dict[str, Any] = {}
         self._available = available
         self._rerun = rerun
         self._before_delivery = before_delivery
@@ -316,7 +393,8 @@ class RunSlot:
         return token is not None and token == self.epoch
 
     def hold(self, *, target: Any, queue: bool,
-             notice: Optional[Callable[[], None]] = None) -> bool:
+             notice: Optional[Callable[[], None]] = None,
+             asked: Optional[Dict[str, Any]] = None) -> bool:
         """While the worker is busy, queue or refuse the press as ``submit`` does and
         return True; return False, doing nothing, while it is idle."""
         if not runner().is_busy:
@@ -326,6 +404,7 @@ class RunSlot:
                 raise ValueError('a RunSlot without a rerun hook cannot queue a press')
             first = not self.pending
             self.pending = target
+            self.pending_asked = dict(asked or {})
             if first:
                 run_when_idle(self.flush)
         if notice is not None:
@@ -338,9 +417,9 @@ class RunSlot:
                *, target: Any, queue: bool, busy_widgets: Sequence[Any] = (),
                notice: Optional[Callable[[], None]] = None,
                description: str = 'analysis', paint: bool = True,
-               bump: bool = True) -> bool:
+               bump: bool = True, asked: Optional[Dict[str, Any]] = None) -> bool:
         """Dispatch ``thunk``; returns whether it was dispatched now."""
-        if self.hold(target=target, queue=queue, notice=notice):
+        if self.hold(target=target, queue=queue, notice=notice, asked=asked):
             return False
         token: Optional[int] = None
         if paint:
@@ -367,16 +446,17 @@ class RunSlot:
                                    description=description, busy_widgets=busy_widgets)
 
     def flush(self) -> None:
-        """The deferred retry: empty the pending slot, and rerun its target while
-        ``available`` says the target can still run."""
+        """The deferred retry: empty the pending slot, and rerun its target, with the
+        inputs its press asked for, while ``available`` says the target can still run."""
         target, self.pending = self.pending, False
+        asked, self.pending_asked = self.pending_asked, {}
         if (target and self._rerun is not None
                 and (self._available is None or self._available(target))):
             try:
                 if self._before_delivery is not None:
                     self._before_delivery()
             finally:
-                self._rerun(target)
+                self._rerun(target, **asked)
 
 
 BUSY_NOTICE ='Busy — wait for the running analysis to finish.'
@@ -399,6 +479,14 @@ def busy_notice(widget: QtWidgets.QWidget) -> None:
             widget.mapToGlobal(QtCore.QPoint(0, 0)), BUSY_NOTICE, widget)
 
 
+def finished_notice(widget: QtWidgets.QWidget, description: str) -> None:
+    """Say on the main window's status bar that ``description`` finished, for four
+    seconds: the one home of the "Finished: …" line."""
+    win = widget.window()
+    if isinstance(win, QtWidgets.QMainWindow):
+        win.statusBar().showMessage(f'Finished: {description}.', 4000)
+
+
 def _reset_for_tests() -> None:
     """Drop the singleton between tests. Asserts the worker is idle first so a
     wedged job fails loudly in the test that caused it."""
@@ -407,7 +495,5 @@ def _reset_for_tests() -> None:
         assert _runner.wait_for_idle(), 'AnalysisRunner still busy at reset'
         _runner._idle_queue.clear()
         _runner = None
-        # Collect the garbage left so far while no job runs, rather than leave it to a
-        # later collection that may fall inside another runner's job.
-        import gc
+        # Free what the dropped runner and the test left, on this thread, while no job runs.
         gc.collect()

@@ -2,11 +2,11 @@ Date/Time,1/1/2026 12:00:00 PM
 Sample ID,FF sphere apparent in water
 Operator ID,Synthetic
 Sample Liquid,water
-Refractive Index of Sample Liquid,1.33
+Refractive Index of Sample Liquid,1.334808725376959
 Refractive Index Inc. (dn/dc) (mL/g),0.135
 Calibration Constant,3.1496E-10
 Calibration Liquid,Toluene
-Refractive Index of Calibration Liquid,1.496
+Refractive Index of Calibration Liquid,1.49956
 Rayleigh Ratio of Calibration Liquid,3.1496E-05
 Wavelength (nm),532
 'A' Dark Count Rate,0
@@ -38,15 +38,15 @@ Intensity - Concentration 1 - Angle 9,6620
 Intensity - Concentration 1 - Angle 10,7325
 Intensity - Concentration 1 - Angle 11,8485
 Intensity - Concentration 1 - Angle 12,10461
-Intensity - Concentration 2 - Angle 1,989738
-Intensity - Concentration 2 - Angle 2,776633
-Intensity - Concentration 2 - Angle 3,647159
-Intensity - Concentration 2 - Angle 4,568618
-Intensity - Concentration 2 - Angle 5,512370
-Intensity - Concentration 2 - Angle 6,476003
-Intensity - Concentration 2 - Angle 7,455527
-Intensity - Concentration 2 - Angle 8,449368
-Intensity - Concentration 2 - Angle 9,454919
-Intensity - Concentration 2 - Angle 10,485970
-Intensity - Concentration 2 - Angle 11,543082
-Intensity - Concentration 2 - Angle 12,652335
+Intensity - Concentration 2 - Angle 1,994088
+Intensity - Concentration 2 - Angle 2,779889
+Intensity - Concentration 2 - Angle 3,649713
+Intensity - Concentration 2 - Angle 4,570703
+Intensity - Concentration 2 - Angle 5,514090
+Intensity - Concentration 2 - Angle 6,477444
+Intensity - Concentration 2 - Angle 7,456750
+Intensity - Concentration 2 - Angle 8,450421
+Intensity - Concentration 2 - Angle 9,455834
+Intensity - Concentration 2 - Angle 10,486796
+Intensity - Concentration 2 - Angle 11,543853
+Intensity - Concentration 2 - Angle 12,653105

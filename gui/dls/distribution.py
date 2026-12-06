@@ -5,7 +5,7 @@ the peak table and the α sweep.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Dict, List, Optional, Tuple
 
 import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -26,9 +26,10 @@ from gui.field_labels import humanize_field_names
 from gui.help import add_help_to_groupbox, HelpBadge
 from gui.notes_block import NotesBlock, qualifier_words
 from gui.plot_overlays import show_plot_placeholder, PLACEHOLDER_GRAY
-from gui.distribution_fit_fields import DistributionFitFields
+from gui.distribution_fit_fields import DistributionFitFields, add_amplitude_floor_row
 from gui.theme import ThemedLabel, set_flag
-from gui.widgets import MeasurementPicker, make_plot_pane, marker_swatch, NAME_COL_MAX_W
+from gui.widgets import (MeasurementPicker, make_plot_pane, marker_swatch, NAME_COL_MAX_W,
+                         put_line_first)
 from gui.worker import BACKGROUND_RUN_TOOLTIP, BUSY_NOTICE, RunSlot
 from core.formatting import format_fixed_sig
 
@@ -38,10 +39,12 @@ from gui.dls.fits import (_DIST_METHODS, _METHOD_LINESTYLE, _fit_label, _failed_
 from gui.dls.common import (_STALE_HINT, _widen_row_gap, _weighting_title, _selection_export_names,
                             _sample_label_of, _sample_prefixes, _PICKER_HELP, _GROUP_FIELD_CONC,
                             _GROUP_FIELD_ANGLE, _GROUP_PICKER_BULLETS, _left_out_lines,
-                            _union_missing, _needs_lines)
+                            _union_missing, _needs_lines,
+                            GEOMETRIC_MEAN_SENTENCE)
 from gui.dls.legend import (_method_legend_entries, _measurement_legend_entries, _draw_key,
                             export_legend_dressing)
 from gui.dls.bases import _DeferredRepaint, _ResidualRatioMixin
+from gui.dls.correlogram import _depolarized_title
 
 
 #: The Distribution sub-tab's peak-table title and passive tooltip: every cell is the peak's
@@ -50,11 +53,9 @@ _PEAK_RESULTS_TITLE = 'Peak results (geometric-mean Rh · % of weight)'
 
 
 _PEAK_TABLE_TOOLTIP = (
-    "Each cell is one peak: its geometric-mean Rh, the average of ln Rh over the peak "
-    "(for a lognormal fit, its fitted median), and its share of the total weight. "
-    "Overlapping peaks and a population past the Rh grid's end shift the mean; a peak "
-    "whose top is the grid's first or last point is marked (Theory-and-Equations-Guide "
-    "§3.4.1).")
+    GEOMETRIC_MEAN_SENTENCE +
+    "Overlapping peaks and a population past the Rh grid's end shift it "
+    "(Theory Guide §3.4.1).")
 
 
 def _nearest_log_node(grid: np.ndarray, x: float) -> int:
@@ -157,7 +158,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         self.checklist = MeasurementPicker(
             self.controller, self.selection, kinds=('dls',),
             label_fn=measurement_display_name, header_fn=sample_display_name,
-            tooltip_fn=measurement_hover_card,
+            tooltip_fn=lambda lm: measurement_hover_card(lm, run_name=self.controller.current_run_name),
             help_text=_PICKER_HELP, help_bullets=_GROUP_PICKER_BULLETS,
             group_fields=(_GROUP_FIELD_CONC, _GROUP_FIELD_ANGLE))
         self.checklist.selectionChanged.connect(self._on_selection_changed)
@@ -174,17 +175,14 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                                  'cumulant average.',
                                  '<b>Click</b> a ⚠ line or lettered peak for what to '
                                  'do.',
-                                 '<b>Residual weighting</b>: the Biganzoli–Ferri '
-                                 'variance (default, about twice as slow), or g₁² to '
+                                 '<b>Residual weighting</b>: <b>Sourced variance</b> '
+                                 '(default, about twice as slow), or g₁² to '
                                  'reproduce a result reported under it.',
                                  '<b>CONTIN α selection</b>: robust GCV (default), the '
-                                 'L-curve corner or the F-test, where a higher '
-                                 '“probability to reject” gives a smoother fit.',
+                                 'L-curve corner or the F-test.',
                                  '<b>GCV robustness γ</b>: 0.1 (default) is robust GCV, '
-                                 '1 classical GCV (Theory-and-Equations-Guide §3.4.7).',
-                                 'A method no ticked measurement can use is '
-                                 '<b>grayed</b>, its tooltip naming what to enter.',
-                                 'Kept fits and a failed lognormal: User-Manual §8.3.1.',
+                                 '1 classical GCV.',
+                                 'Kept fits and a failed lognormal: Manual §8.3.1.',
                              ])
         form = QtWidgets.QFormLayout(box)
         # Per-method checkboxes (replacing the old single "Overlay NNLS+CONTIN").
@@ -201,11 +199,11 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         self.axis_combo = QtWidgets.QComboBox()
         self.axis_combo.addItem('Rh (nm)', 'rh')
         self.axis_combo.addItem('Γ (decay rate, 1/s)', 'gamma')
-        self.axis_combo.setToolTip('Plot the distribution against the size (Rh, via Stokes–Einstein — needs the committed viscosity and temperature) or against the raw decay rate Γ, which is what the correlogram measures; the Γ view lets you compare angles before the size conversion is trusted.')
+        self.axis_combo.setToolTip('Rh is Γ converted through Stokes–Einstein with the committed viscosity and temperature. Γ is what the correlogram measures.')
         self.axis_combo.currentIndexChanged.connect(self._on_axis_changed)
         form.addRow('Distribution axis:', self.axis_combo)
 
-        # Weighting selector (Phase 1b): re-express the SAME intensity distribution as
+        # Weighting selector: re-express the SAME intensity distribution as
         # volume/surface/number. A re-presentation, not a re-fit — switching weighting
         # redraws from the cached intensity result (no recompute).
         self.weighting_combo = QtWidgets.QComboBox()
@@ -219,16 +217,12 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             'don’t improve or re-measure it.',
             bullets=[
                 'Treat a large small-particle population in the number view as '
-                '<b>suspect</b> unless the intensity data clearly supports it.',
-                'A reweighted view carries no ± and is well-posed only for <b>spheres</b> '
-                '(Theory-and-Equations-Guide §3.7).',
-                'Pick the sphere scattering model to match the sample: <b>Rayleigh</b> '
-                '(very small particles), <b>RDG</b> (low contrast), or <b>Mie</b> (the '
-                'general high-contrast/large case, e.g. latex in water). RDG and Mie need '
-                'the hand-entered <b>solute refractive index</b> (Data tab).',
+                '<b>suspect</b> unless the intensity data clearly supports it '
+                '(Theory Guide §3.7).',
+                'More: Manual §8.3.3.',
             ]))
         wholder = QtWidgets.QWidget(); wholder.setLayout(wrow)
-        form.addRow('Weighting:', wholder)
+        form.addRow('Display weighting:', wholder)
         # Sphere scattering model (revealed only for a non-intensity weighting).
         self.model_combo = QtWidgets.QComboBox()
         for key in OPTICAL_MODELS:
@@ -239,7 +233,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             '• RDG sphere: low contrast; needs the solute refractive index (Data tab).\n'
             '• Mie sphere: the general case, where RDG and Rayleigh fail (high contrast, '
             'larger particles); also needs the solute refractive index.\n'
-            'Each law\'s validity bounds: Theory-and-Equations-Guide §3.7.')
+            'Each law\'s validity bounds: Theory Guide §3.7.')
         self.model_combo.currentIndexChanged.connect(self._on_weighting_changed)
         form.addRow('Sphere model:', self.model_combo)
         self._model_label = form.labelForField(self.model_combo)
@@ -258,9 +252,14 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         self.fit_fields = DistributionFitFields(self)
         self.fit_fields.add_rows(form)
         self.reseed_from_settings()
+        # The amplitude floor every method's peaks are judged against: a per-run box of
+        # this tab's own, not one of the group above, which is also the Settings tab's.
+        # Built at the engine's default and set by the user alone; no Settings path
+        # reseeds it.
+        self.amplitude_floor = add_amplitude_floor_row(form)
         note = ThemedLabel('Delay window + baseline region are set on the '
-                           'Correlogram tab (shared). Each ticked method runs on '
-                           'every ticked measurement that has its inputs.',
+                           'Correlogram tab (shared). Each ticked method is fitted to '
+                           'every ticked run that has its inputs.',
                            role='hint', size=10)
         note.setWordWrap(True)
         form.addRow(note)
@@ -309,7 +308,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         dist_layout.addWidget(self.run_button)
         # The notes of the shown fits and their reweighted views: one line per failed
         # precondition and a marker on each peak it is about. Pinned under the column
-        # right below the peak table (R8.6).
+        # right below the peak table.
         self.notes_block = NotesBlock(what='fits')
         self.notes_block.watch(self.result_table)
         self._block_fits: set = set()       # id() of each fit the block was fed
@@ -325,7 +324,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         self.status = QtWidgets.QLabel('')
         self.status.setWordWrap(True)
         # A red flag label for run-skips, mirroring the Correlogram tab so a skipped
-        # measurement uses the same channel everywhere (style guide §5 R5.5) rather than
+        # measurement uses the same channel everywhere rather than
         # hiding on the muted status line. Set via the shared tiered renderer.
         self.flag_label = ThemedLabel('', role='error', bold=True)
         self.flag_label.setWordWrap(True)
@@ -360,13 +359,10 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         self.bottom_combo.addItem('Residuals', 'residuals')
         self.bottom_combo.addItem('α-sweep (CONTIN)', 'alpha')
         self.bottom_combo.setToolTip(
-            'What the lower panel shows.\n'
-            '• Residuals: data − reconstructed g₂−1 vs delay time, for the '
-            'methods ticked on this sub-tab, each in its own line style; the parametric '
-            'fits\' are on the Correlogram sub-tab.\n'
-            '• α-sweep: how CONTIN chose its regularization α — the L-curve corner, '
-            'the GCV minimum, or the F-test curve (Theory-and-Equations-Guide §3.4.5). '
-            'CONTIN results only.')
+            '• Residuals: data − reconstructed g₂−1, for the methods ticked on this '
+            'sub-tab.\n'
+            '• α-sweep: how CONTIN chose its regularization α '
+            '(Theory Guide §3.4.5).')
         self.bottom_combo.currentIndexChanged.connect(self._on_bottom_changed)
         brow.addWidget(self.bottom_combo)
         brow.addWidget(HelpBadge(
@@ -379,16 +375,14 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                 '<b>F-test</b>: the curve climbs with α; the pick is the smoothest fit not '
                 'significantly worse than the best.',
                 'A <b>red halo</b> marks an α on a sweep edge, no L-curve corner or a '
-                'one-point sweep; the F-test’s own two notes draw none and are lines under '
-                'the peak table.',
-                'One sweep per CONTIN curve, colored to match the distribution above '
-                '(User-Manual §8.3.2).',
+                'one-point sweep; the F-test’s own two notes draw none.',
+                'More: Manual §8.3.2.',
             ]))
         self.export_sweep_button = QtWidgets.QPushButton('Export α-sweep…')
         self.export_sweep_button.setEnabled(False)
         self.export_sweep_button.setToolTip(
-            'Write the α-sweep (alphas, norms, and the GCV/F-test score curve) to an '
-            'Origin CSV — one file per CONTIN curve.')
+            'Origin CSV of the alphas, norms and GCV/F-test score curve, one file per '
+            'CONTIN curve.')
         self.export_sweep_button.clicked.connect(self._on_export_sweep)
         brow.addWidget(self.export_sweep_button)
         brow.addStretch(1)
@@ -399,18 +393,20 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             self.canvas, self.figure, self.ax, self.resid_ax, self._on_resid_dragged)
         right.addWidget(self.axis_bar)
         self._update_weighting_controls_visibility()
-        self._clear('Tick measurements + methods, then Run.')
+        self._clear('Tick correlograms + methods, then Run.')
         # Connected last, once the axes they redraw exist: a method box and every fit
         # field choose which stored fits are shown, so each moves the plot at once.
         for cb in self.method_checks.values():
             cb.toggled.connect(self._on_fit_input_moved)
         self.fit_fields.changed.connect(self._on_fit_input_moved)
+        self.amplitude_floor.valueChanged.connect(self._on_fit_input_moved)
 
-    def reseed_from_settings(self) -> None:
-        """(Re)seed the fit fields from the global Settings defaults. The per-run values
-        the user sets here always win (run_distribution honors explicit kwargs over its
-        settings setdefault)."""
-        self.fit_fields.seed_from_settings(self.controller.settings)
+    def reseed_from_settings(self, moved: Optional[AbstractSet[str]] = None) -> None:
+        """(Re)seed the fit fields whose Settings field moved (`moved`; every field when
+        None) from the global Settings defaults. The per-run values the user sets here
+        always win (run_distribution honors explicit kwargs over its settings
+        setdefault), and a Settings change to another field leaves them."""
+        self.fit_fields.seed_from_settings(self.controller.settings, moved)
 
     def reshow(self) -> None:
         """Re-read what the controller holds after a Settings apply, whose clear may have
@@ -421,9 +417,11 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
 
     def _grid_kwargs(self, method: str) -> Dict:
         """This tab's per-run fit kwargs for `method` -- the shared group's
-        `fit_kwargs`. Riding here also puts them in `_fit_signature`, so moving a field
-        marks a shown fit out of date."""
-        return self.fit_fields.fit_kwargs(method)
+        `fit_kwargs` and the amplitude floor box's value. Riding here also puts them in
+        `_fit_signature`, so moving a field marks a shown fit out of date; and the
+        averaging prompt's copy of this tab's settings reads them here too."""
+        return {**self.fit_fields.fit_kwargs(method),
+                'amplitude_floor': self.amplitude_floor.floor()}
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -665,12 +663,15 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             self._solute_ri_hint_label.setVisible(bool(text))
 
     def _solute_ri_summary(self) -> str:
-        """A read-only reminder of the ticked measurements' committed solute RI (edited on
-        the Data tab, invariant 5): the value or values set, '' when none is."""
+        """A read-only reminder of the committed solute RI of the ticked measurements'
+        samples (a sample property, edited on the Data tab and read through
+        `Controller.sample_view`, invariant 5): the value or values set, '' when none is."""
         ws = self.controller.workspace.measurements
         ids = [i for i in self.selection.ids() if i in ws and ws[i].kind == 'dls']
-        present = [v for v in (ws[iid].committed_params.get('solute_refractive_index')
-                               for iid in ids) if v is not None]
+        sids = {self.controller.sample_id_of(iid) for iid in ids} - {None}
+        present = [v for v in (self.controller.sample_view(sid)
+                               .fields['solute_refractive_index'].value
+                               for sid in sorted(sids)) if v is not None]
         if not present:
             return ''
         uniq = sorted({round(float(v), 6) for v in present})
@@ -694,7 +695,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         ids = [i for i in self.selection.ids() if i in ws and ws[i].kind == 'dls']
         methods = self._ticked_methods()
         if not ids:
-            self.status.setText('Tick at least one measurement.'); return
+            self.status.setText('Tick at least one run.'); return
         if not methods:
             self.status.setText('Tick at least one distribution method.'); return
         if any(key == 'contin' for _label, key in methods):
@@ -718,6 +719,11 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         sigs = {(iid, key): self._fit_signature(iid, key) for iid, key, _kw in jobs}
         labels = {iid: measurement_display_name(ws[iid]) for iid in ids}
         controller = self.controller
+        # The peak picks each fit is the source of, read before it: the Run refreshes a pick
+        # whose peak it still lists, and the line after names one whose peak it no longer
+        # lists (`Controller.picks_a_run_unlisted`).
+        held = {(iid, key): controller.picks_a_run_may_unlist(('distribution', iid, key))
+                for iid, key, _kw in jobs}
 
         def work():
             results, failures = [], []
@@ -733,7 +739,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         def done(payload, _token) -> None:
             # Every finished fit lands in its own slot whatever is ticked now: it is a
             # valid fit of that (measurement, method), and only its display is gated
-            # (`_shown`, ui_style_guide.md §4.1 item 2).
+            # (`_shown`).
             results, failures = payload
             for iid, key, res in results:
                 controller.record_shown_run(('distribution', iid, key), res,
@@ -745,10 +751,28 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                 ('distribution',),
                 {('distribution', iid, key): msg for iid, key, msg in failures})
             self._draw()
+            # After the redraw's own status line, as the Mode Map tab writes its line: a
+            # refused fit is named by its failure, never here.
+            line = unlisted_line(controller.picks_a_run_unlisted(
+                [e for iid, key, _res in results for e in held[(iid, key)]]))
+            put_line_first(self.status, line)
             # The Correlogram tab can draw these too: tell it they exist, and which
             # methods to tick (a fresh Run ticks its own method).
             self.fitsChanged.emit(
                 list(dict.fromkeys(key for _iid, key, _res in results)))
+
+        def unlisted_line(unlisted) -> str:
+            """The line naming each picked Rh whose peak the Run no longer lists, '' when
+            there is none."""
+            parts = []
+            for sid, frac, _q, label in unlisted:
+                sample = controller.workspace.samples.get(sid)
+                who = sample_display_name(sample, frac) if sample is not None else sid
+                parts.append(f'{who} ({label})')
+            if not parts:
+                return ''
+            return (f'The distribution fit no longer lists the peak your picked Rh came '
+                    f'from on {"; ".join(parts)}; re-pick in Cross-Sample if needed.')
 
         def fail(exc: BaseException, token) -> None:
             # A whole-Run failure landing after a tick change must not write onto the
@@ -848,11 +872,11 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         shown = self._shown()
         self.export_button.setEnabled(bool(shown))
         if not shown:
-            self._clear('Tick measurements + methods, then Run.'
+            self._clear('Tick correlograms + methods, then Run.'
                         if not self._ticked_pairs()
-                        else 'No current fit for the ticked measurements — press Run.'
+                        else 'No current fit for what is ticked — press Run.'
                         if self._runnable_pairs()
-                        else 'No current fit for the ticked measurements.')
+                        else 'No current fit for what is ticked.')
             self._set_status(self._unshown_note())
             # `_clear` drops the flag; a ticked pair's failure in the last Run is still
             # news, and with nothing drawn the flag is where it can still be read.
@@ -904,7 +928,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             # Colour + MARKER are the measurement, line STYLE is the method -- the
             # Correlogram tab's coding, so a dash pattern means the same thing on both.
             # The marker is what carries "which measurement" for a reader who cannot use
-            # the colour (R10.1), now that line style has been taken by the method; it
+            # the colour, now that line style has been taken by the method; it
             # is placed sparsely, since a marker per inversion-grid point is a band.
             marker = self.selection.marker_for(iid)
             ls = _METHOD_LINESTYLE.get(key, '-')
@@ -912,8 +936,8 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             # The legend bookkeeping is at the BOTTOM of this loop, where the curve
             # is actually drawn: up here, a skipped curve still got an entry.
             # A failed lognormal fit draws the seed estimate, not a fit -- say so in
-            # the legend (module docstring, owner-ruled: a SAVED image must not present
-            # a seed curve as fitted). With one entry per measurement rather than one
+            # the legend (the package docstring's one exception: a SAVED image must not
+            # present a seed curve as fitted). With one entry per measurement rather than one
             # per curve, the note has to name WHICH method failed, since the entry now
             # stands for every method drawn for that run.
             if not getattr(d, 'success', True):
@@ -931,7 +955,8 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                 view_left_out.setdefault(iid, view.missing)
             elif weighted:
                 try:
-                    wd = self.controller.reweight_distribution(iid, d, weighting, model)
+                    # The fit as held, so the view records its alpha selection and notes.
+                    wd = self.controller.reweight_distribution(iid, res, weighting, model)
                 except OpticalModelError as exc:
                     reweight_errors.append(f'{measurement_display_name(ws[iid])}: {exc}')
                 except Exception as exc:  # noqa: BLE001 — surfaced in reweight_errors; defensive
@@ -984,7 +1009,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         notes = []
         n_contin = sum(1 for _i, k, _r in shown if k == 'contin')
         if n_contin > 3:
-            notes.append('CONTIN runs an α sweep per measurement — this can be slow.')
+            notes.append('CONTIN makes an α sweep for each run — this can be slow.')
         # α-selection provenance: every CONTIN fit shown is fresh, and a fresh fit's
         # signature carries the α-selection fields as they stand now, so every one ran
         # under the one selector the control shows and one note names it (method
@@ -1006,11 +1031,12 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             notes.append(unshown)
         notes.append('Peak values are also in the Summary tab.')
         self._set_status('   '.join(notes), view_left_out.items())
-        # The notes of every shown fit, of its peaks and of its reweighted view, one line
-        # per failed precondition (a CONTIN alpha at a sweep edge, a peak whose top is the
-        # Rh grid's end point, a reweighted bin outside the model range), before the peak
-        # table so each marker's letter is its line's. A peak's verdict is its fit's in
-        # either view, so its line stays while a reweighted table shows other lobes.
+        # The notes of every shown fit, of its peaks and of its reweighted view and that
+        # view's peaks, one line per failed precondition (a CONTIN alpha at a sweep edge, a
+        # peak whose top is the Rh grid's end point, a reweighted bin outside the model
+        # range), before the peak table so each marker's letter is its line's. An intensity
+        # peak's lines stay while a reweighted table is shown, beside the lines of the
+        # reweighted lobes, which are judged on their own.
         names = {(iid, key): f'{measurement_display_name(ws[iid])} · {key.upper()}'
                  for iid, key, _r in shown}
         wd_by = {(iid, key): wd for iid, key, wd in self._weighted}
@@ -1020,11 +1046,16 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                         res, with_notes=True) for n in peak_notes))
                 for iid, key, res in shown]
         fed += [(names[p], wd) for p, wd in wd_by.items() if wd is not None and p in names]
+        fed += [(names[p], tuple(
+                    n for *_v, peak_notes in self.controller.weighted_distribution_peaks(
+                        wd, with_notes=True) for n in peak_notes))
+                for p, wd in wd_by.items() if wd is not None and p in names]
         self.notes_block.show_notes(fed, n_total=len(shown))
         self._block_fits = {id(src) for _name, src in fed}
-        # Operational flags only (ui_style_guide §5), on the red tier as on the
-        # Correlogram tab (R5.5): a pair the last Run skipped, a reweighting that could
-        # not run, and a shown fit that failed with no note to say why.
+        # Operational flags only, on the red tier as on the Correlogram tab, since one
+        # event class takes one channel on every tab: a pair the last Run skipped, a
+        # reweighting that could not run, and a shown fit that failed with no note to
+        # say why.
         flag_msgs = []
         failures = self._ticked_failures()     # the last Run's, for the pairs ticked now
         if failures:
@@ -1058,8 +1089,8 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         Any artist the plotters labelled themselves -- the shared "outside model
         validity" marker -- is kept, ahead of the entries built here. A failed
         lognormal's note rides its measurement entry into the export legend, which is
-        the surface the owner's ruling is about (a saved image must not present a seed
-        curve as fitted); on screen the same fact is on the status flag.
+        the surface the rule is about (a saved image must not present a seed curve as
+        fitted); on screen the same fact is on the status flag.
         """
         if self.ax.get_legend() is not None:
             self.ax.get_legend().remove()
@@ -1227,12 +1258,13 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         weighted = weighting != INTENSITY
 
         def _peaks_for(iid, key, res):
-            # (Rh, fraction, the peak's own notes): an intensity peak carries its size
-            # verdict (`DistributionPeak.notes`); a reweighted view's lobes carry none.
+            # (Rh, fraction, the peak's own notes): each peak carries the size verdict of
+            # its own lobe, an intensity peak's (`DistributionPeak.notes`) or a reweighted
+            # one's (`WeightedPeak.notes`).
             if weighted:
                 wd = wd_by.get((iid, key))
-                return ([(rh, frac, ()) for rh, frac in
-                         self.controller.weighted_distribution_peaks(wd)] if wd else [])
+                return (self.controller.weighted_distribution_peaks(wd, with_notes=True)
+                        if wd else [])
             return [(rh, frac, notes) for rh, _g, frac, notes
                     in self.controller.distribution_peaks(res, with_notes=True)]
 
@@ -1244,14 +1276,15 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         # One ROW per (run · method), one COLUMN per positional peak -- transposed from
         # the column-per-run shape this table had, for the reason the Correlogram glance
         # table was rebuilt: this one grows a column per measurement AND per method, so
-        # it failed by construction faster than that one did. The peak count is bounded
-        # (three fit across the control column); the ticked set is not.
+        # it failed by construction faster than that one did. Every lobe is a peak, so the
+        # count follows the fit and has no fixed bound; each column keeps the width of its
+        # contents and the table scrolls sideways past the control column.
         table.setColumnCount(1 + n_rows)
         table.setRowCount(len(cols))
         table.horizontalHeader().setVisible(True)
-        # Units live in the HEADER so a cell is '29.8 · 85%' and three peaks fit.
+        # Units live in the HEADER so a cell is a short '29.8 · 85%'.
         table.setHorizontalHeaderLabels(
-            ['Measurement', *[f'{_ordinal_peak(r)} (nm · %)' for r in range(n_rows)]])
+            ['Run', *[f'{_ordinal_peak(r)} (nm · %)' for r in range(n_rows)]])
         # The weighting names the whole table, not each column: it is one control's
         # value, and repeating it per column was spending the width the peaks need. A
         # reweighted view says what it is in its qualifier's words (a model-dependent
@@ -1259,9 +1292,13 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
         views = [wd for wd in wd_by.values() if wd is not None]
         words = ((qualifier_words(views[0], exclude=('distribution_weighted',))
                   if views else [WEIGHTING_LABELS[weighting]]) if weighted else [])
-        # The fits' residual weighting, when it is not the default, joins the title too.
+        # The fits' residual weighting, when it is not the default, joins the title too,
+        # and so do the depolarized runs among them, counted as the weighting is.
         residual, clauses = _weighting_title([res for _iid, _key, res in cols])
-        words += residual
+        vh_words, vh_clauses = _depolarized_title(self.controller,
+                                                  [iid for iid, _key, _res in cols])
+        words += [*residual, *vh_words]
+        clauses = '\n'.join(t for t in (clauses, *vh_clauses) if t)
         self.results_label.setText(
             f'{_PEAK_RESULTS_TITLE} — {", ".join(words)}' if words else _PEAK_RESULTS_TITLE)
         self.results_label.setToolTip(clauses)
@@ -1280,7 +1317,7 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
             name.setIcon(marker_swatch(self.selection.color_for(iid),
                                        self.selection.marker_for(iid)))
             if iid in ws:
-                name.setToolTip(measurement_hover_card(ws[iid]))
+                name.setToolTip(measurement_hover_card(ws[iid], run_name=self.controller.current_run_name))
             table.setItem(r, 0, name)
             peaks = peaks_per[r]
             # Each peak is a value of the fit and of its reweighted view, and carries its
@@ -1299,14 +1336,15 @@ class _DistributionTab(_DeferredRepaint, _ResidualRatioMixin, QtWidgets.QWidget)
                 it = QtWidgets.QTableWidgetItem(txt)
                 table.setItem(r, c, it)
                 if txt == '—' or not self.notes_block.mark_item(
-                        it, (*notes, *own), ('weights', 'mean_rh_nm')):
+                        it, (*notes, *own), ('weights', 'weight_fraction', 'mean_rh_nm')):
                     it.setToolTip(txt)
         table.resizeColumnsToContents()
         if table.columnWidth(0) > NAME_COL_MAX_W:
             table.setColumnWidth(0, NAME_COL_MAX_W)
-        for c in range(1, 1 + n_rows):
-            table.horizontalHeader().setSectionResizeMode(
-                c, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        # The last column takes what width is left, so a table of few peaks fills the
+        # column; one of many keeps every cell whole and scrolls (a stretched column
+        # shrank each peak to an elided sliver).
+        table.horizontalHeader().setStretchLastSection(True)
         # No max-height cap: the peak table sits in a stretch slot of the vertical
         # splitter, so it should fill (and be resizable into) that slot rather than
         # stay pinned to a row-count height (which stopped the results section from

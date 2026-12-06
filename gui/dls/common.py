@@ -28,8 +28,8 @@ from gui.widgets import STALE_HINT, STALE_UNRUNNABLE
 _STALE_HINT = STALE_HINT
 
 
-# The same mark for a fit kept on screen while Run is off, so it does not ask for Run
-# (ui_style_guide.md § 4, "Unavailable analysis").
+# The same mark for a fit kept on screen while Run is off, so it does not ask for Run:
+# a selection the analysis cannot run turns Run off, and the result on screen stays.
 _STALE_UNRUNNABLE = STALE_UNRUNNABLE
 
 
@@ -38,7 +38,7 @@ _STALE_UNRUNNABLE = STALE_UNRUNNABLE
 _FOCUSED = object()
 
 
-#: The title over a pooled fit's Results table (Γ vs q², D vs c, a Mode Map family).
+#: The title over a pooled fit's Results table (Γ vs q², D vs c, a Mode Map family, DDLS).
 _RESULTS_TITLE = 'Results'
 
 
@@ -55,9 +55,9 @@ def _widen_row_gap(figure, hspace: float = 0.06) -> None:
 
 
 # A residual weighting is a word in a DLS results table's title only when it is not the
-# program's default (`ui_style_guide.md` § 5, "A residual weighting on screen"): the default
-# is silent as it is in the export (`analysis/dls/cumulants.py`, whose sets these are), and
-# the classical limit a fit falls to without a committed count rate is named.
+# program's default: the default is silent as it is in the export
+# (`analysis/dls/cumulants.py`, whose sets these are), and the classical limit a fit
+# falls to without a committed count rate is named.
 _CLASSICAL_WEIGHTING = WEIGHTING_PREFIX + 'biganzoli-classical'
 
 
@@ -193,15 +193,12 @@ def _sample_prefixes(controller, iids) -> dict:
 # picker's label callables -- the one builder every surface in the program shares.
 
 # Help shown on the "?" badge of the DLS measurement pickers (how-to-use).
-_PICKER_HELP = 'Tick the measurements to analyze and overlay.'
+_PICKER_HELP = 'Tick the runs to analyze and overlay.'
 
 
 _PICKER_BULLETS = [
-    'Ticked measurements are fit and co-plotted together.',
-    'Grouped by sample — you can tick across samples to compare.',
-    '<b>Select all / none</b> toggles the whole list at once.',
-    'Selecting in the Workspace sidebar only navigates; the tick boxes here '
-    'decide what is analyzed.',
+    'You can tick across samples to compare.',
+    'Selecting in the Workspace sidebar only navigates.',
 ]
 
 
@@ -217,10 +214,11 @@ _GROUP_FIELD_ANGLE = ('angle_deg', 'angle', lambda a: f'{a:g}°')
 
 
 # The cross-sample pickers (Correlogram + Distribution) offer both group-tick fields, so
-# their help gains one extra bullet over the bare picker.
+# their help gains the group-tick bullet over the bare picker, and the Manual pointer.
 _GROUP_PICKER_BULLETS = _PICKER_BULLETS + [
-    '<b>Tick all at concentration / angle</b> ticks every listed measurement '
-    'sharing the chosen value (concentration in mg/mL, angle in °).',
+    '<b>Tick all at concentration / angle</b> ticks every listed run sharing the chosen '
+    'value.',
+    'More: Manual §8.1.1.',
 ]
 
 
@@ -256,3 +254,9 @@ def _needs_lines(missing) -> str:
     """One line per missing input, as a grayed entry's tooltip lists them under
     'Needs:'."""
     return '\n'.join(missing_input_lines(missing, counted='ticked'))
+
+
+#: What a peak table's "geometric mean" is, the sentence both its tooltips open with.
+GEOMETRIC_MEAN_SENTENCE = (
+    "The geometric mean is the exponential of the weighted average of ln Rh over the "
+    "peak (for a lognormal fit, its fitted median). ")

@@ -24,20 +24,20 @@ from __future__ import annotations
 
 from typing import Dict, List
 
-from core.data_models import KELVIN_AT_ZERO_CELSIUS
+from core.data_models import KCPS_TO_CPS, KELVIN_AT_ZERO_CELSIUS, MG_PER_ML_TO_G_PER_ML
 
 # Linear quantities: unit label -> multiplicative factor to the canonical unit.
 # The FIRST entry of each dict is the human-scale default the GUI starts on.
 _LINEAR: Dict[str, Dict[str, float]] = {
     # canonical g/mL
-    'concentration': {'mg/mL': 1e-3, 'g/L': 1e-3, 'µg/mL': 1e-6, 'g/mL': 1.0},
+    'concentration': {'mg/mL': MG_PER_ML_TO_G_PER_ML, 'g/L': 1e-3, 'µg/mL': 1e-6, 'g/mL': 1.0},
     # canonical Pa·s   (cP was dropped — it is identical to mPa·s, so offering
     # both only invited confusion)
     'viscosity': {'mPa·s': 1e-3, 'Pa·s': 1.0},
     # canonical s
     'time': {'µs': 1e-6, 'ns': 1e-9, 'ms': 1e-3, 's': 1.0},
     # canonical cps (counts per second)
-    'intensity': {'kcps': 1e3, 'cps': 1.0, 'Mcps': 1e6},
+    'intensity': {'kcps': KCPS_TO_CPS, 'cps': 1.0, 'Mcps': 1e6},
     # --- plot-axis display quantities. The first entry of each is the
     # human-scale default the plots start on. ---
     'scattering_q2': {'nm⁻²': 1e18, 'm⁻²': 1.0},          # canonical m^-2
@@ -106,9 +106,8 @@ def convert(quantity: str, value: float, from_unit: str, to_unit: str) -> float:
     """Convert `value` between any two listed units of a linear quantity.
 
     Exists for values stored in a *declared non-canonical* unit — the SLS
-    result fields carry q² in nm⁻² by decision (spec engineering-04 stage 2),
-    so the display layer converts from that declared source unit rather than
-    from the canonical one.
+    result fields carry q² in nm⁻², so the display layer converts from that
+    declared source unit rather than from the canonical one.
 
     Guarantee (load-bearing for the plotting byte-identity harness): when
     ``from_unit == to_unit`` the factor is exactly ``1.0`` (x/x == 1.0 for any

@@ -10,16 +10,17 @@ with the six agreed modules:
 
 Design (settled with the user)
 ------------------------------
-* Sidebar = the live workspace: samples (auto-grouped by polymer/solvent/rounded
-  temperature) with their measurements beneath. Loading and selection are global;
+* Sidebar = the live workspace: samples (a load groups by the identity its files state,
+  and joins an earlier load's sample only on a full one: polymer, solvent, temperature and
+  wavelength) with their measurements beneath. Loading and selection are global;
   picking a measurement points every module at it.
 * The modules have different SCOPES, and the sidebar adapts:
     - sample-scoped (Data, DLS, SLS, Utilities): sidebar is the navigator;
     - aggregate (Cross-Sample): sidebar will become an include/exclude list;
     - global (Settings): sidebar is irrelevant and is disabled.
 * Data owns parameter editing + commit; the analysis modules read committed
-  parameters and never edit them. Committing can change a sample's identity, so
-  the Data module signals the shell to re-group and refresh the sidebar.
+  parameters and never edit them. Committing can change a sample's identity and
+  merge samples, so the Data module signals the shell to refresh the sidebar.
 
 All six modules are built and wired here. The navigation and the
 load -> confirm -> analyze loop run end to end through the controller.
@@ -36,8 +37,11 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from app.version import __version__
 from app.controller import Controller
 from app.loading import load_dls_files, load_sls_files
-from core.naming import (UNCONFIRMED_SAMPLE, measurement_display_name,
-                         measurement_hover_card, sample_display_name)
+from core.naming import (UNCONFIRMED_SAMPLE, is_replicate_average,
+                         measurement_display_name, measurement_hover_card,
+                         sample_display_name)
+from core.workspace import (RESULT_QUANTITY_TITLES, SessionRefused, replicate_rh_key,
+                            replicate_source_set)
 # The generic DLS fallback (`_try_generic_dls`) parses here, behind its units prompt;
 # the instrument parsers and the load itself are `app/loading.py`'s.
 from parsers.base_parser import MalformedDataError, ParseError
@@ -58,9 +62,10 @@ from gui.export_helper import (
     trace_suggested_name)
 from gui.help import install_tooltip_gate, set_tooltips_enabled, section_header
 from gui.theme import ThemedLabel, color as theme_color, retheme, is_dark
-from gui.widgets import (roomy_tabs, EmptyState, show_parse_notes,
-                         confirm_regroup_losses)
-from gui.worker import RunSlot, runner, run_when_idle
+from gui.widgets import (roomy_tabs, EmptyState, show_parse_notes, committed_run_value,
+                         confirm_sample_ask, confirm_replacing_picks, question_with_details,
+                         settle_pending_edits)
+from gui.worker import RunSlot, finished_notice, runner, run_when_idle
 from plotting.plots import (
     set_palette, set_plot_units, set_onscreen_plot_theme, apply_figure_theme)
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
@@ -80,6 +85,25 @@ class _WheelGuard(QtCore.QObject):
 
 # Object name of the scroll area each module tab rides in (`MainWindow._scrollable`).
 MODULE_SCROLL = 'module_scroll'
+
+# What a load does with the samples, on both load buttons, as the grouping gestures below
+# say theirs (`Controller.add_loaded`).
+_LOAD_TIP = ('The files picked together are one load, grouped by what they state. A later '
+             'load joins an earlier sample only when its files state the solute, solvent, '
+             'temperature and wavelength (Manual §7.1).')
+# What each of the sidebar's grouping gestures does, as its menu tooltip.
+_MOVE_TO_NEW_TIP = (
+    'From one sample, the new one copies its identity, solvent viscosity and chain type, '
+    "a deliberate split. The moved runs take the new sample's properties (Manual §7.1).")
+_MOVE_TO_EXISTING_TIP = (
+    "The moved runs take the picked sample's identity and properties and keep none of "
+    "their old sample's (Manual §7.1).")
+_MERGE_INTO_TIP = (
+    "Where the two samples differ, the target's properties win, and typed results outrank "
+    "picked or computed ones (Manual §7.1.2).")
+# A move or merge whose sample the Update in that ask merged away has nothing left to act on.
+_GESTURE_OVERTAKEN = ('Update merged a sample this needed into another, so nothing more was '
+                      'done; choose again from the sidebar.')
 
 
 class _MinimumHolder(QtWidgets.QWidget):
@@ -141,6 +165,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # the one-per-launch notice still owes the user.
         self._refused_session_path: Optional[str] = None
         self._refused_session_reason = ''
+        # What a session an earlier build saved held (`SessionRefused.report`), shown
+        # with the notice for the user to rebuild it from; '' for any other refusal.
+        self._refused_session_report = ''
         self._refused_session_notice_pending = False
 
         self._build_ui()
@@ -185,41 +212,38 @@ class MainWindow(QtWidgets.QMainWindow):
         side.setContentsMargins(0, 0, 0, 0)
 
         self.load_button = QtWidgets.QPushButton('Load DLS correlogram…')
+        self.load_button.setToolTip(_LOAD_TIP)
         self.load_button.clicked.connect(self._on_load_dls)
         side.addWidget(self.load_button)
 
         self.load_sls_button = QtWidgets.QPushButton('Load SLS intensities…')
+        self.load_sls_button.setToolTip(_LOAD_TIP)
         self.load_sls_button.clicked.connect(self._on_load_sls)
         side.addWidget(self.load_sls_button)
 
         self.load_trace_button = QtWidgets.QPushButton('Load count-rate trace…')
-        # The only one of the three load buttons with a tooltip: the other two
-        # labels fully describe their input, while this one's accepted formats and
-        # its unit prompt are genuine nuance.
+        # A trace joins no sample, so no pending edit stops it; its accepted formats are
+        # the nuance this tooltip carries.
         self.load_trace_button.setToolTip(
             'Count-rate (intensity vs time) traces: an ALV .ASC, a Brookhaven '
-            'count-rate CSV, or a plain two-column text file — you are asked for '
-            'its time and count-rate units. An ALV correlogram loaded above '
-            'already brings its own trace with it.')
+            'count-rate CSV, or a plain two-column text file (Manual §7.3).')
         self.load_trace_button.clicked.connect(self._on_load_trace)
         side.addWidget(self.load_trace_button)
 
         side.addWidget(section_header(
             'Workspace', 'Your loaded data, grouped into samples:',
             bullets=[
-                'Click a measurement to load it into the tabs; to overlay/fit '
-                'several, tick them in the DLS tab.',
+                'Click a run to load it into the tabs.',
                 'Click a <b>heading</b> (sample, DLS or SLS) to select everything '
-                'under it, for a one-shot parameter edit.',
-                '<b>Right-click</b> a selection to move, remove or average it '
-                '(source runs only), or a heading to remove it.',
-                'A replicate just across a 0.1 °C boundary forms its own sample '
-                '(User-Manual §7.1.1).',
-                'Stored results follow a regrouped sample; a merge asks before '
-                'dropping hand-entered or picked values.',
-                'A <b>count-rate trace</b> sits under its measurement, or in '
-                '<b>Traces</b> at the bottom; <b>right-click</b> it to attach, '
-                'detach, export or remove it.',
+                'under it.',
+                '<b>Ctrl</b>-click runs of several samples to edit their '
+                'Data-tab sample panels together.',
+                '<b>Right-click</b> a selection or a heading for its actions.',
+                'Load a sample\'s files <b>together</b>: a later load joins it '
+                'only on a full identity.',
+                'A <b>count-rate trace</b> sits under its run, or in '
+                '<b>Traces</b> at the bottom. <b>Right-click</b> it for its actions.',
+                'More: Manual §7.1.',
             ]))
         self.tree = QtWidgets.QTreeWidget()
         self.tree.setHeaderHidden(True)
@@ -268,6 +292,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.dls_module = DLSModule(self.controller)
         self.sls_module = SLSModule(self.controller)
         self.data_module.committed.connect(self._on_committed)
+        self.data_module.run_focus_requested.connect(self._on_run_focus_requested)
         self.sls_module.committed.connect(self._on_committed)
 
         self.cross_module = CrossSampleModule(self.controller)
@@ -309,7 +334,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # so index order is no longer fixed.
         self._module_by_wrapper: Dict[QtWidgets.QWidget, QtWidgets.QWidget] = {}
         # The data-scoped tabs show a shared empty-state CTA over their content when the
-        # workspace has no measurements (style guide §8; owner-confirmed scope). Utilities
+        # workspace has no measurements: an empty tab is onboarding. Utilities
         # (its Synthetic Generator + Traces MAKE data from nothing) and Settings (global)
         # are excluded — they stay usable with an empty workspace.
         self._empty_tab_modules = {
@@ -350,7 +375,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 'usable; results appear when it finishes.')
         else:
             app.restoreOverrideCursor()
-            self.statusBar().showMessage(f'Finished: {description}.', 4000)
+            finished_notice(self, description)
 
     def _busy_guard(self) -> bool:
         """True (with a status notice) when an analysis is in flight. Workspace-
@@ -378,7 +403,7 @@ class MainWindow(QtWidgets.QMainWindow):
         module's MINIMUM height. A resizable scroll area whose content has
         height-for-width (any word-wrapped label) holds that content at its PREFERRED
         height instead, and a tab page counts every sub-tab, shown or not, so one tall
-        sub-tab would make every sibling scroll (style guide R3.8).
+        sub-tab would make every sibling scroll.
         """
         sa = QtWidgets.QScrollArea()
         sa.setObjectName(MODULE_SCROLL)
@@ -433,7 +458,7 @@ class MainWindow(QtWidgets.QMainWindow):
             # Measured: GenericDLSParser.parse() builds its preview from _raw_ fields only,
             # so __post_init__'s require_finite_data never sees a column and no
             # MalformedDataError is reachable here. Narrowing this arm would add an
-            # unreachable branch, which is the speculative depth rule 13 prices.
+            # unreachable branch, so it is not narrowed.
             return []
         if not previews:
             return []
@@ -493,12 +518,9 @@ class MainWindow(QtWidgets.QMainWindow):
             'decay towards 0. If your column starts above 1, it is g₂, not g₁.')
         form.addRow('Column 2 is', dform)
         beta = QtWidgets.QLineEdit('0.8')
-        beta.setToolTip('Coherence factor — an instrument property, typically 0.01–1.0. '
+        beta.setToolTip('An instrument property (Theory Guide §2.2.1). '
                         'Read only for the g₁ data form. The 0.8 shown is a placeholder, '
-                        'not a measurement: replace it with your instrument’s own value. '
-                        'It scales the stored correlogram and is echoed back as the '
-                        'reported coherence factor, so nothing downstream can contradict '
-                        'a wrong entry.')
+                        'not a measurement: replace it with your instrument’s own value.')
         form.addRow('β (only if g1)', beta)
         base = QtWidgets.QLineEdit('')
         base.setPlaceholderText('only if g2')
@@ -529,7 +551,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _on_load_dls(self) -> None:
-        if self._busy_guard():
+        if self._busy_guard() or not self._settle_pending_edits('Loading files'):
             return
         # Multiple files may be selected at once; each is auto-detected independently.
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
@@ -539,7 +561,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         remember_open_dir(self.controller, paths[0])
         report = load_dls_files(self.controller, paths,
-                                generic_fallback=self._try_generic_dls)
+                                generic_fallback=self._try_generic_dls,
+                                choose_sample=self._sample_chooser())
         baseline_fallbacks = report.baseline_fallbacks
         if baseline_fallbacks:
             QtWidgets.QMessageBox.warning(
@@ -551,11 +574,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 '\n\n  ' + '\n  '.join(baseline_fallbacks))
         self._finish_load(report.first_id, report.n_files, report.n_meas,
                           report.unreadable, 'DLS correlogram',
-                          parse_notes=report.parse_notes, malformed=report.malformed)
+                          parse_notes=report.parse_notes, malformed=report.malformed,
+                          refused=report.refused)
 
     @QtCore.Slot()
     def _on_load_sls(self) -> None:
-        if self._busy_guard():
+        if self._busy_guard() or not self._settle_pending_edits('Loading files'):
             return
         paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self, 'Open SLS intensities', open_start_dir(self.controller),
@@ -563,20 +587,61 @@ class MainWindow(QtWidgets.QMainWindow):
         if not paths:
             return
         remember_open_dir(self.controller, paths[0])
-        report = load_sls_files(self.controller, paths)
+        report = load_sls_files(self.controller, paths,
+                                choose_sample=self._sample_chooser())
         self._finish_load(report.first_id, report.n_files, report.n_meas,
-                          report.unreadable, 'SLS intensity export', warn_blanks=True,
-                          parse_notes=report.parse_notes, malformed=report.malformed)
+                          report.unreadable, 'SLS intensity export',
+                          parse_notes=report.parse_notes, malformed=report.malformed,
+                          refused=report.refused)
+
+    def _sample_chooser(self):
+        """The `choose_sample` callback for one load gesture (`app.loading`): asked by the
+        controller for a measurement whose solute, solvent and temperature match several
+        samples, which a deliberate split or the Synthetic Generator makes, it returns the
+        sample to join.
+
+        One `QMessageBox.question` per candidate but the last, each naming every
+        candidate: Yes joins the one asked about, No moves to the next, and the last is
+        joined without a question. The headless answer, Yes, therefore joins the first
+        in creation order, which is also the controller's choice without a callback. The
+        answer is kept for the gesture, keyed by the candidate set, so a file of many
+        runs asks once rather than once per run."""
+        answers: Dict[tuple, str] = {}
+
+        def choose(candidates):
+            key = tuple(candidates)
+            if key in answers:
+                return answers[key]
+            names = {sid: self.controller.sample_view(sid).display_name
+                     for sid in candidates}
+            listed = '\n'.join(f'  • {names[sid]}' for sid in candidates)
+            chosen = candidates[-1]
+            for i, sid in enumerate(candidates[:-1]):
+                rest = candidates[i + 1:]
+                later = (f'join {names[rest[0]]}' if len(rest) == 1
+                         else 'ask about the next sample')
+                resp = QtWidgets.QMessageBox.question(
+                    self, 'Join which sample?',
+                    f'A loaded run\'s solute, solvent and temperature match '
+                    f'{len(candidates)} samples:\n\n{listed}\n\n'
+                    f'Join {names[sid]}?\n'
+                    f'  Yes — join {names[sid]}.\n'
+                    f'  No — {later}.',
+                    QtWidgets.QMessageBox.StandardButton.Yes
+                    | QtWidgets.QMessageBox.StandardButton.No,
+                    QtWidgets.QMessageBox.StandardButton.Yes)
+                if resp == QtWidgets.QMessageBox.StandardButton.Yes:
+                    chosen = sid
+                    break
+            answers[key] = chosen
+            return chosen
+
+        return choose
 
     def _finish_load(self, first_id, n_files: int, n_meas: int,
-                     unreadable: list, kind_desc: str,
-                     warn_blanks: bool = False, parse_notes: list = (),
-                     malformed: list = ()) -> None:
+                     unreadable: list, kind_desc: str, parse_notes: list = (),
+                     malformed: list = (), refused: list = ()) -> None:
         """Shared post-load: select the first new measurement, refresh, report.
-
-        `warn_blanks` (SLS loads only) reports solvent blanks in one sample that
-        measurably differ: a DLS load can't add a blank, so it would only repeat the
-        report about a pre-existing one.
 
         `parse_notes` are passive load-time notices (the file loaded; here is something
         about it), `(file name, note)` pairs from `collect_parse_notes`, each shown with
@@ -590,7 +655,12 @@ class MainWindow(QtWidgets.QMainWindow):
         merged into `unreadable`: "no supported format matched this file" tells the user
         to check the format, while "row 7's data cell is blank" tells them where to look
         inside a file the program understood perfectly well. Collapsing the second into the
-        first throws the better diagnosis away."""
+        first throws the better diagnosis away.
+
+        `refused` are files the operating system would not let the program read --
+        `'<file>: <OS message>'` lines -- kept apart from `unreadable` for the same reason:
+        no format was tried on them, so naming a format would name a cause the program
+        did not see."""
         if first_id is not None:
             self._set_current(first_id)
             # Through the shared refresh, not the sidebar alone: a format that ships
@@ -599,11 +669,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self._on_workspace_changed()
             self._show_module(self.data_module)             # Data tab: confirm params first
             self.statusBar().showMessage(
-                f'Loaded {n_meas} measurement(s) from {n_files} file(s). Confirm '
-                'parameters in the Data tab and press Update; identity/optics set on '
-                'one measurement apply to the whole sample.')
-            if warn_blanks:
-                self._warn_solvent_reference_collisions()
+                f'Loaded {n_meas} run(s) from {n_files} file(s). Confirm '
+                'parameters in the Data tab and press Update; identity and sample '
+                'properties set on one run apply to the whole sample.')
         # Before the `unreadable` box: this one names a position to fix, so it is the more
         # actionable of the two.
         if malformed:
@@ -613,49 +681,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 f'cannot use. Nothing from them was loaded.\n\n  '
                 + '\n\n  '.join(malformed)
                 + '\n\nFix the file at the position named above, re-export it, or re-load it with the settings the message suggests.')
+        if refused:
+            QtWidgets.QMessageBox.warning(
+                self, 'Some files could not be opened',
+                f'{len(refused)} file(s) could not be opened: the operating system '
+                f'refused to let the program read them. Nothing from them was '
+                f'loaded.\n\n  ' + '\n\n  '.join(refused))
         if unreadable:
             files = '\n  '.join(unreadable)
             QtWidgets.QMessageBox.warning(
                 self, 'Some files not loaded',
                 f'Could not read {len(unreadable)} file(s) as a {kind_desc} in any '
-                f'supported format:\n  {files}\n\nSee the user guide for the '
+                f'supported format:\n  {files}\n\nSee Manual §3.1 for the '
                 'supported formats.')
         # Last, deliberately: the "not loaded" warning is the actionable one, and this is
         # informational. Same ordering the SLS route had before this moved onto the funnel.
         if parse_notes:
             show_parse_notes(self, parse_notes)
-
-    def _warn_solvent_reference_collisions(self) -> None:
-        """Tell the user when the c = 0 solvent blanks loaded into one sample measurably
-        differ, since the excess Rayleigh ratio then depends on which blank a series is
-        referenced against.
-
-        The ratio and the verdict are the controller's (`solvent_blank_verdict`); the
-        shell writes the sentence. Only a ``'differ'`` verdict opens the box. An
-        ``'agree'`` verdict and no comparison are silent: a check that did not fail is
-        not shown (`ui_style_guide.md` § 5, "Hazards the program cannot verify"), and
-        the sidebar's "extra blank" mark and the Data tab's "Solvent blank" row already
-        show the pairing."""
-        collisions = self.controller.workspace.solvent_reference_collisions()
-        if not collisions:
-            return
-        # Each sample's own verdict, so a sample whose blanks agree is never counted.
-        differ = [sid for sid in collisions
-                  if self.controller.solvent_blank_verdict([sid])[1] == 'differ']
-        if not differ:
-            return
-        worst, _verdict = self.controller.solvent_blank_verdict(differ)
-        n = len(differ)
-        # The ratio compares the blanks; no factor is claimed for the result
-        # (`Controller.solvent_blank_disagreement`).
-        QtWidgets.QMessageBox.information(
-            self, 'Multiple solvent blanks',
-            f'The solvent blanks loaded into {n} sample{"s" if n > 1 else ""} differ by '
-            f'up to {worst:.3g}x. The excess '
-            'Rayleigh ratio, and the Mw, A₂ and Rg computed from it, depend on which '
-            'blank a series is referenced against. Each series uses the blank from its '
-            'own file when it has one; the "Solvent blank" row of the Data tab shows '
-            'and changes the pairing (User-Manual §5.4).')
 
     # ------------------------------------------------------------- sidebar ---
     def _refresh_sidebar(self) -> None:
@@ -711,8 +753,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 sls += [(iid, '') for iid in s.sls_item_ids]
                 # Extra c = 0 blanks beyond the single reference slot: show them so they
                 # stay visible (never silently dropped -- A5). Marked 'extra', never
-                # 'unused': each series is referenced against the blank from its own file
-                # (`Controller.solvent_blank_status`), so such a blank is in use.
+                # 'unused': a series can be referenced against it, its own file's blank among
+                # the automatic rules (`Controller.solvent_blank_status`).
                 sls += [(iid, 'extra blank')
                         for iid in s.extra_solvent_reference_item_ids]
                 if sls:
@@ -740,7 +782,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """A measurement leaf's NON-selected foreground: the derived-average green for a
         replicate average (as `_add_meas_item` sets), otherwise the default palette."""
         lm = self.controller.workspace.measurements.get(item_id)
-        is_avg = getattr(lm, 'derived_kind', None) == 'replicate_average'
+        is_avg = is_replicate_average(lm)
         return theme_color(self.tree, 'marker_active') if is_avg else QtGui.QBrush()
 
     @QtCore.Slot()
@@ -788,13 +830,14 @@ class MainWindow(QtWidgets.QMainWindow):
         from the one builder every surface shares (`core.naming`) -- and the same
         hover card, whose first line is the full name if the leaf is clipped."""
         lm = self.controller.workspace.measurements[item_id]
-        is_avg = getattr(lm, 'derived_kind', None) == 'replicate_average'
+        is_avg = is_replicate_average(lm)
         # The 'solvent ref' / 'extra blank' marker is the SAMPLE's fact, not the
         # measurement's, so the caller supplies it; the builder adds 'avg of N'.
         marks = (marker,) if marker else ()
         text = measurement_display_name(lm, markers=marks)
         item = QtWidgets.QTreeWidgetItem([text])
-        item.setToolTip(0, measurement_hover_card(lm, markers=marks))
+        item.setToolTip(0, measurement_hover_card(lm, markers=marks,
+                                                  run_name=self.controller.current_run_name))
         item.setData(0, QtCore.Qt.ItemDataRole.UserRole, item_id)
         if is_avg:                                     # muted, to read as derived
             item.setForeground(0, theme_color(self.tree, 'marker_active'))
@@ -902,7 +945,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # which would let the user type free text over a canonical pick.
         label, ok = QtWidgets.QInputDialog.getItem(
             self, 'Attach trace',
-            'Attach this count-rate trace to which DLS measurement?',
+            'Attach this count-rate trace to which DLS run?',
             [r[0] for r in rows], 0, False)
         if not ok:
             return
@@ -932,7 +975,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # defaultButton=No: Qt otherwise auto-defaults AND focuses the first accept-role
         # button, so Enter would remove without the user having read the question. Every
         # destructive confirm in this program pins the safe answer (see also
-        # settings_module's two Cancel defaults and data_module._on_reset).
+        # settings_module's two Cancel defaults and data_module.clear_all_edits).
         resp = QtWidgets.QMessageBox.question(
             self, 'Remove trace',
             f'Remove {n} trace{"s" if n > 1 else ""} from the workspace? '
@@ -955,8 +998,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not isinstance(role, str):     # a header / sample / traces node
             return
         self._set_current(role)
-        # Tell the Data tab the full highlighted set so an edit + commit can be
-        # applied to every highlighted measurement at once.
+        # Tell the Data tab the full highlighted set: a sample-panel edit reaches the
+        # sample of each highlighted measurement.
         self.data_module.set_selected_ids(
             self._measurement_ids(self.tree.selectedItems()))
 
@@ -975,8 +1018,8 @@ class MainWindow(QtWidgets.QMainWindow):
             # Clicking a sample / DLS / SLS header makes that sample the active sample
             # — the tree is now a real sample navigator for every tab. The
             # sample id is role[1] for 'sample', role[2] for a ('group', kind, sid) node.
-            # select_leaf=False: _select_descendants already highlighted the whole sample
-            # for a bulk Data edit; don't collapse that to the single representative leaf.
+            # select_leaf=False: _select_descendants already highlighted the whole sample;
+            # don't collapse that to the single representative leaf.
             # prefer_kind routes a DLS/SLS sub-header click to that kind's record.
             self._focus_sample(role[-1], select_leaf=False,
                                prefer_kind=(role[1] if kind == 'group' else None))
@@ -986,9 +1029,18 @@ class MainWindow(QtWidgets.QMainWindow):
         elif kind == 'traces':
             self._show_module(self.utilities_module)
 
+    @QtCore.Slot(str)
+    def _on_run_focus_requested(self, item_id: str) -> None:
+        """A run's row chosen in a Data-tab grid: exactly what a click on that run's leaf in
+        the sidebar does -- the leaf selected and current, every tab pointed at the run,
+        and the Data tab told the one highlighted run."""
+        self._select_leaf(item_id)
+        self._set_current(item_id)
+        self.data_module.set_selected_ids([item_id])
+
     def _select_descendants(self, header) -> None:
         """Select every measurement leaf under `header` and hand the set to the Data
-        tab so a bulk edit + commit applies to all of them."""
+        tab, whose sample-panel edits reach the sample of each."""
         leaves = self._descendant_measurement_items(header)
         self.tree.blockSignals(True)
         self.tree.clearSelection()
@@ -1047,33 +1099,54 @@ class MainWindow(QtWidgets.QMainWindow):
         n = len(ids)
         menu = QtWidgets.QMenu(self)
 
-        # --- manual grouping: move into a new / existing sample, or back to auto ---
+        # --- grouping: move into a new / existing sample, or merge the sample ---
+        # Each asks about pending edits first; a menu shows its actions' tooltips only
+        # once told to.
+        menu.setToolTipsVisible(True)
         act_new_sample = menu.addAction('Move to new sample')
+        act_new_sample.setToolTip(_MOVE_TO_NEW_TIP)
         others = self._other_samples(ids)
         move_menu = menu.addMenu('Move to existing sample')
+        move_menu.menuAction().setToolTip(_MOVE_TO_EXISTING_TIP)
         move_menu.setEnabled(bool(others))
         sample_acts: Dict[object, str] = {}
         for s in others:
             sample_acts[move_menu.addAction(sample_display_name(s))] = s.sample_id
-        act_auto = None
-        if any(iid in self.controller.workspace.overrides for iid in ids):
-            act_auto = menu.addAction('Return to auto-grouping')
+        # A merge joins the selection's ONE sample to another, so it is offered only
+        # when the selection sits inside one sample.
+        source = self._selection_sample(ids)
+        merge_menu = menu.addMenu('Merge into…')
+        merge_menu.menuAction().setToolTip(_MERGE_INTO_TIP)
+        merge_acts: Dict[object, str] = {}
+        if source is not None:
+            for s in self.controller.samples():
+                if s.sample_id != source:
+                    merge_acts[merge_menu.addAction(sample_display_name(s))] = s.sample_id
+        merge_menu.setEnabled(bool(merge_acts))
 
         # --- DLS replicate averaging (needs >= 2 DLS measurements) ---
         act_avg_corr = act_avg_res = None
         if n >= 2 and self._all_dls(ids):
             menu.addSeparator()
             act_avg_corr = menu.addAction(
-                f'Average correlation functions → new measurement ({n})')
-            # Calculation nuance, so a passive tooltip (ui_style_guide R6.9: a menu shows
-            # its actions' tooltips only once told to).
+                f'Average correlation functions → new run ({n})')
+            # Calculation nuance, so a passive tooltip.
             act_avg_corr.setToolTip(
-                'Averages the runs channel by channel into a new measurement, which '
-                'records their temperatures and the spread of their amplitudes on its '
-                'hover card (Theory-and-Equations-Guide §6.4), and carries their mean '
-                'count rate when every run has one.')
-            menu.setToolTipsVisible(True)
+                'Averaged channel by channel. If every averaged run has a count rate, '
+                'the new run takes their mean (Theory Guide §6.4; Manual §7.1.5).')
             act_avg_res = menu.addAction(f'Average derived results… ({n})')
+
+        # --- SLS replicate averaging (needs >= 2 SLS series) ---
+        act_avg_sls = None
+        if n >= 2 and self._all_sls(ids):
+            menu.addSeparator()
+            act_avg_sls = menu.addAction(f'Average SLS series → new run ({n})')
+            # Calculation nuance, so a passive tooltip.
+            act_avg_sls.setToolTip(
+                'Averaged angle by angle, one new run per '
+                'concentration, each angle with the standard error of its mean '
+                '(Theory Guide §6.4). The SLS fits then read the average '
+                'in place of the series it averaged.')
 
         menu.addSeparator()
         touched_sids = {self.controller.sample_id_of(i) for i in ids}
@@ -1087,9 +1160,9 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         ns = len(touched_sids)
         act_remove_sample = menu.addAction(
-            f'Remove sample{"s" if ns > 1 else ""}… ({total_in_samples} measurements)')
+            f'Remove sample{"s" if ns > 1 else ""}… ({total_in_samples} runs)')
         act_remove = menu.addAction(
-            f'Remove measurement{"s" if n > 1 else ""} ({n})')
+            f'Remove run{"s" if n > 1 else ""} ({n})')
 
         chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
         if chosen is None:
@@ -1098,12 +1171,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self._move_to_new_sample(ids)
         elif chosen in sample_acts:
             self._move_to_sample(ids, sample_acts[chosen])
-        elif act_auto is not None and chosen is act_auto:
-            self._return_to_auto(ids)
+        elif chosen in merge_acts:
+            self._merge_into(source, merge_acts[chosen])
         elif act_avg_corr is not None and chosen is act_avg_corr:
             self._average_corr(ids)
         elif act_avg_res is not None and chosen is act_avg_res:
             self._average_results(ids)
+        elif act_avg_sls is not None and chosen is act_avg_sls:
+            self._average_sls(ids)
         elif chosen is act_remove_sample:
             self._remove_sample_for(ids)
         elif chosen is act_remove:
@@ -1137,9 +1212,9 @@ class MainWindow(QtWidgets.QMainWindow):
             # Disabled rather than hidden: a greyed row still teaches that the
             # concept exists and that this trace is not in that state.
             act_attach = menu.addAction(
-                'Re-attach to measurement…' if attached else 'Attach to measurement…')
+                'Re-attach to a DLS run…' if attached else 'Attach to a DLS run…')
             act_attach.setEnabled(has_dls)
-            act_detach = menu.addAction('Detach from measurement')
+            act_detach = menu.addAction('Detach from its DLS run')
             act_detach.setEnabled(bool(attached))
             menu.addSeparator()
             act_export = menu.addAction('Export trace…')
@@ -1158,13 +1233,18 @@ class MainWindow(QtWidgets.QMainWindow):
         ids = self._descendant_measurement_ids(item)
         if kind == 'sample':
             act = menu.addAction(
-                f'Remove sample… ({len(ids)} measurements)')
+                f'Remove sample… ({len(ids)} runs)')
             chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
             if chosen is act and ids:
                 self._remove_sample_for(ids)        # removes the whole sample
+            elif chosen is act and not self._busy_guard():
+                # A sample a move emptied holds no measurement to remove with it.
+                self.controller.remove_sample(role[1])
+                self._set_current(self.current_item)
+                self._on_workspace_changed()
         elif kind == 'group':
             label = 'DLS' if role[1] == 'dls' else 'SLS'
-            act = menu.addAction(f'Remove all {label} measurements ({len(ids)})')
+            act = menu.addAction(f'Remove all {label} runs ({len(ids)})')
             chosen = menu.exec(self.tree.viewport().mapToGlobal(pos))
             if chosen is act and ids:
                 self._remove_measurements(ids)      # only this kind, not the sample
@@ -1180,56 +1260,104 @@ class MainWindow(QtWidgets.QMainWindow):
         ms = self.controller.workspace.measurements
         return all(ms[i].kind == 'dls' for i in ids if i in ms)
 
-    def _regroup_refresh(self) -> None:
-        """Common tail after a grouping change: redraw sidebar, re-point tabs."""
+    def _all_sls(self, ids: list) -> bool:
+        ms = self.controller.workspace.measurements
+        return all(ms[i].kind == 'sls' for i in ids if i in ms)
+
+    def _selection_sample(self, ids: list) -> Optional[str]:
+        """The one sample every measurement in `ids` belongs to, else None."""
+        sids = {self.controller.sample_id_of(i) for i in ids}
+        return sids.pop() if len(sids) == 1 else None
+
+    def _grouping_refresh(self) -> None:
+        """Common tail after a grouping change (a merge, a move, a commit): redraw the
+        sidebar, re-point the tabs and rebuild Cross-Sample. The per-sample state the tabs
+        keep stays under its sample's id, which an identity edit never changes; a merge
+        drops the merged-away sample's state with its fits rather than carrying it into
+        the target, so the target keeps its own ticks or its defaults."""
         self._refresh_sidebar()
         self._set_current(self.current_item)
         self.cross_module.refresh()
 
-    def _confirm_regroup_losses(self, losses) -> bool:
-        """The shared "Replace stored results?" ask (gui.widgets); kept as a
+    def _confirm_sample_ask(self, ask) -> bool:
+        """The shared confirm (gui.widgets) on the controller's `SampleAsk`; kept as a
         thin method so the sidebar handlers read like their siblings."""
-        return confirm_regroup_losses(self, self.controller, losses)
+        return confirm_sample_ask(self, self.controller, ask)
 
-    # The three grouping gestures apply the WHOLE batch in one regroup
-    # (assign_many_to_sample / clear_many_overrides): applying k overrides one
-    # regroup at a time can end differently from the plan the confirm showed
-    # (an intermediate step can hand a vanished sample a unique successor the
-    # batch plan said it would not have — measured: a 'scatter' the dialog
-    # promised became a carry onto the last-cleared measurement's sample).
+    def _settle_pending_edits(self, action: str) -> bool:
+        """The shared ask (`gui.widgets.settle_pending_edits`) before a load, a move or a
+        merge while Data-tab edits are pending, its Update and Discard the Data tab's own
+        paths. True when the gesture may go on."""
+        return settle_pending_edits(self, self.controller, action,
+                                    self.data_module.update_edits,
+                                    self.data_module.discard_edits)
+
+    def _overtaken(self, *sample_ids: str) -> bool:
+        """True, with a status line, when a sample a move or merge names is gone: the Update
+        its pending-edits ask applied merged it into another (`Controller.commit` merges an
+        edited sample into the one whose identity it took), so the gesture has nothing left
+        to act on."""
+        if all(sid in self.controller.workspace.samples for sid in sample_ids):
+            return False
+        self.statusBar().showMessage(_GESTURE_OVERTAKEN)
+        return True
 
     def _move_to_new_sample(self, ids: list) -> None:
-        if self._busy_guard():
+        """Move the selection into a sample made for it: one with the identity of the
+        sample the selection sits in (a deliberate split of one identity), or with no
+        identity when the selection spans samples, so none is picked for the user."""
+        if self._busy_guard() or not self._settle_pending_edits('Moving runs'):
             return
-        sid = self.controller.new_sample_id()
-        if not self._confirm_regroup_losses(
-                self.controller.move_regroup_losses(ids, sid)):
+        like = self._selection_sample(ids)
+        sid = self.controller.new_sample(like=like)
+        ask = self._sample_ask_or_refusal(lambda: self.controller.move_ask(ids, sid),
+                                          'Cannot move runs')
+        if ask is None or not self._confirm_sample_ask(ask):
+            # Cancel applies nothing: the sample made to answer the ask goes again.
+            self.controller.remove_sample(sid)
             return
-        self.controller.assign_many_to_sample(ids, sid)
-        self._regroup_refresh()
+        self.controller.move_runs(ids, sid)
+        self._grouping_refresh()
 
     def _move_to_sample(self, ids: list, sample_id: str) -> None:
-        if self._busy_guard():
+        if (self._busy_guard() or not self._settle_pending_edits('Moving runs')
+                or self._overtaken(sample_id)):
             return
-        if not self._confirm_regroup_losses(
-                self.controller.move_regroup_losses(ids, sample_id)):
+        ask = self._sample_ask_or_refusal(lambda: self.controller.move_ask(ids, sample_id),
+                                          'Cannot move runs')
+        if ask is None or not self._confirm_sample_ask(ask):
             return
-        self.controller.assign_many_to_sample(ids, sample_id)
-        self._regroup_refresh()
+        self.controller.move_runs(ids, sample_id)
+        self._grouping_refresh()
 
-    def _return_to_auto(self, ids: list) -> None:
-        if self._busy_guard():
+    def _merge_into(self, source: str, target: str) -> None:
+        """Merge sample `source` into `target` (`Controller.merge_samples`), after the
+        shared confirm on what the merge drops (`Controller.merge_ask`)."""
+        if (self._busy_guard() or not self._settle_pending_edits('Merging samples')
+                or self._overtaken(source, target)):
             return
-        if not self._confirm_regroup_losses(
-                self.controller.clear_override_regroup_losses(ids)):
+        ask = self._sample_ask_or_refusal(lambda: self.controller.merge_ask(source, target),
+                                          'Cannot merge samples')
+        if ask is None or not self._confirm_sample_ask(ask):
             return
-        self.controller.clear_many_overrides(ids)
-        self._regroup_refresh()
+        self.controller.merge_samples(source, target)
+        self._grouping_refresh()
+
+    def _sample_ask_or_refusal(self, ask, title: str):
+        """The `SampleAsk` a move or merge asks (`ask()`), or None after showing the
+        controller's refusal: a move or merge of two samples measured at two wavelengths is
+        refused before anything changes (`core.workspace.cross_wavelength_refusal`), and the
+        ask runs the same refusal the act would."""
+        try:
+            return ask()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, title, str(exc))
+            return None
 
     def _average_corr(self, ids: list) -> None:
         """Create a new averaged-correlogram measurement from the selection.
         This runs SYNCHRONOUSLY on the main thread: it only averages arrays (fast)
-        and then mutates workspace.measurements + regroups — structural changes the
+        and then mutates workspace.measurements + samples — structural changes the
         main thread iterates for the sidebar, so they must not happen on the worker.
         The busy guard keeps it from overlapping a background fit."""
         if self._busy_guard():
@@ -1245,6 +1373,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_current(new_id)
         self.cross_module.refresh()
 
+    def _average_sls(self, ids: list) -> None:
+        """Average the selected repeat SLS series into new measurements, one per
+        concentration (`Controller.average_sls_series`), then show what was averaged in
+        the controller's own words. SYNCHRONOUS on the main thread, as `_average_corr`:
+        it averages arrays and adds runs to the workspace, which the main thread iterates
+        for the sidebar; the busy guard keeps it from overlapping a background fit."""
+        if self._busy_guard():
+            return
+        try:
+            summary = self.controller.average_sls_series(ids)
+        except ValueError as e:
+            QtWidgets.QMessageBox.warning(self, 'Cannot average SLS series', str(e))
+            return
+        new_ids = summary['item_ids']
+        if new_ids:
+            self.current_item = new_ids[0]
+            self._set_current(new_ids[0])
+        self._on_workspace_changed()
+        QtWidgets.QMessageBox.information(self, 'SLS replicate average', summary['text'])
+
     def _average_results(self, ids: list) -> None:
         """Fit each selected replicate, report mean +/- SD/sqrt(N), write Rh to
         the sample. The method prompt stays before dispatch (dialogs are
@@ -1259,32 +1407,26 @@ class MainWindow(QtWidgets.QMainWindow):
         if request is None:
             return
         method = request.method
-        # Ask-first (Settings checkbox) before a Run that would replace a pick;
-        # with it off, the summary still discloses the replacement (tier rule:
+        # Ask-first (Settings checkbox) before a Run that would replace a pick of
+        # another source; a pick of this same average is refreshed, never asked about.
+        # With it off, the summary still discloses the replacement (tier rule:
         # SampleResult docstring). Best-effort resolution: a selection spanning
         # samples raises its own ValueError inside the run, so skip the ask here.
         if (controller.settings.confirm_run_replaces_pick
                 and controller.dls_average_writes_rh(method)):
             sids = {controller.sample_id_of(i) for i in ids}
             if len(sids) == 1:
-                frac = (controller.workspace.measurements[ids[0]]
-                        .committed_params.get('mw_fraction'))
+                frac = committed_run_value(controller, ids[0], 'mw_fraction')
                 picks = controller.picks_a_run_would_replace(
-                    sids.pop(), frac, ('rh',))
-                if picks:
-                    resp = QtWidgets.QMessageBox.question(
-                        self, 'Replace picked value?',
-                        f'Averaging will replace the Rh you picked in Cross-Sample '
-                        f'({picks[0][1]}).\n\nCancel keeps the pick and runs '
-                        f'nothing.\n\nContinue?',
-                        QtWidgets.QMessageBox.StandardButton.Yes
-                        | QtWidgets.QMessageBox.StandardButton.Cancel,
-                        QtWidgets.QMessageBox.StandardButton.Cancel)
-                    if resp != QtWidgets.QMessageBox.StandardButton.Yes:
-                        return
+                    sids.pop(), frac, ('rh',),
+                    source=replicate_rh_key(replicate_source_set(method, frac)))
+                if not confirm_replacing_picks(self, 'Averaging',
+                                               [(RESULT_QUANTITY_TITLES[q], label) for q, label in picks]):
+                    return
 
         def done(summary: dict, _token) -> None:
-            show_average_summary(self, summary)
+            show_average_summary(self, summary,
+                                 self.controller.settings.no_uncertainty_sig_figs)
             self._refresh_sidebar()
             self.cross_module.refresh()
 
@@ -1314,11 +1456,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._busy_guard():
             return
         n = len(item_ids)
-        # defaultButton=No — see _remove_traces. Removal has no Undo (_commit_history
-        # covers parameter commits only), so an accidental Enter here costs hand-entered
-        # parameters and every fit attached to them.
+        # defaultButton=No — see _remove_traces. Removal has no undo (the Data tab's Discard
+        # drops only edits not yet applied, and restores nothing removed), so an accidental
+        # Enter here costs hand-entered parameters and every fit attached to them.
         # A destructive confirm names what and how many: removing a measurement also
-        # deletes the count-rate traces attached to it (owner-ruled 2026-08-14), and
+        # deletes the count-rate traces attached to it, and
         # a trace is data the user may have loaded deliberately.
         n_traces = sum(len(self.controller.traces_for_measurement(iid))
                        for iid in item_ids)
@@ -1332,7 +1474,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.controller.blank_switches_on_removal(item_ids))
         resp = QtWidgets.QMessageBox.question(
             self, 'Remove from workspace',
-            f'Remove {n} measurement{"s" if n > 1 else ""} from the workspace? '
+            f'Remove {n} run{"s" if n > 1 else ""} from the workspace? '
             'Their analysis results are cleared too, and so are the sample-level '
             'R\u2095 rows built from them (replicate average, \u0393 vs q\u00b2, '
             'D vs c) \u2014 press Run again to rebuild those from what is left.'
@@ -1387,7 +1529,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # whole sample at once.
         resp = QtWidgets.QMessageBox.question(
             self, 'Remove sample',
-            f'Remove "{label_str}" and all {n} of its measurements from the '
+            f'Remove "{label_str}" and all {n} of its runs from the '
             f'workspace? Analysis results are cleared too, and so are the sample-level '
             f'R\u2095 rows built from them.{trace_clause} Source files '
             'on disk are not touched.',
@@ -1425,7 +1567,7 @@ class MainWindow(QtWidgets.QMainWindow):
         """A measurement to focus for sample `sid` so the measurement-granular tabs
         (Data/DLS) have something to show. Defaults to DLS-first, but `prefer_kind`
         ('dls'/'sls') puts that kind first — so clicking a sample's SLS sub-header lands
-        on its SLS record, not a DLS one (focused-review)."""
+        on its SLS record, not a DLS one."""
         if sid is None:
             return None
         s = self.controller.workspace.samples.get(sid)
@@ -1455,7 +1597,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         `select_leaf` (default True, the combo path) lights the representative leaf in the
         tree; a header click passes False because `_select_descendants` has already
-        highlighted the whole sample for a bulk Data edit — don't collapse that to one.
+        highlighted the whole sample — don't collapse that to one.
         `prefer_kind` ('dls'/'sls') picks which kind the representative measurement is
         drawn from (a DLS/SLS sub-header click lands on that kind's record)."""
         if self._syncing_sample:
@@ -1481,7 +1623,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 # Header click: _select_descendants already highlighted the whole sample;
                 # keep that multi-selection but move the keyboard-nav "current" item onto
                 # the representative leaf (NoUpdate = don't disturb the selection) so
-                # `tree.currentItem()` doesn't lag `current_item` (focused-review).
+                # `tree.currentItem()` doesn't lag `current_item`.
                 leaf = self._leaf_items.get(rep)
                 if leaf is not None:
                     self.tree.blockSignals(True)
@@ -1514,13 +1656,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.Slot()
     def _on_committed(self) -> None:
-        # Committing may have changed a sample's identity -> re-group + redraw.
-        self._refresh_sidebar()
-        # Re-fan-out the current focus so the analysis tabs repopulate against the
-        # freshly committed parameters — without this the Γ-q²/D-c measurement tables
-        # stay empty until a sidebar re-click.
-        self._set_current(self.current_item)
-        self.cross_module.refresh()      # the pairable-sample set may have changed
+        # Committing (an Update) may have changed a sample's identity and merged
+        # samples, so the tabs' per-sample state follows the merges, then the sidebar is
+        # redrawn and the current focus re-fanned out, so the analysis tabs repopulate
+        # against the freshly committed parameters (without it the Γ-q²/D-c measurement
+        # tables stay empty until a sidebar re-click), and Cross-Sample's pairable set is
+        # rebuilt.
+        # The loader's "…press Update" line is done with once the user has pressed it.
+        self.statusBar().clearMessage()
+        self._grouping_refresh()
 
     @QtCore.Slot()
     def _on_workspace_changed(self) -> None:
@@ -1586,7 +1730,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 'focused sample here too.')
         else:
             self.sidebar_note.setText(
-                'Load data, then click a sample or measurement to work on it '
+                'Load data, then click a sample or a run to work on it '
                 'in every tab.')
         # Re-point the sidebar mirror at whichever tab is now active.
         self._apply_selection_mirror()
@@ -1753,15 +1897,21 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         except ValueError as exc:
             # The format/version refusal from Workspace.from_dict -- a session written by a
-            # different build, not a damaged file. Keep it and say so.
+            # different build, not a damaged file. Keep it and say so; a session an earlier
+            # build saved (`SessionRefused`) carries the report of what it held.
             self._refused_session_path = path
             self._refused_session_reason = str(exc)
+            self._refused_session_report = (exc.report if isinstance(exc, SessionRefused)
+                                            else '')
             self._refused_session_notice_pending = True
             return
         except Exception:                          # noqa: BLE001 — anything else: start empty
             return
         ids = list(self.controller.workspace.measurements.keys())
         self.current_item = ids[0] if ids else None
+        if ids:                                    # over the empty window's 'Load data…'
+            self.statusBar().showMessage(
+                f'Reopened the last session: {len(ids)} run(s).')
 
     def _report_refused_session(self) -> None:
         """Tell the user their previous session could not be reopened, and let them decide
@@ -1773,12 +1923,15 @@ class MainWindow(QtWidgets.QMainWindow):
         (measured over three launches). Asking instead ends the loop — answering "no" lets
         the next exit write a current-version session, and the launch after that is silent.
 
-        `QMessageBox.question`, not a hand-built dialog with nicer button labels, and the
-        reason is not cosmetic: `tests/conftest.py` auto-answers `.question` headlessly, so
-        this cannot become a modal that hangs the gui tier. That also fixes which answer is
-        safe — **Yes must be the non-destructive one**, since Yes is what the stub returns
-        and what the Enter key does. The question sentence therefore has to carry the
-        meaning that the buttons cannot.
+        A question box with Yes and No, not nicer button labels: **Yes must be the
+        non-destructive one**, since Yes is the default answer and what the Enter key does,
+        and the question sentence therefore has to carry the meaning that the buttons
+        cannot.
+
+        A session an earlier build saved comes with a report of what it held, the files
+        and the values to rebuild it from, which a static question box cannot carry; that
+        one question is asked by `question_with_details`, the same buttons and default
+        with the report as the box's detailed text.
         """
         path = self._refused_session_path
         if not (path and self._refused_session_notice_pending):
@@ -1787,20 +1940,39 @@ class MainWindow(QtWidgets.QMainWindow):
         # no-overwrite guard, and the queued singleShot must not re-ask if anything else
         # spins the event loop while this dialog is up.
         self._refused_session_notice_pending = False
-        resp = QtWidgets.QMessageBox.question(
-            self, 'Previous session not reopened',
-            f'{self._refused_session_reason}\n\n'
-            f'This usually means the session was saved by a different version of the '
-            f'program. Your data files are unaffected — load them again to carry on.\n\n'
-            f'Keep the previous session file?\n'
-            f'  Yes — keep it; this version will not auto-save over it.\n'
-            f'  No — let this version replace it when you quit.\n\n'
-            f'  {path}',
-            QtWidgets.QMessageBox.StandardButton.Yes
-            | QtWidgets.QMessageBox.StandardButton.No,
-            QtWidgets.QMessageBox.StandardButton.Yes)
+        title = 'Previous session not reopened'
+        keep = ('Keep the previous session file?\n'
+                '  Yes — keep it; this version will not auto-save over it.\n'
+                '  No — let this version replace it when you quit.\n\n'
+                f'  {path}')
+        if self._refused_session_report:
+            # The summary first, which file and why (the version it was saved as, in the
+            # refusal's message); the report of what it held is the box's detailed text.
+            text = (f'{os.path.basename(path)} could not be reopened. '
+                    f'{self._refused_session_reason}\n\n'
+                    f'Show Details… lists what it held: the files to load again and the '
+                    f'values to type again.\n\n{keep}')
+        else:
+            text = (f'{self._refused_session_reason}\n\n'
+                    f'This usually means the session was saved by a different version of '
+                    f'the program. Your data files are unaffected — load them again to carry '
+                    f'on.\n\n{keep}')
+        if self._refused_session_report:
+            resp = question_with_details(
+                self, title, text, self._refused_session_report,
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes)
+        else:
+            resp = QtWidgets.QMessageBox.question(
+                self, title, text,
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.Yes)
         if resp != QtWidgets.QMessageBox.StandardButton.No:
-            return                      # keep it (also the outcome of dismissing the box)
+            # Keep it; dismissing the box that carries the report answers Yes too
+            # (`question_with_details` makes the default its escape button).
+            return
         # Replace: drop the guard and nothing else. No unlink here -- closeEvent still
         # refuses to save an EMPTY workspace, so choosing this and quitting straight away
         # leaves the file untouched and asks again next launch. Nothing is destroyed until
@@ -1812,17 +1984,15 @@ class MainWindow(QtWidgets.QMainWindow):
         data to save (never clobber the stored session with an empty one). Fail-soft —
         an autosave problem must never block closing.
 
-        A background fit in flight does NOT skip the save (owner-ruled 2026-08-26):
-        the old guard traded the whole session for the one in-flight result, silently.
-        DISCLOSED RESIDUAL (round 1 of the sheet's review, both reviewers, measured): a
+        A background fit in flight does NOT skip the save: skipping would trade the whole
+        session for the one in-flight result, silently. The residual this leaves: a
         dispatched fit writes result fields from the WORKER thread, so a save landing
         mid-write can persist a value beside the previous run's label or SE, and a
         concurrent dict insertion can raise inside `to_dict` -- caught below, leaving the
-        previous file standing, which is the pre-ruling behaviour. Losing the whole
-        session was the larger loss; whether to wait for idle before saving is an open
-        owner decision on this sheet. The `measurements` half of the predicate stays as
-        the documented empty-workspace intent (fork #7: a traces-only workspace is parked
-        on the roadmap).
+        previous file standing. Losing the whole session is the larger loss, and the save
+        does not wait for the worker to go idle. The `measurements` half of the predicate
+        is the documented empty-workspace intent: a workspace holding only count-rate
+        traces is not auto-saved.
         """
         try:
             s = self.controller.settings
@@ -1846,11 +2016,12 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         super().closeEvent(event)
 
-    @QtCore.Slot()
-    def _on_settings_applied(self) -> None:
+    @QtCore.Slot(object)
+    def _on_settings_applied(self, moved=None) -> None:
         """Settings changed: re-theme, re-palette, and re-seed the module controls
-        (the new defaults; existing results are untouched). The palette applies to
-        plots drawn afterwards (the Utilities trace re-renders here)."""
+        whose field moved (`moved`, the field names; None from Restore defaults, every
+        one); existing results are untouched. The palette applies to plots drawn
+        afterwards (the Utilities trace re-renders here)."""
         s = self.controller.settings
         # The theme path re-runs only when its inputs moved, or under 'system', where
         # each Apply re-reads the OS colour scheme.
@@ -1861,7 +2032,8 @@ class MainWindow(QtWidgets.QMainWindow):
         set_plot_units(self.controller.settings.plot_units)     # plot-axis units
         set_tooltips_enabled(self.controller.settings.show_tooltips)
         self._refresh_sidebar()      # re-pick tree marker colors for the new theme
-        self.dls_module.reseed_from_settings()
+        self.dls_module.reseed_from_settings(moved)
+        self.sls_module.reseed_from_settings(moved)
         self.utilities_module.reseed_from_settings()
         # NB: the Solvent Explorer (a Utilities sub-tab) is intentionally NOT reseeded
         # here or by Utilities' reseed — default_solvent is a build-time seed ("seed,

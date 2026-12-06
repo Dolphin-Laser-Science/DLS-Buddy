@@ -1,0 +1,78 @@
+Date/Time,1/1/2026 12:00:00 PM
+Sample ID,Replicate prolate ellipsoid Rg 80nm
+Operator ID,Synthetic
+Sample Liquid,water
+Refractive Index of Sample Liquid,1.334808725376959
+Refractive Index Inc. (dn/dc) (mL/g),0.135
+Calibration Constant,3.1496E-10
+Calibration Liquid,Toluene
+Refractive Index of Calibration Liquid,1.49956
+Rayleigh Ratio of Calibration Liquid,3.1496E-05
+Wavelength (nm),532
+'A' Dark Count Rate,0
+Number of Angles Measured,12
+Angle 1 (degrees),35
+Angle 2 (degrees),45
+Angle 3 (degrees),55
+Angle 4 (degrees),65
+Angle 5 (degrees),75
+Angle 6 (degrees),85
+Angle 7 (degrees),95
+Angle 8 (degrees),105
+Angle 9 (degrees),115
+Angle 10 (degrees),125
+Angle 11 (degrees),135
+Angle 12 (degrees),145
+Number of Concentrations Measured,4
+Concentration 1 (mg/mL),0
+Concentration 2 (mg/mL),1
+Concentration 3 (mg/mL),2
+Concentration 4 (mg/mL),3
+Intensity - Concentration 1 - Angle 1,10500
+Intensity - Concentration 1 - Angle 2,8488
+Intensity - Concentration 1 - Angle 3,7360
+Intensity - Concentration 1 - Angle 4,6649
+Intensity - Concentration 1 - Angle 5,6165
+Intensity - Concentration 1 - Angle 6,5999
+Intensity - Concentration 1 - Angle 7,6004
+Intensity - Concentration 1 - Angle 8,6212
+Intensity - Concentration 1 - Angle 9,6558
+Intensity - Concentration 1 - Angle 10,7296
+Intensity - Concentration 1 - Angle 11,8563
+Intensity - Concentration 1 - Angle 12,10549
+Intensity - Concentration 2 - Angle 1,1300786
+Intensity - Concentration 2 - Angle 2,983676
+Intensity - Concentration 2 - Angle 3,761512
+Intensity - Concentration 2 - Angle 4,600376
+Intensity - Concentration 2 - Angle 5,509635
+Intensity - Concentration 2 - Angle 6,428537
+Intensity - Concentration 2 - Angle 7,379241
+Intensity - Concentration 2 - Angle 8,340303
+Intensity - Concentration 2 - Angle 9,331714
+Intensity - Concentration 2 - Angle 10,331585
+Intensity - Concentration 2 - Angle 11,358902
+Intensity - Concentration 2 - Angle 12,411688
+Intensity - Concentration 3 - Angle 1,2318999
+Intensity - Concentration 3 - Angle 2,1693720
+Intensity - Concentration 3 - Angle 3,1329150
+Intensity - Concentration 3 - Angle 4,1087950
+Intensity - Concentration 3 - Angle 5,903591
+Intensity - Concentration 3 - Angle 6,783432
+Intensity - Concentration 3 - Angle 7,706685
+Intensity - Concentration 3 - Angle 8,642944
+Intensity - Concentration 3 - Angle 9,617998
+Intensity - Concentration 3 - Angle 10,623449
+Intensity - Concentration 3 - Angle 11,673194
+Intensity - Concentration 3 - Angle 12,772276
+Intensity - Concentration 4 - Angle 1,3102020
+Intensity - Concentration 4 - Angle 2,2292861
+Intensity - Concentration 4 - Angle 3,1854097
+Intensity - Concentration 4 - Angle 4,1511635
+Intensity - Concentration 4 - Angle 5,1280101
+Intensity - Concentration 4 - Angle 6,1087938
+Intensity - Concentration 4 - Angle 7,989729
+Intensity - Concentration 4 - Angle 8,910658
+Intensity - Concentration 4 - Angle 9,889822
+Intensity - Concentration 4 - Angle 10,886351
+Intensity - Concentration 4 - Angle 11,975784
+Intensity - Concentration 4 - Angle 12,1118568

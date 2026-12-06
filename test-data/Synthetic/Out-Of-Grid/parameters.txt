@@ -34,8 +34,8 @@ THE TWO FILES
 GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
 -----------------------------------------------------------
   Solvent                 : water
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C (298.15 K)
   Wavelength              : 532 nm
   Angles                  : 30, 45, 60, 75, 90, 105, 120, 135 deg
@@ -43,25 +43,25 @@ GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
                             variable between the twins)
 
 
-WHAT TO EXPECT (dated observation, 2026-09-02, NNLS on the engine default grid)
+WHAT TO EXPECT (dated observation, 2026-11-07, NNLS on the engine default grid)
 -------------------------------------------------------------------
 Boundary-neighbourhood weight = sum of the first THREE and last THREE grid bins -- the
 neighbourhood, not the endpoint alone, because a railed solution does not always put its
 mass in bin 0 (measured on NaPSS at 110/120 deg, where an endpoint-only sum reads 0.64).
 
   angle          30     45     60     75     90    105    120    135
-  out-of-grid  0.730  0.859  0.913  0.941  0.957  0.967  0.972  0.976
-  in-grid twin 0.000  0.001  0.034  0.010  0.031  0.000  0.000  0.036
+  out-of-grid  0.718  0.816  0.865  0.893  0.908  0.918  0.924  0.929
+  in-grid twin 0.000  0.001  0.001  0.000  0.037  0.000  0.000  0.000
 
-The top boundary bin is reported as a peak at EVERY angle of the out-of-grid file and at
-none of the twin's. From 90 deg up the out-of-grid file reports the boundary bin as its
-ONLY peak -- the 20 nm mode that is really there is gone from the
-report, and what is left reads as one resolved population at 1000 nm.
+The top boundary bin is reported as a peak at EVERY angle of the out-of-grid file, and at
+one angle of the twin's (90 deg, the 0.037 there). Beside it the out-of-grid file still
+reports the 20 nm mode that is really there, but the pile-up drags
+it down -- 14 nm at 30 deg, 5 nm from 120 deg up -- so what the report shows is a small
+mode well below its true size and one resolved population at 1000 nm.
 
 Read the NUMBERS as a dated observation and the STRUCTURE as the contract: the weight
 goes to the boundary rather than being lost, and nothing marks it.
-The table is NNLS's. CONTIN on the same files (re-measured 2026-09-07) rails just as
-completely from 60 deg up -- 0.914 / 0.942 / 0.957 / 0.966 / 0.972 / 0.979 -- and reads
-lower at the two smallest angles (0.447 at 30 deg, 0.713 at 45 deg), where its smoothing
-spreads the pile-up over more than the three boundary bins; the boundary bin is still
-reported as a peak at every angle under both.
+The table is NNLS's. CONTIN on the same files (re-measured 2026-11-07) rails as fully --
+0.708 / 0.810 / 0.850 / 0.886 / 0.905 / 0.915 / 0.877 / 0.881 from 30 to 135 deg -- and
+the boundary bin is reported as a peak at every angle of the out-of-grid file under both,
+at none of the twin's under CONTIN.

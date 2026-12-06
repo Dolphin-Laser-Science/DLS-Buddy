@@ -370,7 +370,7 @@ class PantaXlsxParser(BaseDLSParser):
         if tau_kept.size < _MIN_CHANNELS:
             raise MalformedDataError(
                 f"{file_path!r}: worksheet {_SHEET_NAME!r} yields {tau_kept.size} "
-                f"channel(s) -- {tau_raw.size} data row(s) below its header, "
+                f"channel(s) — {tau_raw.size} data row(s) below its header, "
                 f"{dropped.size} of them discarded as repeated delay times. A "
                 f"correlogram needs at least {_MIN_CHANNELS}."
             )
@@ -389,8 +389,8 @@ class PantaXlsxParser(BaseDLSParser):
             raise MalformedDataError(
                 f"{file_path!r}: after discarding {dropped.size} repeated "
                 f"block-boundary channel(s), the delay axis is still not strictly "
-                f"increasing from a non-negative start -- {where} (values as written, "
-                f"in the header's units). A correlator lag axis increases by "
+                f"increasing from a non-negative start — {where} (values as written, "
+                f"in the header's units). A correlator's delay axis increases by "
                 f"construction, so this export does not have the multi-tau block "
                 f"layout whose overlap this parser removes; loading it would silently "
                 f"reorder or double-weight channels in every fit."
@@ -413,7 +413,7 @@ class PantaXlsxParser(BaseDLSParser):
                 f"{file_path!r}: worksheet {_SHEET_NAME!r} header cell A1 is "
                 f"{cell_a1!r}, whose delay-time unit {unit!r} cannot be converted to "
                 f"seconds. The sheet and both header cells match, so this is a "
-                f"Prometheus Panta export, but its lag axis cannot be read. ({exc})"
+                f"Prometheus Panta export, but its delay axis cannot be read. ({exc})"
             ) from exc
 
         try:

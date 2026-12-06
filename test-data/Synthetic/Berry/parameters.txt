@@ -15,10 +15,10 @@ straight Zimm extrapolation over-reads Rg.
 WHAT THE SETS ACTUALLY DO -- measured on these exact files, not predicted:
 
   set             estimator   Rg (nm)     vs truth   A2           vs truth
-  coil Rg 80nm    Zimm        96.1        1.20x      4.11e-05     1.03x
+  coil Rg 80nm    Zimm        96.2        1.20x      4.11e-05     1.03x
                   Berry       74.9        0.94x      3.45e-05     0.86x
-  coil Rg 150nm   Zimm        214.4       1.43x      2.09e-05     1.05x
-                  Berry       111.0       0.74x      1.65e-05     0.83x
+  coil Rg 150nm   Zimm        214.6       1.43x      2.09e-05     1.05x
+                  Berry       110.7       0.74x      1.65e-05     0.83x
 
 Berry is the better estimator of Rg here, which is what the set is for. It does NOT
 "track the truth": it UNDER-reads Rg, and on A2 it is markedly WORSE than Zimm. Neither
@@ -26,11 +26,20 @@ estimator is good this far past the Guinier regime -- the set exercises the DIFF
 between them, and that is all it should be read for.
 
 
+HOW TO LOAD IT
+--------------
+Load one sample's files at a time, give them a solute name, solvent and temperature,
+then press Update before loading the next sample's. Each press of a load button makes
+a sample of its own unless its files state the solute, solvent, temperature and
+wavelength; to make two samples one, give both the same four and press Update, or
+right-click one in the sidebar and choose Merge into.
+
+
 GLOBAL PARAMETERS (enter at the Data-tab confirmation step)
 -----------------------------------------------------------
   Solvent                 : water
-  Solvent refractive index: 1.33
-  Viscosity               : 0.89 cP
+  Solvent refractive index: 1.33481
+  Viscosity               : 0.89061 cP
   Temperature             : 25.0 C (298.15 K)
   Wavelength              : 532 nm
   dn/dc                   : 0.135 mL/g
@@ -43,8 +52,8 @@ SLS CALIBRATION (SLS tab calibration panel)
 GROUND TRUTH
 ------------
   sample          Mw         Rg (nm)  A2         qRg at 135 deg
-  coil Rg 80nm    2e+06      80       4e-05      2.32
-  coil Rg 150nm   8e+06      150      2e-05      4.35
+  coil Rg 80nm    2e+06      80       4e-05      2.33
+  coil Rg 150nm   8e+06      150      2e-05      4.37
 
   Angles          30, 45, 60, 75, 90, 105, 120, 135 deg
   Concentrations  0, 0.5, 1, 1.5, 2 mg/mL (the 0 is the solvent blank)

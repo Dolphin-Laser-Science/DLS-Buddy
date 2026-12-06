@@ -5,21 +5,27 @@ analysis/form_factor.py
 Single-particle form factors P(q) for static light scattering, and the size
 conversions that go with them.
 
-These are the closed-form scattering form factors used by the full-angular
-``form_factor_analysis`` fit in :mod:`analysis.sls` (Phase 1a of the weighted-
-distributions / form-factor spec). The module carries each of the two analytic forms
-(sphere, Debye) TWICE, deliberately: a scalar pair, ``sphere_form_factor`` /
-``debye_form_factor``, is the regression suite's INDEPENDENT oracle transcription of the
-textbook forms (its callers are ``tests/fixtures/synthetic_sls.py``'s forward model and the
-crossover-ladder tests in ``tests/test_optical_model.py``), kept apart from the production
-engine so the SLS round-trip tests are never checked against the code under test; the
-vectorized pair, ``sphere_P_from_u`` / the Debye branch of ``form_factor_P``, is the
-engine's own definition (see ``sphere_P_from_u``'s docstring). The two pairs share only
-the small-argument switch constants and the series polynomial below them, so a misplaced
-switch would be common to both -- which is why the ladder tests check each pair against
-an independent closed-form reference rather than one pair against the other.
+These are the scattering form factors the full-angular fits in :mod:`analysis.sls`
+(``form_factor_analysis``, ``ellipsoid_form_factor_analysis``,
+``core_shell_form_factor_analysis``) fit, and that the plotting overlay redraws through
+``model_P`` and ``model_ordinate``. What the module holds:
 
-Four models are provided:
+  - the vectorized evaluators the engine uses: ``form_factor_P`` (sphere and Debye coil),
+    ``sphere_P_from_u``, ``ellipsoid_P``, ``mie_P`` / ``mie_P_batch`` and
+    ``core_shell_P`` / ``core_shell_P_batch``;
+  - ``model_ordinate``, the one home of the fitted ordinate, shared by the fits and the
+    plot overlay, and ``model_P``, the kernel dispatch from a fitted result, through which
+    the overlay evaluates the kernel the fit used;
+  - the size conversions (``sphere_radius_from_rg``, the ellipsoid semi-axes,
+    ``core_shell_contrast_weighted_rg``);
+  - a scalar pair, ``sphere_form_factor`` / ``debye_form_factor``, that no product code
+    calls: a second, independent transcription of the two analytic forms, kept apart from
+    the vectorized engine path so that path can be checked against code it does not share.
+    The two pairs share only the small-argument switch constants and the series polynomial
+    below them, so a misplaced switch would be common to both; each pair is therefore
+    checked against an independent closed-form reference, never one pair against the other.
+
+Five models are provided (``FORM_FACTOR_MODELS``):
 
   - **Sphere** (solid homogeneous sphere):
         P(u) = [3 (sin u - u cos u) / u^3]^2,   u = q R,
@@ -28,7 +34,7 @@ Four models are provided:
   - **Gaussian coil** (Debye function):
         P(x) = (2 / x^2)(e^-x - 1 + x),   x = (q Rg)^2,
     returning Rg directly (Debye 1947 Eq. 8; Pedersen 1997 Eq. 70).
-  - **Ellipsoid of revolution** (semi-axes R, R, epsilon*R; Phase 2):
+  - **Ellipsoid of revolution** (semi-axes R, R, epsilon*R):
         P(q,R,eps) = integral_0^{pi/2} F^2[q r(R,eps,a)] sin a da,
         r(R,eps,a) = R (sin^2 a + eps^2 cos^2 a)^(1/2),
     with F the sphere amplitude (Eq. 55) and the average taken over orientation
@@ -43,6 +49,12 @@ Four models are provided:
     n_solute/n_medium. Unlike the analytic models, m enters the scattering arithmetic itself,
     so `mie_P` also needs the optical context (wavelength, n_medium). As m -> 1 it collapses
     onto the sphere P(u) above -- the continuity that validates it. See `mie_P`.
+  - **Core-shell (coated) sphere**: P(q) = |S1(theta)|^2 / |S1(0)|^2 with the coated-sphere
+    coefficients (Aden-Kerker; Bohren & Huffman 1983 Eq. 8.2, analysis/mie.py), parameterized
+    by the core radius, the outer radius and the two FIXED relative indices m1 (core) and m2
+    (shell). As m2 -> m1 it collapses onto the Mie sphere of the outer radius. Its reported
+    size is the contrast-weighted Rg of the two regions (`core_shell_contrast_weighted_rg`).
+    See `core_shell_P`.
 
 Sphere, Debye and Mie all reduce to the small-qRg Guinier limit P -> 1 - (q Rg)^2/3
 (the ellipsoid does too, independent of eps -- which is why eps is unidentifiable
@@ -50,9 +62,10 @@ at small qRg), so a full-P(q) fit extends the valid qRg range of the
 Guinier/Zimm/Berry expansions rather than replacing them.
 
 To keep the fit's size parameter physically comparable across models (and directly
-comparable to the Rg reported by Zimm/Guinier), both models are parameterized by the
-**radius of gyration Rg**; for the sphere the geometric radius R = Rg * sqrt(5/3) is
-formed internally and reported alongside.
+comparable to the Rg reported by Zimm/Guinier), the single-size models (sphere, coil,
+ellipsoid and Mie) are parameterized by the **radius of gyration Rg**; for the sphere the
+geometric radius R = Rg * sqrt(5/3) is formed internally and reported alongside. The
+core-shell model takes its two radii and reports the contrast-weighted Rg beside them.
 
 Design contract: pure NumPy/math, no GUI/IO/mutation (architecture invariant 1); no
 material-, solvent-, or instrument-specific constant (invariant 3). The models are a
@@ -64,6 +77,8 @@ References
   Guinier, A., & Fournet, G. (1955). Small-Angle Scattering of X-Rays (sphere P(u),
     Guinier limit).
   Pedersen, J. S. (1997). Adv. Colloid Interface Sci. 70, 171-210 (P(q) catalogue).
+  Bohren, C. F., & Huffman, D. R. (1983). Absorption and Scattering of Light by Small
+    Particles (Mie S1, Eq. 4.74; coated-sphere coefficients, Eq. 8.2; via analysis/mie.py).
 """
 
 from __future__ import annotations
@@ -112,20 +127,29 @@ _RG_TO_R = math.sqrt(5.0 / 3.0)
 # Just ABOVE a too-low switch the closed form is in its worst cancellation regime:
 # 3(sin u - u cos u)/u^3 cancels to ~u^3/3 (relative error ~3*eps/u^2), and
 # (2/x^2)(e^-x - 1 + x) cancels to ~x^2/2 (~4*eps/x^2) -- both readable as P > 1, which no
-# form factor can be. Measured in double precision against a 40-term series, the two
-# branches' errors cross near u ~ 3e-2 and x ~ 1.5e-3; the switches sit below those
-# crossings, where the one-term-extended series is exact to double precision and the
-# closed form's cancellation error is already under 1e-11 -- deliberately conservative.
+# form factor can be. Measured against an 80-digit evaluation, the two branches' errors cross
+# near u ~ 2.4e-2 (1e-12) and x ~ 1.4e-3 (5e-11). The switches sit below those crossings,
+# where the series is exact to double precision; just above them the closed form errs by up
+# to 2e-11 (sphere) and about 1e-9 (coil), the coil's well above its crossing's 5e-11.
 _SPHERE_SERIES_U_MAX = 6.0e-3
 _DEBYE_SERIES_X_MAX = 3.0e-4
+
+# Small-argument switches for the two kernels' exact derivatives (`form_factor_dP_drg`). The
+# closed-form dP/du and dP/dx cancel harder than P does (relative error about 1e-13/u^4 and
+# 6e-16/x^3), so each takes a longer series below a higher switch: dP/du through u^9 and dP/dx
+# through x^6. Measured in double precision against a 120-digit evaluation, the worst relative
+# error of the two branches on either side of a switch is smallest at u = 0.28 (1.1e-12,
+# closed form 8.6e-13) and x = 0.092 (8.4e-13, series 7.6e-13); the switches sit there.
+_SPHERE_DERIV_SERIES_U_MAX = 0.28
+_DEBYE_DERIV_SERIES_X_MAX = 0.092
 
 # Fixed-node Gauss-Legendre quadrature for the ellipsoid orientation average (Eq. 61).
 # The substitution u = cos a maps integral_0^{pi/2} f(a) sin a da -> integral_0^1 f(u) du
 # (a smooth, non-singular integrand), so the sin-a weight is absorbed and the nodes below
 # are on [0, 1] with weights summing to 1. Fixed nodes keep P(q; Rg, eps) a smooth,
 # deterministic function of its parameters -- essential for the least-squares Jacobian.
-# 64 nodes integrate the (mildly oscillatory) sphere kernel to ~1e-12 across the useful
-# qRg range; validated against scipy.integrate.quad in the test suite.
+# 64 nodes integrate the (mildly oscillatory) sphere kernel to ~1e-12 or better across the
+# useful qRg range, against adaptive quadrature (scipy.integrate.quad).
 _ELLIPSOID_N_NODES = 64
 _gl_nodes, _gl_weights = np.polynomial.legendre.leggauss(_ELLIPSOID_N_NODES)  # on [-1, 1]
 _ELLIPSOID_U = 0.5 * (_gl_nodes + 1.0)          # quadrature nodes u in [0, 1]
@@ -138,9 +162,12 @@ def sphere_radius_from_rg(rg_nm: float) -> float:
 
 
 def sphere_form_factor(u: float) -> float:
-    """Solid-sphere form factor P as a function of u = q R (R the sphere radius).
+    """Solid-sphere form factor P as a function of u = q R (R the sphere radius), scalar.
 
-    Uses the series limit P -> 1 - u^2/5 + 3u^4/175 below `_SPHERE_SERIES_U_MAX` to avoid
+    It is not on the fit path: it is the independent scalar transcription the module
+    docstring describes, kept apart from `sphere_P_from_u` so the engine's vectorized form
+    can be checked against code it does not share. Uses the series limit
+    P -> 1 - u^2/5 + 3u^4/175 below `_SPHERE_SERIES_U_MAX` to avoid
     the 0/0 cancellation in 3(sin u - u cos u)/u^3 (see the constant's own comment for the
     cancellation-vs-truncation balance that sets the switch).
     """
@@ -151,9 +178,12 @@ def sphere_form_factor(u: float) -> float:
 
 
 def debye_form_factor(x: float) -> float:
-    """Debye (Gaussian-coil) form factor P as a function of x = (q Rg)^2.
+    """Debye (Gaussian-coil) form factor P as a function of x = (q Rg)^2, scalar.
 
-    Uses the series limit P -> 1 - x/3 + x^2/12 below `_DEBYE_SERIES_X_MAX` to avoid 0/0 in
+    It is not on the fit path: like `sphere_form_factor`, it is an independent scalar
+    transcription, kept apart from `form_factor_P`'s Debye branch so that branch can be
+    checked against code it does not share. Uses the series limit P -> 1 - x/3 + x^2/12
+    below `_DEBYE_SERIES_X_MAX` to avoid 0/0 in
     (2/x^2)(e^-x - 1 + x) (see the constant's own comment for the switch's placement).
     """
     if abs(x) < _DEBYE_SERIES_X_MAX:
@@ -226,6 +256,76 @@ def form_factor_P(model: str, q_nm_inv: np.ndarray, rg_nm: float) -> np.ndarray:
     return np.where(small, series, big)
 
 
+def _sphere_dP_du(u: np.ndarray) -> np.ndarray:
+    """dP/du of the solid-sphere form factor P(u) = F(u)^2, F = 3 (sin u - u cos u) / u^3.
+
+    The closed form is the derivative of the kernel's own: dP/du = 2 F dF/du with
+    dF/du = 3 sin u / u^2 - 3 F / u. Below `_SPHERE_DERIV_SERIES_U_MAX` it is the derivative of
+    P's Taylor series, -2u/5 + 12u^3/175 - 8u^5/1575 + 16u^7/72765 - 2u^9/315315 (the series
+    of F, 1 - u^2/10 + u^4/280 - ..., squared), which the closed form cancels to.
+    """
+    u = np.asarray(u, dtype=float)
+    small = np.abs(u) < _SPHERE_DERIV_SERIES_U_MAX
+    u_safe = np.where(small, 1.0, u)
+    sin_u = np.sin(u_safe)
+    f = 3.0 * (sin_u - u_safe * np.cos(u_safe)) / (u_safe * u_safe * u_safe)
+    big = 2.0 * f * (3.0 * sin_u / (u_safe * u_safe) - 3.0 * f / u_safe)
+    u2 = u * u
+    series = u * (-2.0 / 5.0 + u2 * (12.0 / 175.0 + u2 * (-8.0 / 1575.0
+                  + u2 * (16.0 / 72765.0 - u2 * (2.0 / 315315.0)))))
+    return np.where(small, series, big)
+
+
+def _debye_dP_dx(x: np.ndarray) -> np.ndarray:
+    """dP/dx of the Gaussian-coil form factor P(x) = (2 / x^2)(e^-x - 1 + x).
+
+    The closed form is the derivative of the kernel's own: dP/dx = [2 (1 - e^-x) / x - 2 P] / x.
+    Below `_DEBYE_DERIV_SERIES_X_MAX` it is the derivative of P's Taylor series
+    1 - x/3 + x^2/12 - x^3/60 + ... (P = 2 sum_k>=2 (-x)^(k-2) / k!), through x^6:
+    -1/3 + x/6 - x^2/20 + x^3/90 - x^4/504 + x^5/3360 - x^6/25920.
+    """
+    x = np.asarray(x, dtype=float)
+    small = np.abs(x) < _DEBYE_DERIV_SERIES_X_MAX
+    x_safe = np.where(small, 1.0, x)
+    e = np.exp(-x_safe)
+    p = (2.0 / (x_safe * x_safe)) * (e - 1.0 + x_safe)
+    big = (2.0 * (1.0 - e) / x_safe - 2.0 * p) / x_safe
+    series = -1.0 / 3.0 + x * (1.0 / 6.0 + x * (-1.0 / 20.0 + x * (1.0 / 90.0 + x * (
+        -1.0 / 504.0 + x * (1.0 / 3360.0 - x * (1.0 / 25920.0))))))
+    return np.where(small, series, big)
+
+
+def form_factor_dP_drg(model: str, q_nm_inv: np.ndarray, rg_nm: float) -> np.ndarray:
+    """dP/dRg of the sphere and Gaussian-coil kernels of `form_factor_P`, exact, in nm^-1.
+
+    The derivative of the two closed forms the kernels evaluate, by the chain rule through
+    their arguments: the sphere's P = F^2, F = 3 [sin(qR) - qR cos(qR)] / (qR)^3 (Pedersen 1997,
+    Eq. 55, p. 189), with u = qR and R = Rg sqrt(5/3), so dP/dRg = (dP/du) q sqrt(5/3)
+    (`_sphere_dP_du`); the coil's P = 2 [exp(-x) + x - 1] / x^2, x = (q Rg)^2 (Pedersen 1997,
+    Eq. 70, p. 193, after Debye 1947), so dP/dRg = (dP/dx) 2 q^2 Rg (`_debye_dP_dx`). Each has
+    its own small-argument series branch, placed where its closed form's cancellation and its
+    series' truncation err equally. The form-factor fit hands it to its solver as the Rg column
+    of the Jacobian, where a finite difference of P is rounding noise at small sizes.
+
+    Returns an array the shape of q; Rg <= 0 returns zeros, the slope of the P = 1 point limit
+    `form_factor_P` returns there. Raises ValueError for any model but the sphere and the coil.
+
+    Inputs not prescribed by the source: the two series switches
+    (`_SPHERE_DERIV_SERIES_U_MAX`, `_DEBYE_DERIV_SERIES_X_MAX`, measured) and the series'
+    lengths.
+    """
+    if model not in _RG_ONLY_MODELS:
+        raise ValueError(
+            f"dP/dRg is provided for the Rg-only kernels {_RG_ONLY_MODELS}; got {model!r}."
+        )
+    q = np.asarray(q_nm_inv, dtype=float)
+    if not (rg_nm > 0):
+        return np.zeros_like(q)
+    if model == SPHERE:
+        return _sphere_dP_du(q * sphere_radius_from_rg(rg_nm)) * (q * _RG_TO_R)
+    return _debye_dP_dx((q * rg_nm) ** 2) * (2.0 * q * q * rg_nm)
+
+
 def model_ordinate(P, inv_mw, a2, c):
     """THE form-factor model ordinate ``Kc/ΔR = inv_Mw / P(q) [+ 2·A₂·c]`` — one home.
 
@@ -249,11 +349,11 @@ def model_P(result, qq):
     Duck-typed on the result's fields (``model`` plus that model's parameters:
     ``rg_nm``; Mie adds ``m``/``wavelength_nm``/``n_medium``; the ellipsoid adds
     ``axial_ratio``; core-shell carries ``r_core_nm``/``r_outer_nm``/``m1``/``m2``
-    + optics), so the plotting overlay evaluates the SAME kernel with the SAME
-    arguments as the fit that produced the result. A term or parameter added to a
-    fit must land here too — pinned by the R²-reconstruction parity test
-    (``tests/test_sls.py``), which rebuilds each fit's R² from ``model_P`` +
-    ``model_ordinate`` + result fields alone.
+    + optics), so the plotting overlay (``plotting.plots``) evaluates the SAME kernel
+    with the SAME arguments as the fit that produced the result. A term or parameter
+    added to a fit must land here too: each fit's R² is reproducible from ``model_P``,
+    ``model_ordinate`` and the result's fields alone, and a fit whose internal ordinate
+    differs from them breaks that.
     """
     if result.model == ELLIPSOID:
         return ellipsoid_P(qq, result.rg_nm, result.axial_ratio)
@@ -354,17 +454,39 @@ def mie_P(q_nm_inv: np.ndarray, rg_nm: float, m: float, *,
     return np.asarray(mie.mie_form_factor(x, m, cos_theta), dtype=float)
 
 
+def mie_guinier_factor(m: float) -> float:
+    """The factor c(m) by which the Mie sphere's small-size angular term exceeds Guinier's:
+    ``mie_P -> 1 - c(m) q^2 Rg^2 / 3`` as qRg -> 0, with
+
+        c(m) = 5 (m^2 + 2) [1/30 + 1 / (6 (2 m^2 + 3))],
+
+    1 at m = 1 (the sphere's own Guinier term), 1.06 at m = 1.19, 0.954 at m = 0.8.
+
+    Derived from the small-size series of Bohren & Huffman 1983, p. 131 (between Eqs. 5.3 and
+    5.4): a_1 = i alpha x^3 + O(x^5), b_1 = i beta x^5, a_2 = i gamma x^5 with
+    alpha = -(2/3)(m^2 - 1)/(m^2 + 2), beta = -(m^2 - 1)/45, gamma = -(m^2 - 1)/(15 (2 m^2 + 3)).
+    Their Eq. 4.74 (p. 112) gives S1 = (3/2)(a_1 + b_1 cos theta) + (5/2) a_2 cos theta + ..., so
+    P = |S1(theta)|^2 / |S1(0)|^2 = 1 - (beta + 5 gamma / 3)/alpha (qR)^2 + O(x^4), using
+    (qR)^2 = 2 x^2 (1 - cos theta); with (qR)^2 = (5/3)(q Rg)^2, c = 5 (beta + 5 gamma / 3)/alpha,
+    in which the common factor (m^2 - 1) cancels, leaving the form above.
+
+    Inputs not prescribed by the source: none; c(m) is a ratio of the series' own coefficients.
+    """
+    m2 = m * m
+    return 5.0 * (m2 + 2.0) * (1.0 / 30.0 + 1.0 / (6.0 * (2.0 * m2 + 3.0)))
+
+
 def mie_P_batch(q_nm_inv: np.ndarray, rg_nm: np.ndarray, m: float, *,
                 wavelength_nm: float, n_medium: float) -> np.ndarray:
     """``mie_P`` for an ARRAY of Rg values at once (the profile-scan seeding path).
 
     Row ``i`` equals ``mie_P(q, rg_nm[i], ...)`` to ~machine precision (the batched
-    recurrence in ``analysis.mie`` steps every Rg's own scalar series in lockstep --
-    asserted in tests). Guard parity with ``mie_P`` exactly: rows with ``rg <= 0`` or
-    NaN are the P = 1 point limit, while ``rg = +inf`` raises (the scalar path fails
-    loudly in ``mie_n_max`` -- a silent P = 1 row for an overflowed radius could be
-    SELECTED as a flat-P seed; code-review 2026-07-23). Returns shape
-    ``(rg_nm.size, q.size)``; ``rg_nm`` is flattened like ``q``.
+    recurrence in ``analysis.mie`` steps every Rg's own scalar series in lockstep).
+    Guard parity with ``mie_P`` exactly: rows with ``rg <= 0`` or NaN are the P = 1
+    point limit, while ``rg = +inf`` raises (the scalar path fails loudly in
+    ``mie_n_max``; a silent P = 1 row for an overflowed radius could be SELECTED as a
+    flat-P seed). Returns shape ``(rg_nm.size, q.size)``; ``rg_nm`` is flattened like
+    ``q``.
     """
     q = np.asarray(q_nm_inv, dtype=float).ravel()
     rg = np.asarray(rg_nm, dtype=float).ravel()
@@ -426,18 +548,18 @@ def core_shell_P_batch(q_nm_inv: np.ndarray, r_core_nm: np.ndarray, r_outer_nm: 
     seeding path).
 
     Row ``i`` equals ``core_shell_P(q, r_core_nm[i], r_outer_nm[i], ...)`` to ~machine
-    precision (the batched BHCOAT recurrence in ``analysis.mie`` -- asserted in tests).
-    Guard parity with ``core_shell_P`` exactly: degenerate-geometry rows (a radius
-    <= 0 or NaN, or ``ro < rc``) are the P = 1 point limit, while an INFINITE radius
-    raises (the scalar path fails loudly -- a silent P = 1 row for an overflowed
-    radius could be selected as a flat-P seed; code-review 2026-07-23). Returns shape
+    precision (the batched coated-sphere recurrence in ``analysis.mie`` steps every
+    node's own scalar series in lockstep). Guard parity with ``core_shell_P`` exactly:
+    degenerate-geometry rows (a radius <= 0 or NaN, or ``ro < rc``) are the P = 1 point
+    limit, while an INFINITE radius raises (the scalar path fails loudly; a silent P = 1
+    row for an overflowed radius could be selected as a flat-P seed). Returns shape
     ``(r_core_nm.size, q.size)``; the radius arrays are flattened like ``q``.
     """
     q = np.asarray(q_nm_inv, dtype=float).ravel()
     rc = np.asarray(r_core_nm, dtype=float)
     ro = np.asarray(r_outer_nm, dtype=float)
     # Shape check BEFORE flattening: two differently-shaped grids of equal size would
-    # otherwise pair up silently misaligned after ravel (focused-review 2026-07-23).
+    # otherwise pair up silently misaligned after ravel.
     if rc.shape != ro.shape:
         raise ValueError(f"radius arrays must share a shape, got {rc.shape} vs {ro.shape}.")
     rc = rc.ravel()
@@ -457,14 +579,14 @@ def core_shell_contrast_weighted_rg(r_core_nm: float, r_outer_nm: float, m1: flo
                                     m2: float, *,
                                     contrast_match_rel: float = _CORE_SHELL_CONTRAST_MATCH_REL
                                     ) -> float:
-    """Contrast-weighted radius of gyration Rg (nm) of a core-shell sphere -- the scattering
-    Rg the coated P(q) exhibits in its small-q (Guinier) limit, and the size reported by the
-    fit for comparison with the model-agnostic Zimm/Guinier Rg.
+    """Contrast-weighted radius of gyration Rg (nm) of a core-shell sphere: the
+    Rayleigh-Gans value, each region weighted by its contrast, and the size the core-shell
+    fit reports.
 
-    A two-density object's Guinier Rg is the contrast-weighted second moment. With core
-    (radius R1, contrast rho1 proportional to m1 - 1) and shell (R1..R2, contrast rho2
-    proportional to m2 - 1), integrating r^2 over each region (integral r^2 dV over a solid
-    sphere R = 4 pi R^5 / 5):
+    In the Rayleigh-Gans approximation a two-density sphere's Rg^2 is the contrast-weighted
+    second moment. With core (radius R1, contrast rho1 proportional to m1 - 1) and shell
+    (R1..R2, contrast rho2 proportional to m2 - 1), integrating r^2 over each region
+    (integral r^2 dV over a solid sphere R = 4 pi R^5 / 5):
 
         Rg^2 = (3/5) [ (m1-1) R1^5 + (m2-1) (R2^5 - R1^5) ]
                      / [ (m1-1) R1^3 + (m2-1) (R2^3 - R1^3) ].
@@ -473,7 +595,7 @@ def core_shell_contrast_weighted_rg(r_core_nm: float, r_outer_nm: float, m1: flo
     ratio. Returns ``nan`` when the object is **contrast-matched** (the denominator -- the net
     excess scattering length -- is below ``contrast_match_rel`` of the magnitude of the two
     terms) or when
-    Rg^2 <= 0 (an opposite-sign core/shell contrast profile whose Guinier Rg is imaginary):
+    Rg^2 <= 0 (an opposite-sign core/shell contrast profile whose Rg is imaginary):
     in both regimes a single scattering Rg is not physically defined, so none is reported.
 
     As ``m2 -> m1`` this collapses to ``sqrt(3/5) * R2`` -- the homogeneous solid-sphere Rg of
@@ -486,12 +608,11 @@ def core_shell_contrast_weighted_rg(r_core_nm: float, r_outer_nm: float, m1: flo
     c1 = float(m1) - 1.0
     c2 = float(m2) - 1.0
     # The powers are built by multiplication, never `**`. The guard above is about `r2`;
-    # the expression needs `r2 ** 5`, which reaches the overflow tail at a radius five
-    # times smaller -- and on a Python float `**` RAISES there rather than saturating, so
-    # r_outer = 1e62 crashed before either finiteness check below could fire. With `*` the
-    # overflow saturates to inf and the existing `isfinite(scale)` / `isfinite(rg_sq)`
-    # guards withhold, which is what they were written to do. The radii are free
-    # least_squares parameters with an infinite upper bound, so nothing upstream caps them.
+    # the expression needs `r2 ** 5`, which overflows once r2 passes ~4.5e61 (the fifth
+    # root of the float range), and on a Python float `**` RAISES there (r_outer = 1e62
+    # would) where `*` saturates to inf, so the `isfinite(scale)` /
+    # `isfinite(rg_sq)` guards below can withhold. The radii are free least_squares
+    # parameters with an infinite upper bound, so nothing upstream caps them.
     r1_3, r2_3 = r1 * r1 * r1, r2 * r2 * r2
     r1_5, r2_5 = r1_3 * r1 * r1, r2_3 * r2 * r2
     shell_vol = r2_3 - r1_3

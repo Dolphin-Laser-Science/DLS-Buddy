@@ -18,11 +18,6 @@ amplitude-domain diagnostic here can see. The Allan deviation asks how long the
 trace may usefully be AVERAGED before averaging stops paying, which is the
 blocking analysis read on its stability axis rather than its standard-error one.
 
-(Promoted out of analysis/utilities.py into its own module: this cluster has no code
-coupling to the rest of utilities -- the SLS I*sin(theta) diagnostic, rho = Rg/Rh,
-the scaling power-law, the result-candidate picker, and the synthetic generator
-all stay in utilities.py.)
-
 Design contract (consistent with the rest of the platform)
 ----------------------------------------------------------
 Every function here is a PURE function: it takes data objects and parameters and
@@ -45,8 +40,8 @@ Why scipy.signal is imported at MODULE level, unlike that one
 -------------------------------------------------------------
 `scipy.signal` is imported at the top of this file on purpose, and the inversion
 matters. A first-time scipy.signal import running on a background thread while
-PySide6's shiboken import hook is live can corrupt the heap (0xc0000374 --
-reproduced and bisected here; see `preload_stationarity_backend`). The GUI
+PySide6's shiboken import hook is live can corrupt the heap (a 0xc0000374
+crash; see `preload_stationarity_backend`). The GUI
 dispatches these diagnostics to a worker thread, so a lazy import inside
 `welch_psd` would put exactly that import on exactly that thread. Importing at
 module level means it always happens wherever this module is first imported,
@@ -59,6 +54,7 @@ runtime dependency either way, so nothing is bought by deferring it.
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -74,38 +70,43 @@ from core.notes import Note
 # Shared constants
 # ===========================================================================
 
-# THE single source for the robust-band multiplier. `app.controller` and the
-# Traces tab seed from this rather than restating the number, so the three sites
-# cannot drift apart (they had drifted 1.0 / 3.0 / 3.0 once already).
+# THE single home of the robust-band multiplier (Iglewicz & Hoaglin's D, see
+# `flag_outliers`): a caller that needs the default seeds from this rather than
+# restating the number, so no two sites can drift apart.
 OUTLIER_K_DEFAULT = 3.5
 
-# Scales the MAD to a Gaussian sigma. `flag_outliers` still spells this literal
-# inline; that function is deliberately left byte-identical apart from its `k`
-# default, so the duplication is a scope decision, not drift.
+# Scales the MAD to a Gaussian sigma. `flag_outliers` writes the same value inline as
+# the literal 1.4826; the two are one number and change together.
 MAD_TO_SIGMA = 1.4826
 
-# THE single source for the blocking analysis's correlation verdict. A general
-# heuristic, not a system-specific threshold: `block_variance` returns the whole
-# curve so a reader can judge for themselves. It is here rather than inline
-# because the verdict it decides now feeds `periodogram_false_alarm`'s
-# `null_assumption_violated`, so a drifted copy would change a reliability flag
-# and not just a label -- the same reason OUTLIER_K_DEFAULT sits above.
+# THE single home of the blocking analysis's correlation verdict. A general
+# heuristic, not a system-specific threshold, and this program's choice: no source
+# prescribes 1.5, and `block_variance` returns the whole curve so a reader can judge
+# for themselves. It is here rather than inline because the verdict it decides feeds
+# `periodogram_false_alarm`'s `null_assumption_violated` (through its caller), so a
+# drifted copy would change a reliability flag and not just a label.
 BLOCKVAR_THRESHOLD_DEFAULT = 1.5
 
 # Moving-window Hampel bounds. Only the FLOOR is derived; read
 # `resolve_hampel_window` for what each number rests on before changing either.
 HAMPEL_WINDOW_MIN_PTS = 11
+# The cap's default: no source prescribes it, so the user owns it and each result records it.
 HAMPEL_WINDOW_MAX_PTS = 101
 
+# Cochran (1954) §2.1(a), printed p. 420: in a goodness-of-fit test of a unimodal
+# distribution "such as the normal or Poisson", group the classes so that the minimum
+# expectation at each tail is at least 1. The source's prescription, not a parameter.
+_CHI2_MIN_TAIL_EXPECTATION = 1.0
+
 # Memory budget for one block of the rolling median/MAD. A PERFORMANCE knob, not
-# a guard: every value produces bit-identical output (pinned by
-# test_chunked_and_single_pass_window_statistics_agree), so there is no boundary
-# here to mis-size. See flag_outliers_windowed.
+# a guard: every value produces bit-identical output (each row's median is computed
+# alone, whatever block it falls in), so there is no boundary here to mis-size. See
+# flag_outliers_windowed.
 _HAMPEL_CHUNK_BYTES = 16 << 20
 
 # Elements per block of the point-window running average's interior rows: a tuning
-# constant for speed and memory. The per-slice pin named in running_average holds
-# the result bitwise at this size.
+# constant for speed and memory. At this size the blocked rows reproduce the
+# per-slice .mean() / .std(ddof=1) values bit for bit (see running_average).
 _RUNNING_AVERAGE_BLOCK_ELEMENTS = 2 ** 16
 
 # Welch PSD segment bounds, in points. Neither is canonical: Welch (1967) treats
@@ -129,10 +130,9 @@ PSD_WINDOWS = ('hann', 'welch-w1', 'welch-w2')
 FALSE_ALARM_PROBABILITY_DEFAULT = 0.01
 
 # Smallest trace statsmodels' adfuller(..., autolag='AIC') will accept with its
-# default regression. Measured, not read from statsmodels' source: probed with
-# random, linear, alternating and near-duplicate traces of n = 2..30, autolag
-# 'AIC' -- every pattern raised "sample size is too short" below n = 4 and none
-# did at or above it, so 4 is the floor for that call shape specifically.
+# default regression: below 4 points it raises "sample size is too short". Found by
+# probing that call with traces of several shapes, not read from statsmodels' source,
+# so 4 is the floor for that call shape specifically.
 ADF_MIN_POINTS = 4
 
 
@@ -230,7 +230,8 @@ class WindowedOutlierFlags:
     window_pts: int
     window_half_width_k: int               # Pearson's K = (window_pts - 1) // 2
     window_floor_pts: int
-    window_description: str                # e.g. '101 points (K = 50)'
+    window_cap_pts: Optional[int]          # the cap a resolved window read; None when set
+    window_description: str                # e.g. '101 points (half-window 50)'
     window_was_resolved: bool              # True when the caller passed no window
     mad_to_sigma: float
 
@@ -267,13 +268,25 @@ class BlockVarianceResult:
     the trace was cut; the standard error asks how precise the mean is at that
     block size, the Allan deviation asks how REPRODUCIBLE consecutive blocks are
     -- which is what says how long the trace may usefully be averaged.
+
+    `correlations_detected` is None when `se_ratio` is NaN: with no ratio the
+    correlation check did not run, so it says neither True nor False. Beside the
+    unanswered verdict the block-variance plot's legend prints the cause in a few
+    words (`SE_RATIO_UNDEFINED`) and the export prints it in full
+    (`SE_RATIO_UNDEFINED_REASON`); a surface that shows the verdict as one word
+    shows it as not evaluated, with no reason.
     """
     block_sizes: np.ndarray        # number of points per block
     standard_errors: np.ndarray    # SE of the mean estimated at each block size
     n_blocks: np.ndarray           # how many blocks at each size
-    se_ratio: float                # SE(largest block) / SE(smallest block)
+    # The plateau-vs-start ratio of the SE curve. With m >= 4 block sizes: the median SE
+    # over the m // 4 largest sizes divided by the median over the m // 4 smallest; with
+    # 2 or 3: SE(largest) / SE(smallest); NaN when fewer than 2 sizes survive, or the SE
+    # over the smallest sizes (that median, or SE(smallest)) is not finite and positive.
+    se_ratio: float
     correlation_threshold: float
-    correlations_detected: bool    # se_ratio > correlation_threshold
+    # se_ratio > correlation_threshold; None when se_ratio is NaN (the check did not run).
+    correlations_detected: Optional[bool]
     # --- Allan deviation (Barnes et al. 1971 Eq. (11), p. 109) ---------------
     # sigma_y(tau) is FRACTIONAL: the block means are divided by the trace mean
     # before differencing, matching Barnes's y (a fractional deviation, his
@@ -284,6 +297,15 @@ class BlockVarianceResult:
     allan_n_pairs: np.ndarray      # m, the number of differences averaged at each tau
     mean_cps: float                # trace mean, the fractional normalizer
     dt_s: float                    # sample spacing used to convert block size -> tau
+
+
+#: Why a `BlockVarianceResult` has no correlation verdict, in the few words the
+#: block-variance plot's legend prints beside the unanswered verdict.
+SE_RATIO_UNDEFINED = 'no SE ratio'
+#: The same cause with what makes the ratio undefined, which the export prints: a saved
+#: figure carries the cause in a few words and the file carries the whole of it.
+SE_RATIO_UNDEFINED_REASON = (f'{SE_RATIO_UNDEFINED}: fewer than two block sizes, or no finite '
+                             'positive standard error over the smallest block sizes')
 
 
 @dataclass
@@ -316,7 +338,8 @@ class HistogramFitResult:
     gaussian_chi2_reduced: Optional[float] = None
     # Poisson fit (None if not requested or failed)
     poisson_lambda_counts: Optional[float] = None
-    poisson_curve: Optional[np.ndarray] = None     # evaluated at bin_centers (rate space)
+    # N * P(class) per bin; the end classes are open, so the curve sums to N.
+    poisson_curve: Optional[np.ndarray] = None
     poisson_chi2_reduced: Optional[float] = None
 
 
@@ -493,8 +516,15 @@ def identify_baseline(
 ) -> BaselineResult:
     """Estimate the baseline intensity of a trace.
 
-    The baseline is the 'true' scattering level of a well-behaved sample,
-    estimated robustly so that upward dust spikes do not bias it.
+    The baseline is a robust estimate of the level a well-behaved sample scatters
+    at, chosen so that upward dust spikes do not raise it.
+
+    The default, the 25th percentile, is this program's choice; no source
+    prescribes it. It reads LOW on purpose: for symmetric Gaussian scatter the
+    25th percentile sits about 0.67 sigma below the mean (the normal quartile,
+    mu - 0.674 sigma), the price of a level no upward spike can move.
+    `compute_trace_statistics` and `normalize_trace` restate the same default in their
+    own signatures, and the three move together.
 
     Parameters
     ----------
@@ -550,17 +580,17 @@ def flag_outliers(
     Iglewicz & Hoaglin's modified z-score, whose recommended cutoff D = 3.5 is
     the default k here.
 
-    Both halves earn their place, and both replaced a defect (2026-08-10):
+    Both halves earn their place:
 
     * The **median centre** is not dragged by the outliers it is looking for. A
       mean centre is: four dust spikes on an otherwise flat trace pull the mean
       past its own envelope, so every CLEAN sample flags as well.
     * The **MAD scale** is set by the trace's own scatter, so the envelope
-      adapts to whatever noise the trace actually carries. The Poisson envelope
-      this replaced, mean +/- k*sqrt(mean), assumed shot-noise-limited data.
-      Real traces frequently are not -- measured across the committed ALV data,
-      the observed scatter runs 14-376x the Poisson expectation, and against
-      such a trace a Poisson envelope flags essentially every sample.
+      adapts to whatever noise the trace actually carries. A Poisson envelope,
+      mean +/- k*sqrt(mean), would assume shot-noise-limited data; real traces
+      frequently are not, their scatter running many times the Poisson
+      expectation, and against such a trace a Poisson envelope flags essentially
+      every sample.
 
     IMPLOSION, and why nothing is patched over it. When more than half the
     samples share one value -- a flat, stalled or heavily quantized trace --
@@ -575,18 +605,18 @@ def flag_outliers(
     That has a real cost, and it is deliberate: a single dust spike on a
     PERFECTLY FLAT trace is not flagged either. With over half the samples tied
     there is no scale to judge "stands out" against, and the limit is inherent
-    rather than a shortcoming of the MAD -- Rousseeuw & Croux's S_n and Q_n,
-    proposed precisely as better scale estimators, carry the same 50% implosion
-    breakdown point and collapse on the same input. The alternative is worse:
+    rather than a shortcoming of the MAD: Rousseeuw & Croux's (1993) alternatives
+    to it, S_n (Eq. 2.1, p. 1274) and Q_n (Eq. 3.3, p. 1277), are also exactly zero
+    there, by their definitions, since the order statistic each takes is then a
+    zero distance. (The 50% implosion breakdown point they prove for both,
+    Theorems 1 and 5, is for samples with no two values equal, so it is not what
+    says this.) The alternative is worse:
     a zero-width band marks every sample that is not exactly the median, which
     on a settling trace means flagging a third of it as dust.
 
-    This function briefly floored the scale at sqrt(centre) to dodge that case
-    (2026-08-10). The floor was removed the same day: it is dimensionally wrong
-    for count RATES (the Poisson sigma of a rate is sqrt(rate/dt), not
-    sqrt(rate)), it has no source -- no reference in this project's library
-    prescribes one -- and where it bound it produced exactly the spurious flags
-    it was meant to prevent. Do not reinstate it.
+    No scale floor is applied, and a floor at sqrt(centre) in particular must not
+    be: it is dimensionally wrong for count RATES (the Poisson sigma of a rate is
+    sqrt(rate/dt), not sqrt(rate)), and no source prescribes a floor of any kind.
 
     Scope, and what this does NOT claim. It is a POINT-outlier test: it asks
     which samples stand out against the rest of THIS trace. It does not say
@@ -630,7 +660,7 @@ def flag_outliers(
     scale = 1.4826 * mad
     # Implosion: over half the samples share a value, so the MAD -- and the scale -- is 0.
     # Decided HERE, beside the scale it describes, so no caller has to re-derive it from a
-    # float comparison on `scale_cps`; that would be a second predicate to mis-size (rule 12).
+    # float comparison on `scale_cps`, a second predicate that could disagree at the edge.
     # `not (scale > 0.0)` also routes a NaN scale here, which is the honest destination for
     # it; +inf correctly does NOT come here, and the bounds guard below is what catches that.
     scale_is_degenerate = not (scale > 0.0)
@@ -664,17 +694,42 @@ def flag_outliers(
     )
 
 
-def resolve_hampel_window(n_points: int) -> int:
+def _hampel_width(name: str, value) -> int:
+    """`value` as a moving-window width the layer can use, or a ValueError naming `name`:
+    an odd integer at or above `HAMPEL_WINDOW_MIN_PTS`. One check for the window and for
+    the cap that bounds a resolved one, so the two cannot be held to different rules."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(
+            f"{name} must be an integer number of points, got {value!r}."
+        )
+    value = int(value)
+    if value < HAMPEL_WINDOW_MIN_PTS:
+        raise ValueError(
+            f"{name} must be at least {HAMPEL_WINDOW_MIN_PTS}, got {value}; "
+            f"below that the window's own MAD is biased by more than the k control "
+            f"can resolve (see resolve_hampel_window)."
+        )
+    if value % 2 == 0:
+        raise ValueError(
+            f"{name} must be odd, got {value}; an even window has no centre "
+            f"sample to judge and no half-width K, which is the form the implosion "
+            f"criterion this layer abstains on is stated in."
+        )
+    return value
+
+
+def resolve_hampel_window(n_points: int,
+                          max_window_pts: int = HAMPEL_WINDOW_MAX_PTS) -> int:
     """The default moving-window width, in points, for a trace of this length.
 
         window = largest odd integer <= n/8, clamped to
-                 [HAMPEL_WINDOW_MIN_PTS, HAMPEL_WINDOW_MAX_PTS]
+                 [HAMPEL_WINDOW_MIN_PTS, max_window_pts]
 
-    A single fixed window cannot serve this platform's traces: the committed
-    real ones run from 49 points (a one-minute Brookhaven scan) to 3600 (an
-    hour-long run), a 73x range, and dt varies 30x on top of that. So the
-    default is resolved from the trace's own length; the user owns the control
-    and can override it (invariant 3), and the resolved value is reported.
+    A single fixed window cannot serve this platform's traces: real ones run
+    from a few dozen points (a one-minute scan) to thousands (an hour-long run),
+    and their sample spacing varies too. So the default is resolved from the
+    trace's own length; the user owns the control and can override it
+    (invariant 3), and the resolved value is reported.
 
     THE THREE NUMBERS HAVE THREE DIFFERENT STANDINGS. Only the floor is derived,
     and this docstring is the normative home for all three:
@@ -691,27 +746,33 @@ def resolve_hampel_window(n_points: int) -> int:
       ships: the floor keeps the biased regime out of reach instead of
       correcting for it, which would be an unbenchmarked deviation from the
       canonical filter.
-    * CAP = 101 -- an EMPIRICAL house choice, not a canonical value. Pearson
-      prints no upper-window guidance at all. Measured on the committed
-      hour-long traces, the flagged fraction falls 0.39% -> 0.30% -> 0.243% at
-      windows 51 -> 101 -> 201 and is flat beyond; there is no corner. 101 was
-      chosen where the remaining gain (0.06 points) stopped paying for the
-      doubled edge cost (3.1% -> 6.2% of the trace unjudged). Owner-ruled
-      2026-08-17 as today's answer, with a carried finding open to replace it
-      with something better founded -- most likely a user-owned cap, since the
-      window is user-owned and this bound silently is not.
+    * CAP = `max_window_pts`, a default the USER OWNS: `HAMPEL_WINDOW_MAX_PTS`
+      = 101 unless the caller passes another, validated as the window is (an odd
+      integer at or above the floor), and recorded on the result it resolved
+      (`WindowedOutlierFlags.window_cap_pts`). The default is an EMPIRICAL
+      choice, not a canonical value: Pearson prints no upper-window guidance at
+      all. On real hour-long traces the flagged fraction falls slowly as the
+      window widens and shows no corner, while the edges a window of w leaves
+      unjudged grow as w - 1 points, so 101 is a judgment on a smooth trade-off,
+      which is why the user can move it (the Traces tab's window-cap control).
     * n/8 -- a stated coverage budget, not a measurement: at most an eighth of
       any trace goes unjudged at its two edges.
 
-    Evidence limits, so the next reader can weigh the cap honestly: the
-    real-trace half rests on eight traces from one solvent system on one
-    instrument, and the clean-trace half assumes Gaussian scatter.
+    Evidence limits, so the next reader can weigh the default cap honestly: the
+    real-trace evidence comes from one solvent system on one instrument, and the
+    clean-trace reasoning assumes Gaussian scatter.
+
+    Raises
+    ------
+    ValueError
+        If `max_window_pts` is not an odd integer at or above the floor.
     """
+    cap = _hampel_width('max_window_pts', max_window_pts)
     window = int(n_points) // 8
     if window % 2 == 0:                     # step DOWN to odd; a wider window
         window -= 1                         # costs edge coverage, which is the
     return max(HAMPEL_WINDOW_MIN_PTS,       # thing the budget above is spending
-               min(HAMPEL_WINDOW_MAX_PTS, window))
+               min(cap, window))
 
 
 def _flag_runs(mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -731,6 +792,7 @@ def flag_outliers_windowed(
     trace: IntensityTrace,
     k: float = OUTLIER_K_DEFAULT,
     window_pts: Optional[int] = None,
+    max_window_pts: int = HAMPEL_WINDOW_MAX_PTS,
 ) -> WindowedOutlierFlags:
     """Decompose a trace into a rolling baseline, impulse flags and abstentions.
 
@@ -768,8 +830,7 @@ def flag_outliers_windowed(
     * The window's MAD implodes. More than K of its w samples share a value, so
       S_k = 0 (Pearson's theorem, p. 3) -- a stalled, flat or heavily quantized
       stretch. `flag_outliers`' docstring records why nothing is ever patched
-      over this, and that ruling governs here too: no floor, no substitute
-      scale, ever.
+      over this, and the same rule holds here: no floor, no substitute scale.
 
     Either way the point is simply NOT JUDGED BY THIS LAYER -- the global
     envelope, the running average and the stationarity test still cover it --
@@ -788,6 +849,10 @@ def flag_outliers_windowed(
         Window width in points; must be odd and at least
         `HAMPEL_WINDOW_MIN_PTS`. None resolves it from the trace length via
         `resolve_hampel_window`, which documents what the bounds rest on.
+    max_window_pts : int
+        The cap a resolved window is clamped to (default `HAMPEL_WINDOW_MAX_PTS`,
+        an empirical default the user owns); validated as the window is, and
+        recorded on the result only when it was read.
 
     Returns
     -------
@@ -796,8 +861,8 @@ def flag_outliers_windowed(
     Raises
     ------
     ValueError
-        If k <= 0 or is not finite; if window_pts is not an odd integer at or
-        above the floor; or if a judged window's band bounds are not finite
+        If k <= 0 or is not finite; if window_pts or max_window_pts is not an odd
+        integer at or above the floor; or if a judged window's band bounds are not finite
         (k * S_k saturated). A window LONGER than the trace does not raise --
         that is total edge abstention, which is an outcome and is reported.
     """
@@ -808,26 +873,11 @@ def flag_outliers_windowed(
     t = np.asarray(trace.times_s, dtype=float)
     n = int(y.size)
 
+    cap = _hampel_width('max_window_pts', max_window_pts)
     was_resolved = window_pts is None
     if was_resolved:
-        window_pts = resolve_hampel_window(n)
-    if isinstance(window_pts, bool) or not isinstance(window_pts, (int, np.integer)):
-        raise ValueError(
-            f"window_pts must be an integer number of points, got {window_pts!r}."
-        )
-    window_pts = int(window_pts)
-    if window_pts < HAMPEL_WINDOW_MIN_PTS:
-        raise ValueError(
-            f"window_pts must be at least {HAMPEL_WINDOW_MIN_PTS}, got {window_pts}; "
-            f"below that the window's own MAD is biased by more than the k control "
-            f"can resolve (see resolve_hampel_window)."
-        )
-    if window_pts % 2 == 0:
-        raise ValueError(
-            f"window_pts must be odd, got {window_pts}; an even window has no centre "
-            f"sample to judge and no half-width K, which is the form the implosion "
-            f"criterion this layer abstains on is stated in."
-        )
+        window_pts = resolve_hampel_window(n, cap)
+    window_pts = _hampel_width('window_pts', window_pts)
 
     half = window_pts // 2
     centre = np.full(n, np.nan)
@@ -837,10 +887,10 @@ def flag_outliers_windowed(
         valid[half:n - half] = True
         # One path, always chunked. The temporary that np.median materializes is
         # n*w floats and w is user-owned, so it must be bounded -- but gating the
-        # chunking on a size predicate would be a second boundary to mis-size
-        # (rule 12) AND would leave one of two code paths unexercised by ordinary
-        # input. Chunking unconditionally makes the small case the large case
-        # running once, and the chunk size provably cannot change the answer.
+        # chunking on a size predicate would be a second boundary to mis-size AND
+        # would leave one of two code paths unexercised by ordinary input. Chunking
+        # unconditionally makes the small case the large case running once, and the
+        # chunk size provably cannot change the answer.
         view = sliding_window_view(y, window_pts)
         rows = max(1, _HAMPEL_CHUNK_BYTES // (window_pts * 8))
         for start in range(0, view.shape[0], rows):
@@ -911,7 +961,8 @@ def flag_outliers_windowed(
         window_pts=window_pts,
         window_half_width_k=half,
         window_floor_pts=HAMPEL_WINDOW_MIN_PTS,
-        window_description=f'{window_pts} points (K = {half})',
+        window_cap_pts=cap if was_resolved else None,
+        window_description=f'{window_pts} points (half-window {half})',
         window_was_resolved=was_resolved,
         mad_to_sigma=MAD_TO_SIGMA,
     )
@@ -1010,8 +1061,8 @@ def running_average(
         lo_idx = np.searchsorted(t, t - half, side='left')
         hi_idx = np.searchsorted(t, t + half, side='right')
         # Each window is a contiguous [lo, hi) slice, so its sum and sum-of-squares
-        # come from prefix sums in O(1) — O(n) overall instead of the per-point
-        # slice .mean()/.std() (which was O(n·w), quadratic on long traces). The
+        # come from prefix sums in O(1) — O(n) overall, where a per-point slice
+        # .mean()/.std() would be O(n·w), quadratic on long traces. The
         # variance is computed on data shifted by the global mean (variance is
         # translation-invariant): this keeps the one-pass sum-of-squares formula
         # numerically stable for large count rates, matching np.std(ddof=1).
@@ -1025,7 +1076,7 @@ def running_average(
         means = shift + sw / counts
         with np.errstate(invalid='ignore', divide='ignore'):
             var = (s2w - sw * sw / counts) / (counts - 1.0)
-        # ddof=1 is undefined for a single-point window (std=0 there, as before);
+        # ddof=1 is undefined for a single-point window (std=0 there);
         # clamp tiny negative variances from floating-point cancellation.
         stds = np.where(counts > 1.0, np.sqrt(np.maximum(var, 0.0)), 0.0)
         desc = f"{window_s:g} s"
@@ -1034,18 +1085,17 @@ def running_average(
             raise ValueError(
                 f"window_points must be positive, got {window_points!r}."
             )
-        # An interior window spans EXACTLY window_points samples. Using the
-        # symmetric [i-half : i+half+1] made the width 2*half+1, so an even
-        # request (e.g. 10) averaged one point too many (11). The half-open
+        # An interior window spans EXACTLY window_points samples: the half-open
         # [i-half : i-half+w] is w wide for any w (even widths are unavoidably
-        # asymmetric by one sample); clamp each end at the trace boundary.
+        # asymmetric by one sample), where the symmetric [i-half : i+half+1] would
+        # be 2*half+1 wide and average an even request (e.g. 10) over 11 points.
+        # Each end is clamped at the trace boundary.
         w = window_points
         half = w // 2
         # The unclamped windows are the rows of a sliding view, each row reduced
         # with the slice's own .mean() / .std(ddof=1), in blocks of rows; the
         # clamped edge windows, and every window when w > n, take the per-slice
-        # loop. Pinned to the per-slice values exactly by
-        # test_running_average_point_window_matches_the_per_slice_reference.
+        # loop. The blocked rows give the per-slice values exactly.
         n_interior = max(0, n - w + 1)
         if n_interior > 0:
             rows = sliding_window_view(y, w)
@@ -1081,9 +1131,34 @@ def block_variance(
 
     Partitions the trace into blocks of increasing size, computes the mean of
     each block, and estimates the standard error of the overall mean at each
-    block size as std(block_means)/sqrt(n_blocks). For uncorrelated data this
-    is flat; for positively correlated data (slow modes) it rises with block
-    size and plateaus at the true standard error.
+    block size as std(block_means, ddof=1)/sqrt(n_blocks), the points past the
+    last whole block dropped. For uncorrelated data this is flat; for positively
+    correlated data (slow modes) it rises with block size and plateaus at the
+    true standard error.
+
+    THE STANDARD-ERROR HALF is the blocking method of Flyvbjerg & Petersen
+    (1989). At every blocking the variance of the mean is bounded below by
+    <c0/(n' - 1)>, their Eq. (26), p. 463, with c0 the 1/n'-normalized variance
+    of the n' block means (their Eq. 8 at t = 0, p. 462), so its root is the
+    s/sqrt(n') computed here, s the (n'-1)-normalized SD of the block means. The
+    sequence "will increase until the fixed point is reached, where upon it
+    remains constant within fluctuations. The constant value is our estimate"
+    (p. 463); and once the blocks are independent, the estimate's own relative
+    error at n' blocks is about 1/sqrt(2(n' - 1)), their Eq. (28), p. 463, which
+    is why the largest block sizes, with few blocks, scatter most. They block by
+    successive halving (Eqs. 20-21, p. 463); this evaluates the same estimator at
+    geometrically spaced block sizes instead, a convenience that also reads the
+    sizes between the powers of two.
+
+    THE CORRELATION VERDICT is this program's, not the source's. `se_ratio` is
+    the median SE over the largest quarter of the block sizes divided by the
+    median over the smallest quarter (SE(largest) / SE(smallest) with only two or
+    three sizes; `BlockVarianceResult.se_ratio` states the exact rule), and
+    `correlations_detected` is se_ratio > `correlation_threshold`, or None when
+    there is no ratio to compare (`se_ratio` is NaN): the check did not run.
+    Medians damp the scatter of the few-block sizes, where a raw maximum would
+    drift upward by chance on uncorrelated data. No source prescribes this ratio
+    or the default threshold of 1.5.
 
     THE ALLAN DEVIATION RIDES THE SAME PARTITION. Barnes et al. (1971) define
     the two-sample (Allan) variance as the mean squared difference of ADJACENT
@@ -1118,18 +1193,21 @@ def block_variance(
     ----------
     trace : IntensityTrace
     n_block_sizes : int
-        Number of distinct block sizes to evaluate (log-spaced).
+        Number of log-spaced block sizes requested (default 20). Rounding to
+        integers merges some, and a size that leaves fewer than two blocks is
+        skipped, so fewer may be returned.
     min_block_size : int
         Smallest block size (default 1).
     max_block_size : int, optional
-        Largest block size. Default is N // 4 so the largest block size still
-        yields at least 4 blocks for a stable estimate.
+        Largest block size. Default is N // 4 (at least 2) so the largest block
+        size still yields at least 4 blocks for a stable estimate; any value is
+        capped at N // 2.
     correlation_threshold : float
-        If SE(largest)/SE(smallest) exceeds this, correlations_detected is True.
-        This is a general heuristic, not a system-specific threshold; the full
-        curve is returned so you can judge for yourself. Defaults to
-        BLOCKVAR_THRESHOLD_DEFAULT, which the controller seeds from rather than
-        restating.
+        If `se_ratio` (above) exceeds this, correlations_detected is True; it is
+        None, not False, when `se_ratio` is NaN. A general heuristic, not a
+        system-specific threshold, and this program's choice; the full curve is
+        returned so you can judge for yourself. Defaults to
+        BLOCKVAR_THRESHOLD_DEFAULT, the value's one home.
 
     Returns
     -------
@@ -1209,7 +1287,7 @@ def block_variance(
     # positives on genuinely uncorrelated data, because the max over many noisy
     # points drifts upward by chance.
     n_se = standard_errors.size
-    if n_se >= 4 and standard_errors[0] > 0:
+    if n_se >= 4:
         q = max(1, n_se // 4)
         se_small = float(np.median(standard_errors[:q]))
         se_large = float(np.median(standard_errors[-q:]))
@@ -1227,7 +1305,7 @@ def block_variance(
         se_ratio=se_ratio,
         correlation_threshold=correlation_threshold,
         correlations_detected=bool(se_ratio > correlation_threshold)
-        if not math.isnan(se_ratio) else False,
+        if not math.isnan(se_ratio) else None,
         tau_s=tau_s,
         allan_deviation=allan_deviation,
         allan_n_pairs=allan_n_pairs,
@@ -1260,6 +1338,47 @@ def _sturges_bins(values: np.ndarray) -> int:
     return max(1, int(math.ceil(math.log2(values.size) + 1)))
 
 
+def _group_tail_classes(observed, expected) -> Tuple[np.ndarray, np.ndarray]:
+    """Cochran's tail grouping: the classes, pooled inward from each tail until the
+    expectation there is at least `_CHI2_MIN_TAIL_EXPECTATION`.
+
+    Cochran (1954) §2.1(a), printed p. 420. Working from each tail one class at a
+    time, a tail class whose expectation is below 1 is pooled into its neighbour,
+    observed count with expectation, while more than one class remains; no class is
+    ever dropped, so the totals are unchanged. Returns the grouped (observed,
+    expected) as float arrays.
+    """
+    obs = deque(float(v) for v in observed)
+    exp = deque(float(v) for v in expected)
+    while len(exp) > 1 and exp[0] < _CHI2_MIN_TAIL_EXPECTATION:
+        e, o = exp.popleft(), obs.popleft()
+        exp[0] += e
+        obs[0] += o
+    while len(exp) > 1 and exp[-1] < _CHI2_MIN_TAIL_EXPECTATION:
+        e, o = exp.pop(), obs.pop()
+        exp[-1] += e
+        obs[-1] += o
+    return np.array(obs, dtype=float), np.array(exp, dtype=float)
+
+
+def _reduced_chi2(observed, expected, n_c: int) -> Optional[float]:
+    """X^2 / nu over Cochran's grouped classes, or None where there is no answer.
+
+    X^2 = sum (f - m)^2 / m over the classes left by `_group_tail_classes`
+    (Bevington & Robinson (2003) Eq. 4.33, printed p. 67), and nu = classes - n_c,
+    n_c counting the quantities computed from the data to form the expectations,
+    the normalization among them (Eq. 4.34, printed pp. 67-68). None when nu <= 0,
+    or when a class past the tails keeps an expectation that is not a positive finite
+    number, which breaks the premise that only the tails are small.
+    """
+    obs, exp = _group_tail_classes(observed, expected)
+    nu = exp.size - n_c
+    if nu <= 0 or not np.all(np.isfinite(exp) & (exp > 0.0)):
+        return None
+    d = obs - exp
+    return float(np.sum(d * d / exp) / nu)
+
+
 def fit_count_rate_histogram(
     trace: IntensityTrace,
     distribution: str = 'both',
@@ -1274,6 +1393,27 @@ def fit_count_rate_histogram(
     parameter lambda is the mean count, and the model is mapped back onto the
     rate axis for overlay. The Fano factor (variance/mean in count space) is
     reported as the primary shot-noise diagnostic.
+
+    Each arm's reduced chi-square is `_reduced_chi2` over the histogram's classes:
+    the tails grouped to an expectation of at least 1 (Cochran (1954) §2.1(a),
+    printed p. 420), X^2 = sum (f - m)^2 / m and nu = classes - n_c (Bevington &
+    Robinson (2003) Eqs. 4.33-4.34, printed pp. 67-68), None when nu <= 0.
+    * Poisson, canonical: the classes partition the integer counts with open end
+      classes, and n_c = 2 (N and lambda). Both sides are counted in those classes, the
+      observed from each sample's count rounded to a whole count; a rate bin that holds
+      no whole count is no class and is left out.
+    * Gaussian, a flagged simplification: its expectations are the fitted curve's
+      heights at the bin centres, not class probabilities, and n_c = 3 (amplitude,
+      centre, width). The canonical form is N * [Phi(b_{j+1}) - Phi(b_j)] from the
+      fitted centre and width with open end classes, not built here.
+
+    Cochran's §3.1 (printed p. 421) finds a variance test frequently more sensitive
+    than the Poisson goodness-of-fit test; the Fano factor is that comparison, so
+    the chi-square is the secondary reading.
+
+    Inputs not prescribed by the source: the bin edges (Freedman-Diaconis, else
+    Sturges), and grouping inward from each tail one class at a time, which is how
+    "group so that the minimum expectation at each tail is at least 1" is read.
 
     Parameters
     ----------
@@ -1370,21 +1510,6 @@ def fit_count_rate_histogram(
         shot_noise_cv=shot_noise_cv,
     )
 
-    # Helper: reduced chi-squared using bins with enough counts
-    def _reduced_chi2(observed, expected, n_params):
-        # chi-squared validity needs >=5 counts per bin; the Pearson chi-squared
-        # also divides by the expected count, so bins with expected == 0 (e.g. a
-        # Gaussian tail far from the data) must be excluded or they raise a
-        # divide-by-zero RuntimeWarning and inject inf into the sum.
-        mask = (observed >= 5) & (expected > 0)
-        if mask.sum() <= n_params:
-            return None
-        obs = observed[mask].astype(float)
-        exp = expected[mask].astype(float)
-        chi2 = np.sum((obs - exp) ** 2 / exp)
-        dof = mask.sum() - n_params
-        return float(chi2 / dof) if dof > 0 else None
-
     # --- Gaussian fit ---
     if distribution in ('gaussian', 'both'):
         def gaussian(x, amp, mu, sigma):
@@ -1401,6 +1526,7 @@ def fit_count_rate_histogram(
                 'sigma_cps': float(abs(popt[2])),
             }
             result.gaussian_curve = fit_curve
+            # n_c = 3: the amplitude, centre and width, all fitted to the counts.
             result.gaussian_chi2_reduced = _reduced_chi2(counts, fit_curve, 3)
         except (RuntimeError, ValueError, TypeError):
             # TypeError: curve_fit refuses outright (not a convergence failure)
@@ -1413,28 +1539,32 @@ def fit_count_rate_histogram(
         lam = mean_counts
         result.poisson_lambda_counts = lam
         # Counts are integer-valued (a rate is count / integration_time), so each
-        # rate bin maps to a contiguous range of integer counts [c_lo, c_hi]. The
-        # probability mass in a bin is the Poisson PMF summed over that integer
-        # range; the overlay is that mass scaled to expected counts-per-bin
-        # (N_total * P(bin)). Bins narrower than one count get zero mass (c_hi < c_lo).
+        # rate bin is a class of integer counts, half-open as np.histogram's bins are:
+        # k_j = ceil(e_j * T) at the interior edges, class j = [k_j, k_{j+1} - 1].
+        # The first class runs from 0 and the last to infinity, so the classes
+        # partition the support and N * P sums to N, as Cochran's Table 1 does with
+        # its open "4 or more" class (printed p. 419). A class narrower than one
+        # count holds no integer and gets zero mass. The edges stay float through the
+        # ceil, so no cast can overflow on an absurd edge.
         try:
             total = counts.sum()
-            # Each rate bin maps to an inclusive integer-count range [c_lo, c_hi]; the
-            # Poisson mass over it is cdf(c_hi) - cdf(c_lo - 1). Vectorized over all
-            # bins — one pair of cdf() calls instead of a per-bin arange + pmf sum,
-            # which looped over every integer count in the bin (a big win for bright
-            # samples spanning 10^5-10^6 counts). Bins narrower than one count
-            # (c_hi < c_lo) get zero mass; np.where evaluates both cdf branches, but
-            # cdf of a below-range (or negative) count is 0, so that is harmless.
-            c_lo = np.ceil(bin_edges[:-1] * integration_time_s).astype(np.int64)
-            c_hi = np.floor(bin_edges[1:] * integration_time_s).astype(np.int64)
-            prob = np.where(
-                c_hi >= c_lo,
-                stats.poisson.cdf(c_hi, lam) - stats.poisson.cdf(c_lo - 1, lam),
-                0.0)
+            k = np.ceil(bin_edges[1:-1] * integration_time_s)
+            cdf = stats.poisson.cdf(k - 1.0, lam)          # P(K < k_j) at each edge
+            prob = np.diff(np.concatenate(([0.0], cdf, [1.0])))
             poisson_curve = total * prob
             result.poisson_curve = poisson_curve
-            result.poisson_chi2_reduced = _reduced_chi2(counts, poisson_curve, 1)
+            # The observed side is counted in the same integer classes: each sample's count
+            # rounded to a whole count c, in class j when k_j <= c < k_{j+1}. Counted by rate
+            # instead, a count on an edge lands in a neighbouring class once T carries rounding.
+            observed = np.bincount(
+                np.searchsorted(k, np.rint(counts_per_sample), side='right'),
+                minlength=counts.size)
+            # A bin narrower than one count holds no integer, so it is no class of the
+            # support (nothing expected, nothing observed) and is left out.
+            holds = np.diff(np.concatenate(([-np.inf], k, [np.inf]))) > 0
+            # n_c = 2: the total N and lambda, the mean count, both from the data.
+            result.poisson_chi2_reduced = _reduced_chi2(observed[holds],
+                                                        poisson_curve[holds], 2)
         except (ValueError, FloatingPointError):
             result.poisson_curve = None
 
@@ -1447,11 +1577,14 @@ def test_stationarity_adf(
 ) -> StationarityResult:
     """Augmented Dickey-Fuller test for stationarity of a trace.
 
-    The null hypothesis of the ADF test is that the series has a unit root
-    (i.e. is non-stationary). A p-value below `significance` lets you reject
-    that null and conclude the trace is stationary. A non-stationary trace
-    indicates drift or slow-mode behavior that violates the assumptions of
-    standard DLS analysis.
+    Runs statsmodels' `adfuller` on the count rates with `autolag='AIC'` and
+    statsmodels' default regression, 'c' (a constant, no trend): the number of
+    lagged differences is the one that minimizes AIC, searched up to statsmodels'
+    default maximum lag. The test's null hypothesis is a unit root (a
+    non-stationary series). `is_stationary` is True when the p-value is below
+    `significance`, the null rejected. A p-value at or above it leaves the null
+    standing: the trace is NOT SHOWN stationary, which is not evidence that it
+    has a unit root. Offered as a check on drift in the count rate.
 
     Parameters
     ----------
@@ -1510,19 +1643,19 @@ def preload_stationarity_backend() -> bool:
     optional — but in the GUI that first import would otherwise run on the
     background worker thread the diagnostic is dispatched to, and a first-time
     statsmodels/scipy.signal import cascade on a non-main thread while PySide6's
-    shiboken import hook is live can corrupt the heap (0xc0000374 — reproduced
-    and bisected in the test harness). The GUI calls this once on
-    the main thread at startup; the worker's later import is then a plain
-    ``sys.modules`` lookup and no import machinery runs off the main thread.
+    shiboken import hook is live can corrupt the heap (a 0xc0000374 crash). The
+    GUI calls this once on the main thread at startup; the worker's later import
+    is then a plain ``sys.modules`` lookup and no import machinery runs off the
+    main thread.
 
     Returns True if the backend imported, False otherwise. Never raises — and
     deliberately catches MORE than ImportError: a broken or ABI-mismatched
     statsmodels/scipy install can raise ValueError/RuntimeError from its
     compiled-extension checks, and this preload runs at GUI startup where an
-    escape would abort the whole app. The worker path it replaces contained
-    any failure (gui/worker.py catches broadly), so a degraded-but-running
-    diagnostic must remain the worst case here too; ``test_stationarity_adf``
-    keeps the informative per-use error.
+    escape would abort the whole app. The worker path would contain any failure
+    (gui/worker.py catches broadly), so a degraded-but-running diagnostic must
+    remain the worst case here too; ``test_stationarity_adf`` keeps the
+    informative per-use error.
     """
     try:
         import statsmodels.tsa.stattools  # noqa: F401
@@ -1546,8 +1679,7 @@ def resolve_running_average_window(n_points: int) -> int:
     within-window standard deviation to mean anything. `running_average` itself
     still demands an explicit width -- resolving a default is the CALLER's
     decision, and this is simply the one place that decision is written down, so
-    the Traces tab's overlay and its export cannot drift apart about what "auto"
-    means.
+    every caller that offers an "auto" width resolves the same one.
     """
     return max(3, int(n_points) // 20)
 
@@ -1571,10 +1703,16 @@ def resolve_psd_segment(n_points: int) -> int:
 
     * n/8 -- the same coverage budget the moving-window Hampel default spends
       (`resolve_hampel_window`), chosen for consistency rather than measured
-      here. At 50% overlap it yields K = 2n/L - 1 = 15 segments, so E.D.F. is
-      about 25 (`welch_edf`) and the relative scatter of the estimate is about
-      sqrt(2/25) ~ 28%. That is enough averaging to read a spectrum by eye while
-      still resolving 1/8 of the record.
+      here. At 50% overlap the record holds K = 2n/L - 1 segments (Welch's own
+      expression for D = L/2, p. 72), rounded down to whole segments; with L the
+      largest power of two <= n/8 and neither clamp binding, K runs from 15 (when
+      n/8 is itself a power of two) to 30. With the default Hann window
+      `welch_edf` then gives E.D.F. = 36K^2/(19K - 1), from 28.5 at K = 15 to
+      about 57 at K = 30, so the relative scatter of the estimate,
+      sqrt(2/E.D.F.), is about 26% down to 19%. That is enough averaging to read
+      a spectrum by eye while still resolving a segment of up to 1/8 of the
+      record. Where the floor binds (n < 128) fewer segments are averaged, and
+      where the cap binds (n >= 65536) more.
     * POWER OF TWO -- an FFT-efficiency convention, and it makes the resolution
       ladder predictable as a user steps the control. Nothing statistical rests
       on it; Welch's estimator and its E.D.F. are indifferent to the value.
@@ -1586,6 +1724,10 @@ def resolve_psd_segment(n_points: int) -> int:
 
     The floor is also why very short traces are refused outright rather than
     served a one-segment "average" (see `welch_psd`).
+
+    Inputs not prescribed by the source: the whole rule -- the n/8 target, the
+    power of two, the floor of 16 and the cap of 4096 points; Welch prints no
+    segment length.
     """
     n = int(n_points)
     target = max(1, n // 8)
@@ -1642,11 +1784,10 @@ def welch_edf(window: np.ndarray, hop: int, n_segments: int) -> float:
     Computing rho(j) from the ACTUAL window array and hop, rather than quoting
     one of Welch's worked numbers, is what lets this ship a conventional Hann
     window at 50% overlap without extrapolating a figure he printed for a
-    different window. His three printed cases fall out of the same formula and
-    are pinned as tests:
+    different window. His three printed cases fall out of the same formula:
 
     * D >= L (no overlap): rho(j) = 0 for all j, so E.D.F. = 2K exactly (p. 72).
-    * D = L/2 with W1: rho(1) ~ 1/9, giving E.D.F. ~ 18K/11 ~ 2.8 N df (p. 72).
+    * D = L/2 with W1: rho(1) ~ 1/9, giving E.D.F. ~ 18K/11 ~ 2.8 N Δf (p. 72).
     * D = L/2 with W2: rho(1) = 1/16 (p. 72).
 
     Mind the difference in standing between those last two, established here by
@@ -1656,14 +1797,18 @@ def welch_edf(window: np.ndarray, hop: int, n_segments: int) -> float:
     (11/30)^2 / (16/15)^2 = 121/1024 = 0.1182, and Welch's "~1/9" (0.1111) is his
     own rounding of it, low by 6%. He writes it as an approximation and uses it
     to get the round factor 1 + 2/9 = 11/9, so nothing on his page is wrong; but
-    a test that pinned W1 to 1/9 tightly would be pinning the rounding, not the
+    a check that held W1 to 1/9 tightly would be checking the rounding, not the
     window. The exact values are what this function returns.
 
-    An independent check the sources do not supply: for a Hann window at 50%
-    overlap this formula gives rho(1) = 1/36 exactly, hence E.D.F. = 36K/19, the
-    standard textbook result for Welch-Hann. That the general formula reproduces
-    a known value for a window Welch never analysed is the evidence that the
-    generalization is sound and not a re-derivation of his special cases.
+    An independent check the sources do not supply: for the periodic Hann window
+    at 50% overlap the overlap sum has a closed form -- the window times its
+    half-segment shift is sin^2/4 over half the segment, L/16 in sum, against
+    sum W^2 = 3L/8 -- so rho(1) = 1/36 exactly and rho(j) = 0 for j >= 2. The
+    formula then gives E.D.F. = 36K^2/(19K - 1), which tends to 36K/19 at large K
+    (the finite-K term is the same one Welch keeps for W1 as -2/(9K), p. 72), and
+    this function returns exactly that. That the general formula reproduces a
+    value derived independently for a window Welch never analysed is the evidence
+    that the generalization is sound and not a re-derivation of his special cases.
 
     Reported for the interior frequencies. Welch notes (p. 72) that the variance
     doubles and the E.D.F. halves at f = 0 and at the Nyquist frequency; callers
@@ -1795,7 +1940,8 @@ def welch_psd(
     The count rates are not checked for finiteness here: `IntensityTrace` already
     refuses non-finite values at construction, so a second check would be
     unreachable code claiming to guard something it can never see. That guarantee
-    is pinned by a test on the data model rather than restated here.
+    belongs to the data model (`core.data_models.IntensityTrace`) and is not
+    restated here.
     """
     y = np.asarray(trace.count_rates_cps, dtype=float)
     n = y.size
@@ -1891,7 +2037,7 @@ def periodogram_false_alarm(
     trace: IntensityTrace,
     *,
     false_alarm_probability: float = FALSE_ALARM_PROBABILITY_DEFAULT,
-    correlations_detected: bool = False,
+    correlations_detected: Optional[bool] = False,
 ) -> PeriodogramResult:
     """Classical periodogram of a trace, with Scargle's peak false-alarm test.
 
@@ -1965,10 +2111,12 @@ def periodogram_false_alarm(
         The false-alarm probability the reported `significance_level` is drawn
         for, in (0, 1). Default 1%, a reporting convention -- Scargle prints the
         formula and no preferred level.
-    correlations_detected : bool
+    correlations_detected : bool, optional
         The blocking analysis's verdict for this trace, passed in so this
         function stays pure and single-purpose. Recorded as
         `null_assumption_violated`, and when True as the `null_not_white` note.
+        None, the verdict of a blocking analysis whose check did not run, is
+        read as False: the null is left unmarked, since nothing showed it broken.
 
     Returns
     -------
@@ -1986,7 +2134,8 @@ def periodogram_false_alarm(
     The count rates are not checked for finiteness here: `IntensityTrace` already
     refuses non-finite values at construction, so a second check would be
     unreachable code claiming to guard something it can never see. That guarantee
-    is pinned by a test on the data model rather than restated here.
+    belongs to the data model (`core.data_models.IntensityTrace`) and is not
+    restated here.
     """
     y = np.asarray(trace.count_rates_cps, dtype=float)
     n0 = y.size

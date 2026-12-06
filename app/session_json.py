@@ -30,7 +30,7 @@ def _json_sanitize(obj):
     Why a sentinel and not ``None``: ``None`` in a result field
     means "never computed", a NaN means "computed, no finite answer" -- ``run_zimm``
     stores a NaN Rg from a non-positive angular slope beside a live ``rg_source`` and
-    label. Writing both as ``null`` made the same regroup gesture store a different Rg
+    label. Writing both as ``null`` made the same merge of samples store a different Rg
     before and after a save/reload, because the merge branches on presence. A stored
     value must come back as what it was. Sessions written before the sentinel hold
     ``null`` there and load as ``None`` (readers treat the two alike -- the merge now

@@ -9,7 +9,7 @@ from matplotlib.lines import Line2D
 from gui.dls.fits import _METHOD_LINESTYLE, _fit_label, _neutral_ink
 
 
-# THE LEGEND IS SPLIT BY DESTINATION (ui_style_guide R10.6). The SCREEN gets a
+# THE LEGEND IS SPLIT BY DESTINATION. The SCREEN gets a
 # compact key -- one entry per METHOD drawn plus the window/baseline markers, constant
 # in the selection size -- and the SAVED file gets that plus one entry per MEASUREMENT,
 # grouped under its sample, in a figure grown to hold it. `_draw_key` and
@@ -26,11 +26,12 @@ _EXPORT_FONT_PT = 7.0
 _LEGEND_LABELSPACING = 0.3
 
 
-# The on-screen key shortens two marker labels. `tau window (fit range)` and
-# `baseline region` render 229 px wide together in the 160 px corner cell the key
-# lives in (measured); at these they measure 93 px and fit with room. The full
-# wording goes to the export legend, which has the width.
-_KEY_SHORT_LABELS = {'τ window (fit range)': 'τ window',
+# The on-screen key shortens two marker labels. A key of the two marker entries
+# measures 151 px wide with `delay window (fit range)` and `baseline region` and
+# 99 px at these, in a corner cell 193 px wide at a 1280x760 window, which the
+# method entries share (measured). The full wording goes to the export legend,
+# which has the width.
+_KEY_SHORT_LABELS = {'delay window (fit range)': 'delay window',
                      'baseline region': 'baseline'}
 
 

@@ -2,7 +2,7 @@ Date/Time,1/1/2026 12:00:00 PM
 Sample ID,PEG 1M in Water
 Operator ID,Synthetic
 Sample Liquid,water
-Refractive Index of Sample Liquid,1.33
+Refractive Index of Sample Liquid,1.334808725376959
 Wavelength (nm),532
 'A' Dark Count Rate,0
 Number of Angles Measured,12
@@ -30,15 +30,15 @@ Liquid Intensity - Angle 9,6620.3
 Liquid Intensity - Angle 10,7324.6
 Liquid Intensity - Angle 11,8485.3
 Liquid Intensity - Angle 12,10460.7
-Sample Intensity - Angle 1,934012.6
-Sample Intensity - Angle 2,723629.4
-Sample Intensity - Angle 3,597864.9
-Sample Intensity - Angle 4,508247.2
-Sample Intensity - Angle 5,449253.4
-Sample Intensity - Angle 6,410377.7
-Sample Intensity - Angle 7,392077.8
-Sample Intensity - Angle 8,384592.0
-Sample Intensity - Angle 9,387101.0
-Sample Intensity - Angle 10,413927.7
-Sample Intensity - Angle 11,464604.6
-Sample Intensity - Angle 12,558414.3
+Sample Intensity - Angle 1,937911.1
+Sample Intensity - Angle 2,726435.4
+Sample Intensity - Angle 3,599991.6
+Sample Intensity - Angle 4,509889.9
+Sample Intensity - Angle 5,450564.0
+Sample Intensity - Angle 6,411453.9
+Sample Intensity - Angle 7,393001.1
+Sample Intensity - Angle 8,385406.3
+Sample Intensity - Angle 9,387841.2
+Sample Intensity - Angle 10,414647.3
+Sample Intensity - Angle 11,465346.3
+Sample Intensity - Angle 12,559243.1

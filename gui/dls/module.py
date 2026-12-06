@@ -4,7 +4,7 @@ The DLS tab (`DLSModule`): the inner sub-tabs and the protocols the tab calls th
 from __future__ import annotations
 
 import html
-from typing import Dict, List, Optional, Protocol, Tuple
+from typing import AbstractSet, Dict, List, Optional, Protocol, Tuple
 
 from PySide6 import QtCore, QtWidgets
 
@@ -45,9 +45,10 @@ class _ReshownSubTab(_DLSSubTab, Protocol):
 
 
 class _ReseededSubTab(_DLSSubTab, Protocol):
-    """A sub-tab with per-run fields `DLSModule.reseed_from_settings` reseeds."""
+    """A sub-tab with per-run fields `DLSModule.reseed_from_settings` reseeds: those
+    whose Settings field is in `moved`, or every one when `moved` is None."""
 
-    def reseed_from_settings(self) -> None: ...
+    def reseed_from_settings(self, moved: Optional[AbstractSet[str]] = None) -> None: ...
 
 
 class DLSModule(QtWidgets.QWidget):
@@ -146,8 +147,10 @@ class DLSModule(QtWidgets.QWidget):
     def distribution_fit_values(self) -> Dict:
         """The Distribution sub-tab's current fit-field values, for the Mode Map's
         one-time copy -- read through the module that owns both, like
-        `distribution_fits`."""
-        return self.distribution_tab.fit_fields.values()
+        `distribution_fits`: the shared group's, under their `SettingsState` names, and
+        the tab's own amplitude floor as `amplitude_floor`, an intensity fraction."""
+        return {**self.distribution_tab.fit_fields.values(),
+                'amplitude_floor': self.distribution_tab.amplitude_floor.floor()}
 
     def average_prompt_sources(self) -> 'AverageSources':
         """What the "Average derived results…" prompt can copy or read, handed to it by
@@ -162,7 +165,9 @@ class DLSModule(QtWidgets.QWidget):
             problem = fields.alpha_problem() if method == 'contin' else ''
             if problem:
                 raise ValueError(problem)
-            return fields.fit_kwargs(method)
+            # The kwargs a Run of the tab hands the engine for `method`, the amplitude
+            # floor among them, so every replicate fit records the tab's floor.
+            return self.distribution_tab._grid_kwargs(method)
 
         return AverageSources(
             region=self.region,
@@ -182,13 +187,14 @@ class DLSModule(QtWidgets.QWidget):
             return w.selected_item_ids()
         return []
 
-    def reseed_from_settings(self) -> None:
+    def reseed_from_settings(self, moved: Optional[AbstractSet[str]] = None) -> None:
         """After a Settings apply: first, when a skip, cumulant or order clear ran since
         the last re-show (`Controller.dls_clear_generation`), re-show each sub-tab that
         draws its fits from the controller, at its own focus, since the clear may have
         taken what it shows (the controller's clear takes each run's superseded copy and
         failure line with it, so setting the value back cannot redraw it as current); then
-        reseed the per-run fields. An apply that ran no such clear leaves the sub-tabs as
+        reseed the per-run fields whose Settings field the apply moved (`moved`, every one
+        when None). An apply that ran no such clear leaves the sub-tabs as
         they are. The DDLS tab's fit is kept by design
         (`Controller._cumulant_dependent_cache_keys`), and the Mode Map's map is read
         live."""
@@ -207,7 +213,7 @@ class DLSModule(QtWidgets.QWidget):
             self.correlogram_tab, self.distribution_tab, self.mode_map_tab)
         for tab in reseeded:
             tab.flush_view()
-            tab.reseed_from_settings()
+            tab.reseed_from_settings(moved)
 
     def focus_mode_map(self) -> None:
         """Bring the Mode Map sub-tab to the front (cross-tab navigation from
@@ -223,8 +229,8 @@ class DLSModule(QtWidgets.QWidget):
     def set_measurement(self, item_id: Optional[str]) -> None:
         self.item_id = item_id
         if item_id is None:
-            self.header.setText('Pick a measurement in the Workspace list; '
-                                'tick measurements in the sub-tabs to analyze.')
+            self.header.setText('Pick a run in the Workspace list; '
+                                'tick runs in the sub-tabs to analyze.')
             self.header.setToolTip('')        # the card goes with the measurement
             runnable = False
         else:
@@ -234,14 +240,14 @@ class DLSModule(QtWidgets.QWidget):
             # (the id included, so a bug report still has it).
             lm = self.controller.workspace.measurements[item_id]
             name = measurement_display_name(lm)
-            self.header.setToolTip(measurement_hover_card(lm))
+            self.header.setToolTip(measurement_hover_card(lm, run_name=self.controller.current_run_name))
             if runnable:
                 self.header.setText(
-                    f'DLS measurement: <b>{html.escape(name)}</b>')
+                    f'DLS run: <b>{html.escape(name)}</b>')
             else:
                 self.header.setText(
                     f'<b>{html.escape(name)}</b> is a {kind.upper()} '
-                    'measurement — '
+                    'run — '
                     'open it in the SLS tab.')
         # The current sub-tab, and each that has not opted in, repaints now; a hidden
         # one that has keeps the focus and owes the repaint until it is shown

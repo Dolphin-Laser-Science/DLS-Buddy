@@ -7,40 +7,60 @@ from __future__ import annotations
 import math
 from typing import Dict, Optional, Tuple
 
-import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from plotting.plots import (plot_gamma_q2, plot_concentration_extrapolation,
                             display_factor as _disp_factor, display_unit as _disp_unit)
-from app.controller import FIT_ELIGIBLE_QUALITIES
+from app.cross_sample import FIT_ELIGIBLE_QUALITIES
 from core.data_models import IDENTITY_FORM_BY_FIELD
-from core.notes import render
+from core.notes import Note, render
 from core.naming import sample_display_name
+from core.workspace import RESULT_QUANTITY_TITLES, pooled_rh_key
 from gui.plot_controls import (make_split_panels, make_vertical_plot_stack, pin_under_column,
                                set_plot_export_name)
 from gui.export_helper import export_to_csv, sample_suggested_name
-from gui.field_labels import humanize_field_names, missing_input_lines
+from gui.field_labels import has_honest_se, humanize_field_names, missing_input_lines
 from gui.help import section_header
-from gui.notes_block import NotesBlock
+from gui.notes_block import NotesBlock, with_absent_pm
 from gui.plot_overlays import (draw_excluded_markers, reissue_legend_preserving_title,
                                show_plot_placeholder)
 from gui.theme import ThemedLabel, color as theme_color
-from gui.widgets import GroupTickBar, make_plot_pane, RichTextHeaderView
+from gui.widgets import (FEW_POINTS_PM_HINT, SELECTION_CHANGED_HINT, GroupTickBar,
+                         confirm_replacing_picks, make_plot_pane, mark_stale, put_line_first,
+                         RichTextHeaderView)
 from gui.worker import BACKGROUND_RUN_TOOLTIP, BUSY_NOTICE, RunSlot
-from core.formatting import format_fixed_sig, format_pm
+from core.formatting import format_fixed_sig, format_pm_display
 
 from gui.dls.region import RegionCheckBox
-from gui.dls.common import (_STALE_HINT, _STALE_UNRUNNABLE, _FOCUSED, _RESULTS_TITLE,
+from gui.dls.rate_line import (INTERCEPT_RELATIVE_LABEL, RateLineChoice, intercept_label,
+                               tip_intercept_row)
+from gui.dls.common import (_STALE_UNRUNNABLE, _FOCUSED, _RESULTS_TITLE,
                             _ALL_WEIGHTINGS, _title_weightings, _GROUP_FIELD_CONC,
                             _GROUP_FIELD_ANGLE, _needs_lines)
 from gui.dls.tables import _vtable, _label_row
 from gui.dls.bases import _SampleRunTab
 
 
+# The D vs c Results row of kD, one label for the row spec and its attributes.
+_KD_LABEL = 'k<sub>D</sub> (mL/g)'
+# kD = slope / D0, a ratio of two fitted coefficients on a short, high-leverage ladder, where
+# the HC3 ± reads wide by the leverage of so few points (the figures are
+# `extrapolate_diffusion_vs_concentration`'s docstring's).
+_KD_FEW_POINTS_TIP = ('kD is the fitted slope divided by D₀. See the '
+                      f'Theory Guide §3.5.2. {FEW_POINTS_PM_HINT}')
+
+
 # "Same value?" for a group tick goes through THE shared field->form registry
 # (core/data_models.IDENTITY_FORM_BY_FIELD), so the GUI's matching can never
 # disagree with the distinctness gates for the same physical quantity.
 _IDENTITY_FORMS = IDENTITY_FORM_BY_FIELD
+
+#: Each Run's name in the tab's lines.
+_RUN_NAME = {'gamma_q2': 'Γ vs q²', 'conc_extrap': 'D vs c'}
+
+#: The values a line through depolarized rates reads from those rates, D and the sizes
+#: and kD from it, whose rows carry the `vh_family` qualifier, as a VH mode family's do.
+_RATE_READ_ATTRS = frozenset({'d_m2_s', 'rh_nm', 'd0_m2_s', 'rh0_nm', 'kd_mL_per_g'})
 
 
 class _SampleAnalysisTab(_SampleRunTab):
@@ -58,12 +78,17 @@ class _SampleAnalysisTab(_SampleRunTab):
         # through the display. The fit itself, with the signature it ran under, lives in
         # the controller under (kind, sid, fraction) (`_shown_run`).
         self._points: Dict[str, list] = {}       # sample_id -> dls_sample_rows metadata
+        # (sample, fraction) -> the switch position the user set there (`_line_for`); never
+        # saved, since the stored Run keeps the line it was run in.
+        self._rate_line: Dict[tuple, str] = {}
         self._suppress_table = False             # re-entrancy guard for checkbox edits
         self._last_ckey: Optional[tuple] = None  # (sample, fraction) shown: the epoch's key
         # The Run's epoch (bumped on a view or tick-set change) and its deferred
-        # (sid, fraction), retried while the fit can still run on that target.
+        # (sid, fraction), retried while the fit can still run on that target, with the
+        # line its press read (`_recompute`).
         self._run_slot = RunSlot(available=self._deferred_run_available,
-                                 rerun=lambda target: self._recompute(*target),
+                                 rerun=lambda target, **asked: self._recompute(*target,
+                                                                               **asked),
                                  before_delivery=self.flush_view)
         self._placeholder = None                 # empty-state Text artist (no fit shown)
         self._build_ui()
@@ -76,6 +101,12 @@ class _SampleAnalysisTab(_SampleRunTab):
         # and Run, then results; Export and the status pinned under the column) ----
         controls = QtWidgets.QWidget()
         cl = QtWidgets.QVBoxLayout(controls); cl.setContentsMargins(0, 0, 0, 0)
+        # The line D is read from, on Γ vs q² alone: the D vs c line fits its intercept.
+        self.rate_line_box: Optional[RateLineChoice] = None
+        if self.kind == 'gamma_q2':
+            self.rate_line_box = RateLineChoice()
+            self.rate_line_box.changed.connect(self._on_rate_line_changed)
+            cl.addWidget(self.rate_line_box)
         self.region_box = RegionCheckBox(self._region)
         self.region_box.toggled.connect(self._on_region_toggled)
         cl.addWidget(self.region_box)
@@ -96,25 +127,22 @@ class _SampleAnalysisTab(_SampleRunTab):
         # the D-c fit varies CONCENTRATION at a fixed angle → group by angle.
         # The group-by field is set with the GroupTickBar below.
         tl.addWidget(section_header(
-            'Measurements (tick to include in the fit)',
-            'Tick the measurements to fit, then press Run.',
+            'Runs (tick to include in the fit)',
+            'Tick what to fit, then press <b>Run</b>.',
             bullets=[
                 # A conditional ELEMENT, never a conditional `bullets=` argument:
                 # `extract_help.py::_bullets` matches on `ast.List`, so wrapping the list
                 # in a concatenation makes it an `ast.BinOp` and the extractor silently
                 # returns NOTHING, which drops every bullet from the generated companion
                 # help doc while its sync test stays green.
-                ('Fits Γ = D q² over the angles.' if self.kind == 'gamma_q2' else
-                 'Extrapolates D to c → 0.'),
+                ('Fits Γ vs q² on the chosen <b>Line</b>.' if self.kind == 'gamma_q2'
+                 else 'Extrapolates D to c → 0.'),
                 'Each Γ is a fresh cumulant fit on the Settings values.',
-                '<b>Run</b> needs ≥ 2 distinct angles or concentrations, one polarization '
-                'only; the line under the column says what is missing.',
-                'Grayed rows can\'t be ticked; hover a row for why.',
-                'A replicate average beside its own sources starts unticked: it is not '
-                'independent of them.',
-                'A point with no usable decay rate is dropped, marked by a dotted line.',
+                '<b>Run</b> needs ≥ 2 distinct angles (Γ vs q²) or concentrations '
+                '(D vs c), one polarization only.',
+                'Hover a grayed row to see why.',
                 '<b>Click</b> a ⚠ line or lettered value for what to do.',
-                'More: User-Manual §8.4, §8.6.']))
+                'More: Manual §8.4, §8.6.']))
         # Empty/ineligible-state hint + NaN-temperature sibling note.
         self.table_note = ThemedLabel('', role='hint', size=10, hide_when_empty=True)
         self.table_note.setWordWrap(True); tl.addWidget(self.table_note)
@@ -125,11 +153,10 @@ class _SampleAnalysisTab(_SampleRunTab):
         hl = QtWidgets.QHBoxLayout(helper); hl.setContentsMargins(0, 0, 0, 0)
         self.select_all_btn = QtWidgets.QPushButton('Select all')
         self.select_all_btn.setToolTip(
-            'Tick every eligible measurement of this sample, except a replicate average '
-            'next to its own source runs.')
+            'Tick every eligible run of this sample, except a replicate average next to '
+            'its own source runs.')
         self.select_all_btn.clicked.connect(self._select_all)
         self.select_none_btn = QtWidgets.QPushButton('Select none')
-        self.select_none_btn.setToolTip('Untick every measurement.')
         self.select_none_btn.clicked.connect(self._select_none)
         hl.addWidget(self.select_all_btn)
         hl.addWidget(self.select_none_btn)
@@ -161,20 +188,20 @@ class _SampleAnalysisTab(_SampleRunTab):
         self.results_label.setWordWrap(True)
         rl.addWidget(self.results_label)
         self.result_table = _vtable([lbl for lbl, _ in self._result_spec()])
-        # A fixed row count, so the table's floor IS its content height (R3.2): the
+        # A fixed row count, so the table's floor IS its content height: the
         # splitter then cannot squeeze the last rows under the pane edge, whatever
         # the two wrap labels below it take (measured at 760 px: a 90-px pane floor
         # left the 4th and 5th rows cut).
         self.result_table.setMinimumHeight(self.result_table.maximumHeight())
         rl.addWidget(self.result_table)
         # The pooled fit's notes: one line per failed precondition, a marker on each value
-        # it is about; pinned under the column right below the Results panel (R8.6). Its
+        # it is about; pinned under the column right below the Results panel. Its
         # records leave the tab but for the fallback weight's plain line
         # (`gui/notes_block.py::SHOWN_RECORDS`); its qualifiers are the rows' words.
-        self.notes_block = NotesBlock(what='points')
+        self.notes_block = NotesBlock(what='points', run_name=self.controller.current_run_name)
         self.notes_block.watch(self.result_table)
         rl.addStretch(1)
-        # Operational flags only, pinned under the column with the status (R8.6).
+        # Operational flags only, pinned under the column with the status.
         self.flag_label = ThemedLabel('', role='error', bold=True)
         self.flag_label.setWordWrap(True)
 
@@ -182,7 +209,8 @@ class _SampleAnalysisTab(_SampleRunTab):
         # template). The controls pane is two rows, so it takes no share of extra height.
         vstack = make_vertical_plot_stack(
             [tsec, controls, rsec], sizes=[260, 70, 250],
-            min_heights=[90, controls.sizeHint().height(), 150],  # rsec: the 5-row results table (R3.2)
+            # rsec's floor: the results table's own content height raises it (its rows).
+            min_heights=[90, controls.sizeHint().height(), 150],
             stretch=(1, 0, 1))
         left.addWidget(vstack, 1)
         pin_under_column(splitter, self.export_button, self.status,
@@ -198,25 +226,33 @@ class _SampleAnalysisTab(_SampleRunTab):
     def _result_spec(self):
         """(label, value-fn) per result row, for the results _vtable."""
         df, du = _disp_factor('diffusion'), _disp_unit('diffusion')
+        gf = _disp_factor('decay_rate')
 
-        def pm(v, se):
-            return format_pm(v * df, (se * df) if se is not None else None)
+        def knob():
+            # Read at render time, so a row function kept across a Settings change follows it.
+            return self.controller.settings.no_uncertainty_sig_figs
+
+        def pm(v, se, factor=1.0):
+            return format_pm_display(v * factor, (se * factor) if se is not None else None,
+                                     knob())
         if self.kind == 'gamma_q2':
             return [
-                (f'D ({du})', lambda r: pm(r.d_m2_s, r.d_se)),
-                ('R<sub>h</sub> (nm)', lambda r: format_pm(r.rh_nm, r.rh_se)),
-                ('R²', lambda r: format_fixed_sig(
-                    r.r_squared, self.controller.settings.no_uncertainty_sig_figs)),
-                ('Diffusive?', lambda r: '✓' if r.is_diffusive else '⚠ no'),
-                ('angles fitted', lambda r: str(int(np.isfinite(
-                    np.asarray(r.gamma_s_inv, dtype=float)).sum()))),
+                (f'D ({du})', lambda r: pm(r.d_m2_s, r.d_se, df)),
+                ('R<sub>h</sub> (nm)', lambda r: pm(r.rh_nm, r.rh_se)),
+                ('R²', lambda r: format_fixed_sig(r.r_squared, knob())),
+                # The free line's, in either position of the switch.
+                (intercept_label(), lambda r: pm(r.intercept_s_inv, r.intercept_se, gf)),
+                (INTERCEPT_RELATIVE_LABEL,
+                 lambda r: format_fixed_sig(r.intercept_relative, knob())),
+                # Angles, not runs: repeat runs of one angle are one angle, by the angle
+                # identity (the result's own count).
+                ('angles fitted', lambda r: str(r.n_angles_fitted)),
             ]
         return [
-            (f'D₀ ({du})', lambda r: pm(r.d0_m2_s, r.d0_se)),
-            ('R<sub>h,0</sub> (nm)', lambda r: format_pm(r.rh0_nm, r.rh0_se)),
-            ('k<sub>D</sub> (mL/g)', lambda r: format_pm(r.kd_mL_per_g, r.kd_se)),
-            ('R²', lambda r: format_fixed_sig(
-                r.r_squared, self.controller.settings.no_uncertainty_sig_figs)),
+            (f'D₀ ({du})', lambda r: pm(r.d0_m2_s, r.d0_se, df)),
+            ('R<sub>h,0</sub> (nm)', lambda r: pm(r.rh0_nm, r.rh0_se)),
+            (_KD_LABEL, lambda r: pm(r.kd_mL_per_g, r.kd_se)),
+            ('R²', lambda r: format_fixed_sig(r.r_squared, knob())),
             ('concs fitted', lambda r: str(r.n_concentrations)),
         ]
 
@@ -247,10 +283,18 @@ class _SampleAnalysisTab(_SampleRunTab):
         # per-fraction, so a sid-keyed set intersected with another fraction's rows
         # would empty on every fraction switch and never come back.
         prev = self._included.get(ckey)
-        # Auto-tick the controller's default rows on first focus (ticking now only
-        # selects — it computes nothing), so the common "use every point" case is one Run
-        # away. `auto_tick`, not `ok`: a replicate average beside its own sources stays
-        # tickable but is not ticked for the user. A kept tick is kept while the row is ok.
+        # A first focus takes the ticks of the last Run of this (sample, fraction), kept
+        # with the session (`Controller.dls_run_inputs`), while their rows are ok: every
+        # ok row where it fitted every eligible one. Its region box stays unticked, since
+        # the Correlogram tab's region is not restored with the session. Without a Run,
+        # the controller's default rows (ticking only selects; it computes nothing), so
+        # the common "use every point" case is one Run away: `auto_tick`, not `ok`, so a
+        # replicate average beside its own sources stays tickable but is not ticked for
+        # the user. A kept tick is kept while the row is ok.
+        if prev is None:
+            ran = self.controller.dls_run_inputs.get((self.kind, *ckey))
+            if ran is not None:
+                prev = fresh if ran.ticked is None else set(ran.ticked)
         auto = {r['item_id'] for r in self._points[sid] if r['auto_tick']}
         self._included[ckey] = (prev & fresh) if prev is not None else auto
         # Here, not in the repaint: a non-runnable focus only greys the bar, so the
@@ -265,6 +309,10 @@ class _SampleAnalysisTab(_SampleRunTab):
         sid = self._sample_id()
         ckey = self._ckey(sid) if sid is not None else None
         self.region_box.set_checked_silently(self._use_region.get(ckey, False))
+        if self.rate_line_box is not None:
+            self.rate_line_box.set_line_silently(
+                self._line_for(ckey) if ckey is not None
+                else self.controller.settings.dls_rate_line)
         if not (self._runnable and sid is not None):
             self.table.setRowCount(0)
             self.run_button.setEnabled(False)
@@ -272,10 +320,9 @@ class _SampleAnalysisTab(_SampleRunTab):
             self._set_helpers_enabled(False)
             self.temp_note.clear()
             self.table_note.setText(
-                'Select a DLS measurement in the sidebar to see this sample\'s '
-                'measurements here.')
+                'Select a DLS run in the sidebar to see this sample\'s runs here.')
             self._clear_results()
-            self._clear('Select a DLS measurement.')
+            self._clear('Select a DLS run.')
             self.status.clear()
             return
         # The table shows this (sample, fraction)'s last-run per-point values (Γ/D +
@@ -288,19 +335,19 @@ class _SampleAnalysisTab(_SampleRunTab):
         self.export_button.setEnabled(run is not None)
         # Empty-state / eligibility guidance.
         if not self._points[sid]:
-            self.table_note.setText('This sample has no DLS measurements.')
+            self.table_note.setText('This sample has no DLS runs.')
         # A run with no concentration has confirmed parameters: its row says what it lacks.
         elif not any(r['ok'] or r['reason'] == 'no_concentration'
                      for r in self._points[sid]):
             self.table_note.setText(
-                'No measurements have confirmed parameters yet — set them in the Data '
+                'No runs have confirmed parameters yet — set them in the Data '
                 'tab and press Update, then return here.')
         else:
             self.table_note.clear()
         n_pending = self.controller.dls_pending_temperature_siblings(sid)
         if n_pending:
             self.temp_note.setText(
-                f'{n_pending} measurement(s) of this polymer/solvent have no confirmed '
+                f'{n_pending} run(s) of this polymer/solvent have no confirmed '
                 'temperature and are grouped separately — confirm it in the Data tab to '
                 'include them here.')
         else:
@@ -309,11 +356,11 @@ class _SampleAnalysisTab(_SampleRunTab):
             self._fill_results(run.result)
             self._draw(run.result)
             # With Run off, the gate's line already carries the mark without "press Run".
-            if runnable_now and run.sig != self._run_signature(ckey):
-                self.status.setText(_STALE_HINT)
+            if runnable_now:
+                mark_stale(self.status, run.sig != self._run_signature(ckey))
         else:
             self._clear_results()
-            self._clear('Tick measurements, then Run.')
+            self._clear('Tick rows, then Run.')
 
     def _shown_run(self, ckey: tuple):
         """The fit of `ckey`, a (sample, fraction), this tab ran and draws
@@ -333,7 +380,7 @@ class _SampleAnalysisTab(_SampleRunTab):
         shell's redraw passes by."""
         self.set_measurement(self.item_id, self._runnable)
 
-    def _run_signature(self, ckey: tuple) -> tuple:
+    def _run_signature(self, ckey: tuple, line: Optional[str] = None) -> tuple:
         """Everything a Γ-q² / D-vs-c fit for (sample, fraction) reads beyond its raw
         data: the committed params of the TICKED measurements (their ids ride in the
         signature, so a tick change moves it) and the settings the engine seeds --
@@ -346,17 +393,68 @@ class _SampleAnalysisTab(_SampleRunTab):
         them (every point fits at the Settings order), and so does the region choice --
         this (sample, fraction)'s box and, when ticked, the region's applied parts -- so
         toggling the box, or moving the region while it is ticked, flags a shown fit
-        stale and an unticked one is left alone."""
+        stale and an unticked one is left alone. The line the Run reads D from joins too
+        (`line`, the one a Run was asked for, else `_line_for`, the switch's position,
+        which the Run always passes, so the Settings seed reaches the fit only through
+        it), so moving the switch flags a shown fit stale. Of the runs' names the fit reads
+        only whether they differ in this line's identity, which joins as a term of its
+        own, last (`_identity_term`)."""
         s = self.controller.settings
-        return (self.controller.committed_signature(self._included.get(ckey, set())),
+        ticked = self._included.get(ckey, set())
+        return (self.controller.committed_signature(ticked),
                 s.skip_initial_channels, s.cumulant_method, s.cumulant_fit_cutoff,
                 s.cumulant_weighting, s.cumulant_order, s.se_estimator,
-                self.region_box.key(self._use_region.get(ckey, False)))
+                self.region_box.key(self._use_region.get(ckey, False)),
+                self._line_for(ckey) if line is None else line,
+                self._identity_term(ckey, ticked))
+
+    # ---- the line D is read from (the Γ vs q² switch) ----
+    def _line_for(self, ckey: tuple) -> Optional[str]:
+        """The line of rates a Γ vs q² Run of `ckey`, a (sample, fraction), reads D from
+        (`core.data_models.RATE_LINES`): the switch's position the user set there, else
+        the line the stored Run of it was run in (`Controller.dls_run_inputs`, kept with
+        the session), else the Settings seed, read now, so a Settings change moves only a
+        position the user has not set. None on the D vs c tab, whose line has no switch."""
+        if self.kind != 'gamma_q2':
+            return None
+        held = self._rate_line.get(ckey)
+        if held is not None:
+            return held
+        ran = self.controller.dls_run_inputs.get((self.kind, *ckey))
+        return ran.line if ran is not None else self.controller.settings.dls_rate_line
+
+    def _pick_source(self, ckey: tuple, line: Optional[str] = None) -> tuple:
+        """The (kind, source_id) of the Rh a Run of `ckey` writes (`pooled_rh_key`), at the
+        line it reads D from (`line`, the one a Run was asked for, else the switch's), so
+        the ask before a Run names the picks of that line's key."""
+        line = self._line_for(ckey) if line is None else line
+        return pooled_rh_key(self.kind) if line is None else pooled_rh_key(self.kind, line)
+
+    def _on_rate_line_changed(self, line: str) -> None:
+        """The user moved the switch: hold the position for the (sample, fraction) shown,
+        and re-check a shown fit against it, out of date while the two differ."""
+        sid = self._sample_id()
+        if sid is None:
+            return
+        self._rate_line[self._ckey(sid)] = line
+        self._on_region_input_moved()
+
+    def _identity_term(self, ckey: tuple, ticked) -> Optional[bool]:
+        """Whether the runs the line fits differ in its identity
+        (`Controller.identity_mixed`), over the runs the last Run of this (sample,
+        fraction) fitted (`Controller.dls_run_inputs`), as the controller's own stamp
+        reads them, else over the ticked runs. A ticked run whose own fit failed is not
+        in the line, so a name it carries moves nothing; a tick change moves the
+        signature's first term whatever this one reads."""
+        ran = self.controller.dls_run_inputs.get((self.kind, *ckey))
+        runs = ran.fitted if ran is not None else ticked
+        return self.controller.identity_mixed(self.kind, runs)
 
     # ---- the region choice ----
     def _on_region_input_moved(self) -> None:
         """Compare the shown fit's stored key against the live one -- stale when they
-        differ, and the hint cleared when they agree again (a box ticked and unticked)."""
+        differ, and the hint cleared when they agree again (a box ticked and unticked, the
+        switch moved and moved back)."""
         sid = self._sample_id()
         if sid is None:
             return
@@ -367,10 +465,7 @@ class _SampleAnalysisTab(_SampleRunTab):
         if not self._fit_availability(ckey).ok:
             self._update_run_enabled(sid)   # Run is off: its line carries the mark
             return
-        if run.sig != self._run_signature(ckey):
-            self.status.setText(_STALE_HINT)
-        elif self.status.text() == _STALE_HINT:
-            self.status.clear()
+        mark_stale(self.status, run.sig != self._run_signature(ckey))
 
     # ---- per-measurement table (tick to include) ----
     def _refresh_table(self, sid: str) -> None:
@@ -433,11 +528,11 @@ class _SampleAnalysisTab(_SampleRunTab):
             return f"Needs:\n{_needs_lines(row['missing'])}"
         if reason == 'unbuilt':
             return ('Parameters not confirmed yet — set them in the Data tab and press '
-                    'Update to make this measurement eligible.')
+                    'Update to make this run eligible.')
         if reason == 'other_fraction':
             frac = row.get('mw_fraction')
-            return (f'A different Mw fraction ({frac!r}) than the focused measurement — '
-                    'a single fit must not mix fractions. Focus a measurement of this '
+            return (f'A different Mw fraction ({frac!r}) than the focused run — '
+                    'a single fit must not mix fractions. Focus a run of this '
                     'fraction to include it.')
         if pt is not None:
             q = pt['quality']
@@ -485,7 +580,7 @@ class _SampleAnalysisTab(_SampleRunTab):
         # A shown result just gets marked stale until the next Run.
         enough = self._update_run_enabled(sid)
         if self._shown_run(self._ckey(sid)) is not None and enough:
-            self.status.setText('Selection changed — press Run to refresh.')
+            self.status.setText(SELECTION_CHANGED_HINT)
 
     # ---- selection helpers (Select all/none + tick-all-at-X) ----
     def _group_field(self) -> str:
@@ -515,7 +610,7 @@ class _SampleAnalysisTab(_SampleRunTab):
         self._run_epoch += 1
         enough = self._update_run_enabled(sid)
         if self._shown_run(self._ckey(sid)) is not None and enough:
-            self.status.setText('Selection changed — press Run to refresh.')
+            self.status.setText(SELECTION_CHANGED_HINT)
 
     @QtCore.Slot()
     def _select_all(self) -> None:
@@ -577,18 +672,18 @@ class _SampleAnalysisTab(_SampleRunTab):
         if avail.ok:
             self.status.clear()
             return True
-        name = 'Γ vs q²' if self.kind == 'gamma_q2' else 'D vs c'
-        lines = [f'{name} needs:', *missing_input_lines(avail.missing, counted='ticked')]
+        lines = [f'{_RUN_NAME[self.kind]} needs:',
+                 *missing_input_lines(avail.missing, counted='ticked')]
         run = self._shown_run(self._ckey(sid))
         if run is not None and run.sig != self._run_signature(self._ckey(sid)):
             lines.append(_STALE_UNRUNNABLE)
         self.status.setText('\n'.join(lines))
         return False
 
-    def _run_engine(self, sid: str, frac, include_ids, region=None):
+    def _run_engine(self, sid: str, frac, include_ids, region=None, line=None):
         if self.kind == 'gamma_q2':
             return self.controller.run_gamma_q2(
-                sid, fraction=frac, include_ids=include_ids, region=region)
+                sid, fraction=frac, include_ids=include_ids, region=region, line=line)
         return self.controller.run_concentration_extrapolation(
             sid, fraction=frac, include_ids=include_ids, region=region)
 
@@ -599,16 +694,27 @@ class _SampleAnalysisTab(_SampleRunTab):
         sid = self._sample_id()
         if sid is None:
             QtWidgets.QMessageBox.warning(self, 'No sample',
-                                          'This measurement is not assigned to a sample.')
+                                          'This run is not assigned to a sample.')
             return
-        if self._update_run_enabled(sid):
-            self._recompute(sid)
+        if not self._update_run_enabled(sid):
+            return
+        # The Run replaces an Rh picked from another source and refreshes one picked from
+        # its own (tier rule: SampleResult docstring): asked about first when Settings says
+        # so, and always named after it lands (`_recompute`).
+        if self.controller.settings.confirm_run_replaces_pick:
+            picks = self.controller.picks_a_run_would_replace(
+                sid, self._fraction(), ('rh',), source=self._pick_source(self._ckey(sid)))
+            if not confirm_replacing_picks(self, f'Running {_RUN_NAME[self.kind]}',
+                                           [(RESULT_QUANTITY_TITLES[q], label) for q, label in picks]):
+                return
+        self._recompute(sid)
 
-    def _recompute(self, sid: str, fraction=_FOCUSED) -> None:
+    def _recompute(self, sid: str, fraction=_FOCUSED, line: Optional[str] = None) -> None:
         """Fit over the ticked subset (on the worker thread — it builds + fits
         every included measurement) and refresh the plot + results table.
-        `fraction` is the focused one, unless a deferred Run re-enters with the
-        (sample, fraction) it was pressed on."""
+        `fraction` is the focused one, and `line` the switch's position, unless a
+        deferred Run re-enters with the (sample, fraction) it was pressed on and the line
+        its press read."""
         frac = self._fraction() if fraction is _FOCUSED else fraction
         # Key the stores by the RUN's (sample, fraction), captured now, never by
         # the focus at completion time — the focus may have moved while the
@@ -618,19 +724,48 @@ class _SampleAnalysisTab(_SampleRunTab):
         # Read here, on the main thread: the region is a widget-owned value and a handle
         # may move while the worker fits.
         region = self.region_box.region_for_run(self._use_region.get(ckey, False))
-        sig = self._run_signature(ckey)
+        # The switch's position for this (sample, fraction), read at the press and always
+        # passed, so the Settings seed reaches the fit only through `_line_for`. A press
+        # deferred behind a busy worker keeps it (`asked` below): the retry fits the line
+        # the press read and the ask before it named the picks of, never the switch moved
+        # since.
+        line = self._line_for(ckey) if line is None else line
+        sig = self._run_signature(ckey, line)
         # A deferred Run whose target is no longer on screen: fit it (what the user
         # asked for), but never paint it over the view now shown.
         on_screen = ckey == self._last_ckey
+        # The picks of another source this Run would replace, read at its dispatch; the
+        # line after it names those it did replace (`Controller.picks_a_run_replaced`).
+        before = self.controller.picks_a_run_would_replace(
+            sid, frac, ('rh',), source=self._pick_source(ckey, line))
+
+        def replaced_line() -> str:
+            """The disclose-after line, '' when the run replaced no pick. It names the
+            sample, so it reads true on whichever view is shown when it lands."""
+            if not self.controller.picks_a_run_replaced(sid, frac, before):
+                return ''
+            sample = self.controller.workspace.samples.get(sid)
+            who = sample_display_name(sample, frac) if sample is not None else sid
+            return (f'{_RUN_NAME[self.kind]} on {who} replaced your picked Rh '
+                    '(re-pick in Cross-Sample if needed).')
 
         def done(res, token) -> None:
             # The fit lands in ITS OWN slot whatever is focused now (a refocus
             # shows it); only the display is gated on the view being the one this
-            # run started from.
-            self.controller.record_shown_run((self.kind, *ckey), res, sig)
+            # run started from. Its identity term is taken again over the runs it
+            # fitted, recorded only now.
+            landed_sig = (*sig[:-1], self._identity_term(ckey, include_ids))
+            self.controller.record_shown_run((self.kind, *ckey), res, landed_sig)
             self._gate_run_button(self._sample_id())   # the worker re-enabled Run
-            if not self._run_slot.current(token):
-                return                      # view / tick set changed — stale VIEW
+            # Not view-gated: the replacement happened whatever is shown now.
+            disclosure = replaced_line()
+            # A tick change since the Run left the view on this run's (sample, fraction):
+            # the landed fit is drawn, marked out of date by the signature it ran under,
+            # so the plot and Export show one fit. Only a re-point drops the display.
+            if not (self._run_slot.current(token) or ckey == self._last_ckey):
+                # Above the shown view's own lines, which say why its Run is off.
+                put_line_first(self.status, disclosure)
+                return                      # re-pointed — stale VIEW
             # Fold the run's per-point values into the table + graying:
             # Γ/D now appear, and quality flags become hoverable.
             self._refresh_table(sid)
@@ -641,6 +776,7 @@ class _SampleAnalysisTab(_SampleRunTab):
             # The box and the region stay live while the run is in flight: compare the key
             # it ran under with the live one, as the Mode Map does on landing.
             self._on_region_input_moved()
+            put_line_first(self.status, disclosure)   # the out-of-date mark kept under it
 
         def fail(exc: BaseException, token) -> None:
             # The controller withdrew this run's previous result and row on the refusal
@@ -659,7 +795,7 @@ class _SampleAnalysisTab(_SampleRunTab):
                 f'{humanize_field_names(str(exc))}')
             if ckey == self._last_ckey:
                 self._clear_results()
-                self._clear('Tick measurements, then Run.')
+                self._clear('Tick rows, then Run.')
                 self.export_button.setEnabled(False)
                 self._refresh_table(sid)
             if self._run_slot.current(token):
@@ -668,12 +804,14 @@ class _SampleAnalysisTab(_SampleRunTab):
         description = ('Γ vs q² fit' if self.kind == 'gamma_q2'
                        else 'D vs c extrapolation')
         # A press while the worker is busy takes the pending slot and is retried at idle
-        # against the (sample, fraction) it was pressed on, whatever is focused by then.
+        # against the (sample, fraction) it was pressed on, whatever is focused by then,
+        # with the line it read.
         if self._run_slot.submit(
-                lambda: self._run_engine(sid, frac, include_ids, region),
+                lambda: self._run_engine(sid, frac, include_ids, region, line),
                 done, fail, target=ckey, queue=True, busy_widgets=(self.run_button,),
                 notice=lambda: self.status.setText(BUSY_NOTICE),
-                description=description, paint=on_screen) and on_screen:
+                description=description, paint=on_screen,
+                asked={'line': line}) and on_screen:
             self.status.setText('Fitting in the background…')
 
     def _deferred_run_available(self, target: tuple) -> bool:
@@ -685,26 +823,41 @@ class _SampleAnalysisTab(_SampleRunTab):
         return (bool(self._runnable) and sid in self.controller.workspace.samples
                 and self._fit_availability((sid, frac)).ok)
 
-    def _row_about(self) -> Dict[str, Tuple[Tuple[str, ...], bool]]:
+    def _row_about(self) -> Dict[str, Tuple[Tuple[str, ...], bool, bool]]:
         """What each Results row is ABOUT, keyed by its `_result_spec` label (never by
         position): the result attributes a note or a qualifier must name to reach that
-        row -- its value and its ± -- and whether the whole fit's do too, which only the
-        size row takes (apparent, the cumulant average: invariant 7)."""
+        row -- its value and its ± -- then whether the whole fit's qualifiers reach its
+        label, which the diffusion, size and kD rows take (apparent, the cumulant average:
+        invariant 7; the DDLS tab's value rows read the same), and whether the whole fit's
+        preconditions mark its value cell, which only the size row takes."""
         du = _disp_unit('diffusion')
         if self.kind == 'gamma_q2':
-            return {f'D ({du})': (('d_m2_s', 'd_se'), False),
-                    'R<sub>h</sub> (nm)': (('rh_nm', 'rh_se'), True),
-                    'R²': (('r_squared',), False),
-                    'Diffusive?': (('is_diffusive',), False)}
-        return {f'D₀ ({du})': (('d0_m2_s', 'd0_se'), False),
-                'R<sub>h,0</sub> (nm)': (('rh0_nm', 'rh0_se'), True),
-                'k<sub>D</sub> (mL/g)': (('kd_mL_per_g', 'kd_se'), False),
-                'R²': (('r_squared',), False)}
+            return {f'D ({du})': (('d_m2_s', 'd_se'), True, False),
+                    'R<sub>h</sub> (nm)': (('rh_nm', 'rh_se'), True, True),
+                    'R²': (('r_squared',), False, False),
+                    intercept_label(): (('intercept_s_inv', 'intercept_se'), False, False),
+                    INTERCEPT_RELATIVE_LABEL: (('intercept_relative',), False, False)}
+        return {f'D₀ ({du})': (('d0_m2_s', 'd0_se'), True, False),
+                'R<sub>h,0</sub> (nm)': (('rh0_nm', 'rh0_se'), True, True),
+                _KD_LABEL: (('kd_mL_per_g', 'kd_se'), True, False),
+                'R²': (('r_squared',), False, False)}
+
+    def _depolarized_extra(self) -> tuple:
+        """The `vh_family` qualifier when the shown (sample, fraction)'s stored line runs
+        through depolarized rates (`Controller.dls_run_polarization`), else nothing: the
+        qualifier the result records no field for, read off what the tab shows, as the
+        Mode Map reads a VH family's."""
+        sid = self._sample_id()
+        if sid is None:
+            return ()
+        state = self.controller.dls_run_polarization(self.kind, sid, self._fraction())
+        return (Note('vh_family'),) if state == 'VH' else ()
 
     def _fill_results(self, res) -> None:
         # The block first, so each marker's letter is its line's.
         self.notes_block.show_notes(res)
         about = self._row_about()
+        vh = self._depolarized_extra()
         # The residual weighting each point's fit ran under, which the fit records beside
         # the token it asked for; the title names it, no row does.
         _title_weightings(self.results_label, _RESULTS_TITLE,
@@ -714,15 +867,31 @@ class _SampleAnalysisTab(_SampleRunTab):
                 txt = fn(res)
             except Exception:  # noqa: BLE001 — cell shows a dash
                 txt = '—'
-            attrs, whole = about.get(label, ((), False))
+            attrs, label_whole, mark_whole = about.get(label, ((), False, False))
             head = self.result_table.item(r, 0)
             if head is not None:
-                _label_row(head, label, res, attrs, whole=whole, exclude=_ALL_WEIGHTINGS)
+                # A line through depolarized rates: every row read from those rates says
+                # so (`_RATE_READ_ATTRS`).
+                _label_row(head, label, res, attrs, whole=label_whole,
+                           exclude=_ALL_WEIGHTINGS,
+                           extra=vh if set(attrs) & _RATE_READ_ATTRS else ())
+                tip_intercept_row(head, label)
+                # Calculation nuance, on hover: how wide the kD ± reads on a short
+                # ladder, only beside a ± on screen and only HC3's, the estimator the
+                # guide's table is for; the opt-in classical ± is not made wide by the
+                # design.
+                if (label == _KD_LABEL and getattr(res, 'se_estimator', 'hc3') == 'hc3'
+                        and has_honest_se(getattr(res, 'kd_se', None))):
+                    tip = head.toolTip()
+                    head.setToolTip(f'{tip}\n\n{_KD_FEW_POINTS_TIP}' if tip
+                                    else _KD_FEW_POINTS_TIP)
             it = self.result_table.item(r, 1)
             if it is not None:
                 it.setText(txt)
-                if not self.notes_block.mark_item(it, res, attrs, whole=whole):
-                    it.setToolTip(txt)
+                marked = self.notes_block.mark_item(it, res, attrs, whole=mark_whole)
+                it.setText(with_absent_pm(it.text(), res, attrs))
+                if not marked:
+                    it.setToolTip(it.text())
 
     def _clear_results(self) -> None:
         _title_weightings(self.results_label, _RESULTS_TITLE, ())
@@ -730,6 +899,7 @@ class _SampleAnalysisTab(_SampleRunTab):
             head, it = self.result_table.item(r, 0), self.result_table.item(r, 1)
             if head is not None:
                 _label_row(head, label, None, (), whole=False)
+                tip_intercept_row(head, label)
             if it is not None:
                 it.setText('—')
                 it.setToolTip('')
@@ -741,7 +911,7 @@ class _SampleAnalysisTab(_SampleRunTab):
         sid = self._sample_id()
         run = None if sid is None else self._shown_run(self._ckey(sid))
         if run is None:
-            # A regroup or removal made while another kind of measurement was focused
+            # A merge, move or removal made while another kind of measurement was focused
             # took the fit without redrawing this tab: draw its empty state now.
             self.reshow()
             return
@@ -754,7 +924,10 @@ class _SampleAnalysisTab(_SampleRunTab):
         else:
             name = sample_suggested_name(self.controller, sid, 'D_vs_c')
             fn = self.controller.export_concentration_extrapolation
-        status = export_to_csv(self, self.controller, name, lambda p: fn(res, p))
+        # A line through depolarized rates says so in the file as on screen.
+        state = self.controller.dls_run_polarization(self.kind, sid, self._fraction())
+        status = export_to_csv(self, self.controller, name,
+                               lambda p: fn(res, p, polarization_state=state))
         if status:
             self.status.setText(status)
 
@@ -772,8 +945,7 @@ class _SampleAnalysisTab(_SampleRunTab):
             'gamma_q2' if self.kind == 'gamma_q2' else 'D_vs_c'))
         # No sentence of the tab's own about the fit: its failed preconditions are the
         # notes block's lines and markers, its qualifiers (apparent, the cumulant average,
-        # the statistical ±) the Results rows' words (`_fill_results`). A line that is
-        # not purely diffusive shows on the `Diffusive?` cell.
+        # a ±'s basis and count) the Results rows' words (`_fill_results`).
         if self.kind == 'gamma_q2':
             plot_gamma_q2(res, ax=self.ax)
             self.ax.set_title('Γ vs q² (multi-angle)')
